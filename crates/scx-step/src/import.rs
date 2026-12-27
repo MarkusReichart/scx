@@ -225,9 +225,9 @@ pub enum BuildError {
         /// The face.
         face: u64,
     },
-    /// Two faces on one sphere lie on the same side of an edge they alone share: the shell is
-    /// folded back on itself there, for one of them has its loops the wrong way round and
-    /// nothing says which (row PF8246).
+    /// Two faces on one closed surface lie on the same side of an edge they alone share: the
+    /// shell is folded back on itself there, for one of them has its loops the wrong way round and
+    /// nothing says which (rows PF8246, PF9043).
     Folded {
         /// The first face.
         face: u64,
@@ -398,7 +398,7 @@ impl fmt::Display for BuildError {
             ),
             Self::Folded { face, beside } => write!(
                 f,
-                "faces #{face} and #{beside} lie on one side of an edge they share on one sphere"
+                "faces #{face} and #{beside} lie on one side of an edge they share on one closed surface"
             ),
             Self::Unfinished(c) => write!(f, "the body is not valid: {c}"),
             Self::Mass { shell, cause } => write!(f, "shell #{shell}: {cause}"),
@@ -592,6 +592,16 @@ pub enum Note {
     /// itself, and the body may hold the wrong side of the face, the cap cut off a ball for the
     /// ball: closed and sound, so no check finds it.
     FaceAndShellTurned {
+        /// The face.
+        face: u64,
+    },
+    /// The face, on a spindle torus, is by its one loop and its `same_sense` all the rest of its
+    /// surface. With its `same_sense` turned it would be the patch in the loop, and nothing in the
+    /// shell was found to tell which: another face may reach out of the surface where it cannot be
+    /// seen past. It is read as written, and that is possibly a wrong body: closed and sound, so no
+    /// check finds it (row PF10023). A face the file does settle has no note, or is a
+    /// [`Note::TurnedFace`].
+    RestUnsettled {
         /// The face.
         face: u64,
     },
