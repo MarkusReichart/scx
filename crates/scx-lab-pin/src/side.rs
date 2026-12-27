@@ -107,7 +107,7 @@ pub enum Read {
 /// The pin's result at a point.
 #[derive(Debug, Clone)]
 pub struct PinRun {
-    /// 4 valid, 1 invalid (the pin's check failed a test, or could not run), 0 not made.
+    /// 4 valid, 2 differs (valid, two shapes not standing as the script says), 1 invalid (the pin's check failed a test, or could not run), 0 not made.
     pub outcome: Outcome,
     /// The first shape not made, by the pin's error name.
     pub not_made: Option<NotMade>,
@@ -115,6 +115,9 @@ pub struct PinRun {
     pub validity: Option<Validity>,
     /// The check's error name, where it did not run.
     pub check_error: Option<String>,
+    /// How two shapes stand where that is not as the script says ([`scx_lab::apart`]): the only
+    /// expectations asked of the pin.
+    pub unmet: Vec<String>,
     /// The shown body's volume, or the pin's error name.
     pub volume: Option<Result<f64, String>>,
     /// The shown body's boundary area, or the pin's error name.
@@ -847,6 +850,17 @@ fn build(
             body.transform(&m).map_err(|e| pin_error(i, &e))?;
             Ok(body)
         }
+        Some(Node::Moved(m)) => {
+            let body = get(m.body)?;
+            let m = crate::moved::matrix(m).ok_or_else(|| lab_refusal(i, "lab_move_degenerate"))?;
+            body.transform(&m).map_err(|e| pin_error(i, &e))?;
+            Ok(body)
+        }
+        Some(Node::Threaded(t)) => primitive(i, &IDENTITY, Names::None, || crate::moved::screw(t)),
+        Some(Node::Bodies(all)) => {
+            let parts = all.iter().map(|&j| get(j)).collect::<Result<Vec<_>, _>>()?;
+            crate::moved::bodies(&parts).map_err(|e| pin_error(i, &e))
+        }
         Some(Node::Pushed(p)) => {
             let m = get(p.body)?;
             pushed(case, i, p, &m)?;
@@ -1271,12 +1285,7 @@ fn outward(case: &Case, pick: Pick) -> Option<[f64; 3]> {
 
 /// The nodes the pin must build: the shown one and every expectation's, with their operands.
 fn needed(case: &Case) -> BTreeSet<usize> {
-    let mut todo: Vec<usize> = case
-        .expects
-        .iter()
-        .map(|e| e.node)
-        .chain(case.shown())
-        .collect();
+    let mut todo: Vec<usize> = case.expected().chain(case.shown()).collect();
     let mut need = BTreeSet::new();
     while let Some(n) = todo.pop() {
         if !need.insert(n) {
@@ -1289,6 +1298,8 @@ fn needed(case: &Case) -> BTreeSet<usize> {
             }
             Some(Node::Blend { body, .. }) => todo.push(*body),
             Some(Node::Turned(t)) => todo.push(t.body),
+            Some(Node::Moved(m)) => todo.push(m.body),
+            Some(Node::Bodies(all)) => todo.extend(all),
             Some(Node::Raised(r)) => todo.push(r.body),
             Some(Node::Shell(s)) => todo.push(s.body),
             Some(Node::Draft(d)) => todo.push(d.body),
@@ -1416,6 +1427,7 @@ fn run_certifying(case: &Case, asks: Asks, clock: &dyn Fn() -> f64) -> PinRun {
             }),
         validity: None,
         check_error: None,
+        unmet: Vec::new(),
         volume: None,
         area: None,
         counts: None,
@@ -1448,15 +1460,37 @@ fn run_certifying(case: &Case, asks: Asks, clock: &dyn Fn() -> f64) -> PinRun {
     out.unchecked = body.unchecked_faces().unwrap_or_default();
     let at = clock();
     let mut report = String::new();
-    match body.check(CheckLevel::All) {
-        Ok(r) => {
-            out.validity = Some(Validity {
-                failures: r.failures,
-                tests: r.failed_tests(),
-            });
-            report = r.text;
+    // bodies side by side are checked one by one, as on scx; the lines the check names are then
+    // a part's own and are left out
+    let parts: Vec<&Body> = case.side_by_side().map_or_else(
+        || vec![body],
+        |all| {
+            all.iter()
+                .filter_map(|&j| built.get(j)?.as_ref()?.as_ref().ok())
+                .collect()
+        },
+    );
+    let mut validity = Validity {
+        failures: 0,
+        tests: Vec::new(),
+    };
+    for part in &parts {
+        match part.check(CheckLevel::All) {
+            Ok(r) => {
+                validity.failures += r.failures;
+                validity.tests.extend(r.failed_tests());
+                if parts.len() == 1 {
+                    report = r.text;
+                }
+            }
+            Err(e) => {
+                out.check_error
+                    .get_or_insert_with(|| variant_name(&format!("{e:?}")));
+            }
         }
-        Err(e) => out.check_error = Some(variant_name(&format!("{e:?}"))),
+    }
+    if out.check_error.is_none() {
+        out.validity = Some(validity);
     }
     out.timing.check = clock() - at;
     let at = clock();
@@ -1513,10 +1547,33 @@ fn run_certifying(case: &Case, asks: Asks, clock: &dyn Fn() -> f64) -> PinRun {
             out.timing.record = clock() - at;
         }
     }
+    let made = |n: usize| built.get(n).and_then(|b| b.as_ref()?.as_ref().ok());
+    let mut contrary = false;
+    for e in &case.expects {
+        if let Some(a) = &e.apart
+            && let (Some(x), Some(y)) = (made(e.node), made(a.to))
+        {
+            let seen = crate::apart::seen(x, y, &a.stand);
+            contrary |= scx_lab::apart::contrary(&a.stand, &seen);
+            if let Some(why) = scx_lab::apart::unmet(&a.stand, &seen) {
+                out.unmet.push(format!("{} and {}: {why}", e.node, a.to));
+            }
+        }
+    }
     if out.validity.as_ref().is_none_or(|v| v.failures > 0) {
         out.outcome = Outcome {
             rank: 1,
             name: "invalid".to_string(),
+        };
+    } else if !out.unmet.is_empty() {
+        out.outcome = Outcome {
+            rank: 2,
+            name: if contrary {
+                scx_lab::apart::CONTRARY
+            } else {
+                "differs"
+            }
+            .to_string(),
         };
     }
     out
