@@ -238,9 +238,11 @@ fn stations(rims: [Rim; 2], sag: f64, limit: u32) -> Result<u32, MeshError> {
 /// zero sheets on equal caps. Also recognizes
 /// `max(max(rho-outer,inner-rho),max(-z,z-height))`, where
 /// `rho = sqrt(x*x+y*y)` and each radius is a positive constant or
-/// `r*(1-z/d)` with `d >= height`. Other graphs return
-/// `MeshError::Field(Error::Unsupported)`. No field samples are fitted.
-/// A shared apex gives a [pinched preview](Preview::pinched).
+/// `r*(1-z/d)` with `d >= height`. At each end the radii must satisfy
+/// `0 < inner < outer`, except that both may vanish at a shared apex
+/// ([pinched preview](Preview::pinched)). A bore that closes while the
+/// outer radius stays positive returns `MeshError::Field(Error::Unsupported)`,
+/// as do other unsupported forms. No field samples are fitted.
 ///
 /// Charges the shared budget for graph nodes, angular stations and
 /// the indexed closure audit. On failure no partial result is returned.
