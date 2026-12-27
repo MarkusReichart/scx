@@ -35,6 +35,35 @@ fn settings() -> Settings {
 }
 
 #[test]
+fn coarse_tolerance_keeps_cap_probes_inside_the_profile() -> Result<(), Error> {
+    let guide = [Frame::WORLD, axial(2., Vec3::X)?];
+    let opts = Settings {
+        spokes: 8,
+        radial_tolerance: Length::from_mm(1.),
+        ..settings()
+    };
+    // The first bisection lands on the boundary or well beyond it.
+    for radius in [1., 0.1] {
+        let cylinder =
+            Scalar(|[x, y, z]: [f64; 3]| Ok(((x * x + y * y).sqrt() - radius).max(-z).max(z - 2.)));
+        let mesh = preview(
+            &cylinder,
+            &guide,
+            opts,
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        )?;
+        assert!(mesh.is_closed_preview());
+        for &[x, y, _] in mesh.vertices.iter().skip(1).take(2 * opts.spokes as usize) {
+            let r = (x * x + y * y).sqrt();
+            assert!((r - radius).abs() <= 0.5 * opts.radial_tolerance.mm());
+            assert!(r * 0.5 < radius);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn tapered_profile_caps_share_rims_and_face_outward() -> Result<(), Error> {
     let guide = [Frame::WORLD, axial(1., Vec3::X)?, axial(2., Vec3::X)?];
     let opts = settings();

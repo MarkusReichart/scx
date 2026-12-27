@@ -26,7 +26,7 @@ pub struct Settings {
     pub spokes: u32,
     /// Positive search radius. Each ray must be strictly outside here.
     pub outer_radius: Length,
-    /// Stop at this positive bracket width, smaller than the search radius.
+    /// Maximum positive bracket width, smaller than the search radius.
     /// Controls only the bisection in radius, not triangle error.
     pub radial_tolerance: Length,
     /// Positive axial sampling offset for both end sections. The rims
@@ -65,7 +65,10 @@ impl Sampler<'_> {
         if self.sample(origin + direction * high)? <= 0. {
             return Err(Error::Unknown);
         }
-        while high - low > settings.radial_tolerance.mm() {
+        // A coarse tolerance may be met with only the centre inside.
+        // Find a positive inside radius so the half-spoke cap probes
+        // also stay inside even for a narrow profile.
+        while low == 0. || high - low > settings.radial_tolerance.mm() {
             let mid = low.midpoint(high);
             if mid <= low || mid >= high {
                 return Err(Error::Unknown);
@@ -75,9 +78,6 @@ impl Sampler<'_> {
             } else {
                 high = mid;
             }
-        }
-        if low == 0. {
-            return Err(Error::Unknown);
         }
         Ok(low.midpoint(high))
     }
