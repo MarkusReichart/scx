@@ -91,7 +91,17 @@
 //! [`faces_contact`] brackets it over chosen faces, and [`curve_contact`] the gap from a
 //! curve to chosen faces and edges (the pin's curve probe of `closest_to_members`). One
 //! best-first search over pairs of face tree nodes, uv cells and edge or curve pieces,
-//! under a budget.
+//! under a budget. [`nearest_places`] lists every place where chosen faces of two bodies are nearest,
+//! proved complete within a reach, and [`NearestPlaces::rate`] how fast the gap changes when one of the
+//! bodies moves a little.
+//!
+//! **First contact.** [`first_contact`] finds where a body that is shifted, turned or driven as a
+//! screw first comes within a clearance of another one, or proves the whole way clear: over spans of
+//! the way and not at positions, so no thin obstacle is jumped.
+//!
+//! **First contact.** [`first_contact`] finds where a body that is shifted, turned or driven as a
+//! screw first comes within a clearance of another one, or proves the whole way clear: over spans of
+//! the way and not at positions, so no thin obstacle is jumped.
 //!
 //! **Thin places** (research 74 Q4, as built in §56). [`thin_places`] lists the pairs of a
 //! body's faces, sharing no edge or vertex, that come closer than a length, each with
@@ -112,6 +122,10 @@
 //! **Range along a direction.** [`face_range_along`] is a certified interval of `d . p` over a
 //! face (its surface's interval range met with its box), for proofs that a face, a lump or a
 //! body lies on one side of a plane.
+//!
+//! **Either side of a plane.** [`meet_at_rims_on_a_plane`] proves that two curved faces lie on
+//! either side of a plane both have a rim on, so that they meet nowhere but beside those rims, and
+//! [`rims_show`] that the rims show every place where they do.
 
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
@@ -136,6 +150,7 @@ mod edge_contacts;
 mod edge_end;
 mod edge_projection;
 mod edge_samples;
+mod either_side;
 mod error;
 mod face_chain;
 mod face_chart;
@@ -200,6 +215,7 @@ mod walls;
 
 pub use across_opening::{
     EdgeOpenings, EndOpening, NoOpenEnds, NotAcross, OpeningWall, PastEnd, edges_across_openings,
+    edges_across_openings_as_stored,
 };
 pub use betti::{Betti, betti};
 pub use boundary_ends::{cylinder_generator_meets_faces, face_boundary_ends};
@@ -208,8 +224,8 @@ pub use cap::{
     is_point_on_plane, is_square_plane_at_height, prism_part,
 };
 pub use classify::{
-    PointClass, classify_point, classify_point_sampled, classify_point_under, edge_or_vertex_at,
-    ray_region_sampled,
+    PointClass, classify_point, classify_point_sampled, classify_point_under,
+    classify_witness_sampled, classify_witness_under, edge_or_vertex_at, ray_region_sampled,
 };
 pub use clear_point::face_point_clear_of_edges;
 pub use comb::{Running, Tooth, comb_edge_near, edge_comb, edge_middle, iso_comb};
@@ -217,9 +233,12 @@ pub use comb::{Running, Tooth, comb_edge_near, edge_comb, edge_middle, iso_comb}
 #[doc(hidden)]
 pub use contact::faces_nearest_by_rounds;
 pub use contact::{
-    BoundaryGap, Contact, ContactError, CurveGap, CurveWitness, Foot, Interiors, NearSeed, Reached,
-    Seeds, Witness, contact, curve_contact, faces_contact, faces_nearest,
+    BoundaryGap, Contact, ContactError, CurveGap, CurveWitness, Foot, GapRate, Interiors, NearSeed,
+    NearestPlaces, Place, RateBracket, Reached, Run, RunSide, Seeds, SmallMotion, SomePlaces,
+    Spread, Witness, contact, curve_contact, faces_contact, faces_nearest, nearest_places,
 };
+// (a search of its own, over a whole motion)
+pub use contact::{FirstContact, Passing, Travel, first_contact};
 pub use continuity::{
     Continuity, ContinuityTolerances, Join, JoinTolerances, Limit, Measured, Order, Station,
     continuity, join, seam_stations,
@@ -233,7 +252,7 @@ pub use cylinder_wall::{
     line_along_axis, wall_frame,
 };
 pub use edge_beside::{EdgeBeside, edge_beside};
-pub use edge_chain::{ChainAngles, EdgeChain, curve_chain, tangent_edge_chain};
+pub use edge_chain::{ChainAngles, ChainWalk, EdgeChain, curve_chain, tangent_edge_chain};
 pub use edge_contacts::{
     ContactKind, EdgeContact, EdgeOnFace, FacePlane, FlushArcs, FlushEdges, OpenStretch, RunArc,
     SideArc, SideEdge, contacts, edges_on_faces, flush_arcs, flush_edges, open_stretches,
@@ -245,6 +264,9 @@ pub use edge_projection::{
     end_tangent_circle_projection, project_edges, projected_edge,
 };
 pub use edge_samples::{EDGE_SAMPLES_MAX, edge_samples};
+pub use either_side::{
+    EdgeLies, RimsKnown, RimsShow, meet_at_rims_on_a_plane, reads_rims_on, rims_show,
+};
 pub use error::{
     BodyqDefect, BodyqError, BodyqRefusal, BodyqUnsupported, SplineDistanceUnsupported,
 };

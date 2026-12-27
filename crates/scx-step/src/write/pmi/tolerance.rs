@@ -18,11 +18,24 @@ use crate::pmi::{
     Zone,
 };
 
-/// A datum reference in a datum system's name: its letters and each modifier in parentheses,
-/// `A(M)`. A name says every modifier.
-pub(super) fn reference_name(d: &DatumRef) -> String {
-    let mut name = d.letters.clone();
-    for m in &d.modifiers {
+/// Keep the modifier of `(A-B)(M)` distinct from that of `A-B(M)`.
+pub(super) fn compartment_name(c: &Compartment) -> String {
+    let name = c
+        .references
+        .iter()
+        .map(|d| with_modifiers(d.letters.clone(), &d.modifiers))
+        .collect::<Vec<_>>()
+        .join("-");
+    if c.modifiers.is_empty() {
+        name
+    } else {
+        with_modifiers(format!("({name})"), &c.modifiers)
+    }
+}
+
+/// Append the modifiers of one reference in parentheses.
+fn with_modifiers(mut name: String, modifiers: &[DatumModifier]) -> String {
+    for m in modifiers {
         let word = match m {
             DatumModifier::MaximumMaterial => "M".to_owned(),
             DatumModifier::LeastMaterial => "L".to_owned(),
@@ -40,8 +53,8 @@ pub(super) fn reference_name(d: &DatumRef) -> String {
 /// frames below it aside (their long forms: docs/research/100-step-pmi.md, "The editions of
 /// AP242").
 ///
-/// - A modifier: edition 1's enumeration has 15 of the 34, edition 2's all, and edition 4 ten
-///   more. Every edition has the 22 of a datum reference and the four kinds of value. A word of
+/// - A modifier: edition 1's enumeration has 15 of the 34 of RP 4.1, edition 2's all, and edition 4
+///   ten more. Every edition has the 22 of a datum reference and the four kinds of value. A word of
 ///   none is not written ([`unwritten`]).
 /// - Ⓐ on a centre: edition 4's rule has it on a `CENTRE_OF_SYMMETRY`, those of editions 2 and 3
 ///   on the feature itself (`geometric_tolerance_with_modifiers` WR1).
@@ -51,7 +64,16 @@ pub(super) fn first(t: &Tolerance<On>) -> Ap242Edition {
     use Ap242Edition::{First, Fourth, Second};
     let written = t.modifiers.iter().filter(|m| m.in_an_edition());
     let modifiers = written.map(|m| match m {
-        ToleranceModifier::Other(_) => Fourth,
+        ToleranceModifier::ContinuousFeatures
+        | ToleranceModifier::DerivedFeature
+        | ToleranceModifier::EachElement
+        | ToleranceModifier::Individually
+        | ToleranceModifier::OffsetZone
+        | ToleranceModifier::SeparateZones
+        | ToleranceModifier::Stock
+        | ToleranceModifier::UnspecifiedAngularOffset
+        | ToleranceModifier::UnspecifiedLinearOffset
+        | ToleranceModifier::VariableAngle => Fourth,
         ToleranceModifier::CircleA if centre::only(&t.items) => Fourth,
         ToleranceModifier::MaximumMaterial
         | ToleranceModifier::LeastMaterial
@@ -93,9 +115,13 @@ pub(super) fn unwritten(t: &Tolerance<On>) -> Vec<(Option<&str>, &str)> {
     for t in t.frames() {
         let own = t.modifiers.iter().filter(|m| !m.in_an_edition());
         out.extend(own.map(|m| (None, m.word())));
-        for d in t.datums.iter().flat_map(|c| &c.0) {
-            let of_datum = d.modifiers.iter().filter(|m| !m.in_an_edition());
-            out.extend(of_datum.map(|m| (Some(d.letters.as_str()), m.word())));
+        for c in &t.datums {
+            let common = c.modifiers.iter().filter(|m| !m.in_an_edition());
+            out.extend(common.map(|m| (Some(""), m.word())));
+            for d in &c.references {
+                let of_datum = d.modifiers.iter().filter(|m| !m.in_an_edition());
+                out.extend(of_datum.map(|m| (Some(d.letters.as_str()), m.word())));
+            }
         }
     }
     out
@@ -104,12 +130,17 @@ pub(super) fn unwritten(t: &Tolerance<On>) -> Vec<(Option<&str>, &str)> {
 /// The references `all` with the modifiers an edition has.
 pub(super) fn as_written(all: &[Compartment]) -> Cow<'_, [Compartment]> {
     let known = |d: &DatumRef| d.modifiers.iter().all(DatumModifier::in_an_edition);
-    if all.iter().flat_map(|c| &c.0).all(known) {
+    if all.iter().all(|c| {
+        c.modifiers.iter().all(DatumModifier::in_an_edition) && c.references.iter().all(known)
+    }) {
         return Cow::Borrowed(all);
     }
     let mut all = all.to_vec();
-    for d in all.iter_mut().flat_map(|c| &mut c.0) {
-        d.modifiers.retain(DatumModifier::in_an_edition);
+    for c in &mut all {
+        c.modifiers.retain(DatumModifier::in_an_edition);
+        for d in &mut c.references {
+            d.modifiers.retain(DatumModifier::in_an_edition);
+        }
     }
     Cow::Owned(all)
 }
@@ -141,8 +172,14 @@ pub(super) fn modifiers_fit(t: &Tolerance<On>, on: Toleranced<'_>) -> Check {
         return Err(no(second));
     }
     // The two that came with edition 4: a group has two components or more.
-    if let Some(m) =
-        first.filter(|m| matches!(m, ToleranceModifier::Other(_)) && t.elements_of(items).len() < 2)
+    let of_a_group = |m: &&ToleranceModifier| {
+        matches!(
+            m,
+            ToleranceModifier::EachElement | ToleranceModifier::Individually
+        )
+    };
+    if let Some(m) = first.filter(of_a_group)
+        && t.elements_of(items).len() < 2
     {
         return Err(no(m));
     }

@@ -156,6 +156,9 @@ fn each_thing_a_record_does_not_hold_is_one_entry_and_the_record_stays() {
         ("TOLERANCE_ZONE('',$,#1,.F.,(#43),#44)",
             "DIRECTED_TOLERANCE_ZONE('',$,#1,.F.,(#43),#44,.PARALLEL.)", "",
             lost(43, Loss::Entity(word("DIRECTED_TOLERANCE_ZONE")))),
+        ("TOLERANCE_ZONE('',$,#1,.F.,(#43),#44)",
+            "DIRECTED_TOLERANCE_ZONE('',$,#1,.F.,(#43),#44,.SYMMETRICAL_TO.)", "",
+            lost(43, Loss::Entity(word("DIRECTED_TOLERANCE_ZONE")))),
         // Its datum references (Table 15): a value that is none.
         (datum, "(#60,SIMPLE_DATUM_REFERENCE_MODIFIER(.MAXIMUM_MATERIAL_REQUIREMENT.))",
             "#60=DATUM_REFERENCE_MODIFIER_WITH_VALUE(.CIRCULAR_OR_CYLINDRICAL.,$);",
@@ -187,6 +190,180 @@ fn each_thing_a_record_does_not_hold_is_one_entry_and_the_record_stays() {
         }
         assert_eq!(parts, whole.parts, "{new} {more}");
     }
+}
+
+/// A filter of the flatness #46, as the records `more`, and what is said of it: its
+/// specification, its word and its values.
+fn filters(more: &str) -> Vec<(u64, String, Vec<Option<f64>>)> {
+    let whole = changed("", "", "");
+    let got = changed("", "", more);
+    assert_eq!(got.skipped, vec![], "{more}");
+    assert_eq!(got.parts, whole.parts, "{more}");
+    let filter = |p: Partial| match (p.entity, p.lost) {
+        (
+            46,
+            Loss::Filter {
+                specification,
+                word,
+                lengths_mm,
+                ..
+            },
+        ) => (specification, word, lengths_mm),
+        other => panic!("{more}: {other:?}"),
+    };
+    got.partial.into_iter().map(filter).collect()
+}
+
+/// The filters a file states of a tolerance are said at that tolerance, each with its word and
+/// values: a cut-off length of 0.8 mm, one in inches, and a number of undulations, which is no
+/// length. Those of a feature or a property are not the tolerance's.
+#[test]
+fn the_filters_of_a_tolerance_are_said_with_it() {
+    let cut_off = "#63=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.8),#5);";
+    let said = |k, w: &str, v: &[Option<f64>]| (k, w.to_owned(), v.to_vec());
+    let one = format!(
+        "#61=GPS_FILTRATION_SPECIFICATION(#46,(#62));
+#62=GPS_FILTER(GPS_FILTRATION_ENUMERATION(.GAUSSIAN.),(#63));{cut_off}"
+    );
+    assert_eq!(filters(&one), [said(61, "GAUSSIAN", &[Some(0.8)])]);
+    // One that is listed twice is said once.
+    let twice = one.replace("(#62)", "(#62,#62)");
+    assert_eq!(filters(&twice), [said(61, "GAUSSIAN", &[Some(0.8)])]);
+    // Two that differ in what is no length are two.
+    let undulations = "#61=GPS_FILTRATION_SPECIFICATION(#46,(#62,#64));
+#62=GPS_FILTER(GPS_FILTRATION_ENUMERATION(.CUTOFF_UPR.),(#65));
+#64=GPS_FILTER(GPS_FILTRATION_ENUMERATION(.CUTOFF_UPR.),(#66));
+#65=(MEASURE_WITH_UNIT(COUNT_MEASURE(50.),#67)RATIO_MEASURE_WITH_UNIT());
+#66=(MEASURE_WITH_UNIT(COUNT_MEASURE(100.),#67)RATIO_MEASURE_WITH_UNIT());
+#67=(NAMED_UNIT(*)RATIO_UNIT());";
+    let got = changed("", "", undulations).partial;
+    let of = |p: &Partial| match &p.lost {
+        Loss::Filter { filter, .. } => *filter,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(got.iter().map(of).collect::<Vec<_>>(), [Some(62), Some(64)]);
+    // Two filters of one specification, and another specification.
+    let more = format!(
+        "#61=GPS_FILTRATION_SPECIFICATION(#46,(#62,#64));
+#62=GPS_FILTER(GPS_FILTRATION_ENUMERATION(.SPLINE.),(#63));{cut_off}
+#64=GPS_FILTER(GPS_FILTRATION_ENUMERATION(.CUTOFF_UPR.),(#65,#66));
+#65=(MEASURE_WITH_UNIT(COUNT_MEASURE(50.),#67)RATIO_MEASURE_WITH_UNIT());
+#66=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#68);
+#67=(NAMED_UNIT(*)RATIO_UNIT());
+#68=(CONVERSION_BASED_UNIT('INCH',#69)LENGTH_UNIT()NAMED_UNIT(#70));
+#69=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5);
+#70=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);
+#71=GPS_FILTRATION_SPECIFICATION(#46,(#72));
+#72=GPS_FILTER(GEOMETRIC_TOLERANCE_MODIFIER(.PEAK_HEIGHT.),(#63));"
+    );
+    let got = filters(&more);
+    let inch = got[1].2[1].unwrap();
+    assert!((inch - 2.54).abs() < 1e-12, "{inch}");
+    let want = [
+        said(61, "SPLINE", &[Some(0.8)]),
+        said(61, "CUTOFF_UPR", &[None, Some(inch)]),
+        said(71, "PEAK_HEIGHT", &[Some(0.8)]),
+    ];
+    assert_eq!(got, want);
+    for of in ["#22", "#1"] {
+        assert_eq!(filters(&one.replace("(#46,", &format!("({of},"))), []);
+    }
+    // A tolerance that is not read has them too.
+    let bare = format!("#60=GEOMETRIC_TOLERANCE('','',#40,#20);{one}").replace("(#46,", "(#60,");
+    let got = changed("", "", &bare);
+    let filter = Loss::Filter {
+        specification: 61,
+        filter: Some(62),
+        word: "GAUSSIAN".into(),
+        lengths_mm: vec![Some(0.8)],
+    };
+    assert_eq!(got.skipped[0].lost, [filter]);
+}
+
+/// A specification or a filter that is broken, is something else or leads back to itself, to the
+/// tolerance or to its own specification is said without what cannot be read, and the tolerance
+/// stays.
+#[test]
+fn a_filter_that_is_broken_or_leads_back_is_said_and_nothing_more() {
+    let gaussian = "GPS_FILTRATION_ENUMERATION(.GAUSSIAN.)";
+    let long = format!("GPS_FILTRATION_ENUMERATION(.{}.)", "A".repeat(300));
+    let filter = |kind: &str, values: &str| {
+        format!("#61=GPS_FILTRATION_SPECIFICATION(#46,(#62));#62=GPS_FILTER({kind},{values});")
+    };
+    let long_word = "A".repeat(200);
+    let cases: [(String, &str, &[Option<f64>]); 15] = [
+        // No filter, none that is there, and what is none.
+        ("#61=GPS_FILTRATION_SPECIFICATION(#46);".into(), "", &[]),
+        ("#61=GPS_FILTRATION_SPECIFICATION(#46,$);".into(), "", &[]),
+        ("#61=GPS_FILTRATION_SPECIFICATION(#46,());".into(), "", &[]),
+        (
+            "#61=GPS_FILTRATION_SPECIFICATION(#46,(#99));".into(),
+            "",
+            &[],
+        ),
+        (
+            "#61=GPS_FILTRATION_SPECIFICATION(#46,('x'));".into(),
+            "",
+            &[],
+        ),
+        // Itself, and the tolerance.
+        (
+            "#61=GPS_FILTRATION_SPECIFICATION(#46,(#61));".into(),
+            "",
+            &[],
+        ),
+        ("#61=GPS_FILTRATION_SPECIFICATION(#46,#46);".into(), "", &[]),
+        // A filter without a word or values.
+        (filter("$", "$"), "", &[]),
+        (filter("'GAUSSIAN'", "()"), "", &[]),
+        (filter(gaussian, "#40"), "GAUSSIAN", &[Some(0.1)]),
+        (filter(&long, "()"), &long_word, &[]),
+        // Values that lead back, to the filter, to its specification and to the tolerance.
+        (filter(gaussian, "(#62,#61,#46)"), "GAUSSIAN", &[None; 3]),
+        (filter(gaussian, "(#99,$,1.5)"), "GAUSSIAN", &[None; 3]),
+        // A value whose unit is the value, and one whose unit is made of itself.
+        (
+            filter(gaussian, "(#63)") + "#63=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.),#63);",
+            "GAUSSIAN",
+            &[None],
+        ),
+        (
+            filter(gaussian, "(#63)")
+                + "#63=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.),#64);
+#64=(CONVERSION_BASED_UNIT('X',#63)LENGTH_UNIT()NAMED_UNIT($));",
+            "GAUSSIAN",
+            &[None],
+        ),
+    ];
+    for (more, word, values) in cases {
+        let want = [(61, word.to_owned(), values.to_vec())];
+        assert_eq!(filters(&more), want, "{more}");
+    }
+    // One of nothing, of itself or of what is not there is no tolerance's.
+    for of in ["$", "#61", "#99", "'x'"] {
+        let more = format!("#61=GPS_FILTRATION_SPECIFICATION({of},(#61));");
+        assert_eq!(filters(&more), [], "{more}");
+    }
+}
+
+/// Thousands of specifications of one tolerance that name one filter of thousands of values: the
+/// record's list ends where every record's does, and the read goes through no more than its room.
+#[test]
+fn the_filters_that_specifications_share_are_within_the_room_of_the_file() {
+    let count = 3_000;
+    let mut more = "#900=GPS_FILTER(GPS_FILTRATION_ENUMERATION(.HULL.),(".to_owned();
+    more += &vec!["#40"; count].join(",");
+    more += "));";
+    for k in 0..count {
+        more += &format!("#{}=GPS_FILTRATION_SPECIFICATION(#46,(#900));\n", 1000 + k);
+    }
+    let got = changed("", "", &more);
+    assert_eq!(got.parts, changed("", "", "").parts);
+    let (last, filters) = got.partial.split_last().unwrap();
+    assert_eq!(last, &lost(46, Loss::More));
+    // 16 members for each entity and for 1024 more, of the 3001 each one asks for.
+    let entities = 32 + count;
+    assert_eq!(filters.len(), 16 * (entities + 1024) / (count + 1));
 }
 
 /// A relationship from the plane to the toleranced feature, against the practice, is not named:
@@ -414,13 +591,113 @@ fn a_common_datums_modifiers_are_with_their_datum() {
 #61=DATUM_REFERENCE_ELEMENT('',$,#1,.F.,#32,(SIMPLE_DATUM_REFERENCE_MODIFIER(.FREE_STATE.)));",
     );
     assert_eq!((&got.skipped, &got.partial), (&vec![], &vec![]));
-    let datums = &got.parts[0].pmi.tolerances[0].datums[0].0;
+    let datums = &got.parts[0].pmi.tolerances[0].datums[0].references;
     let modifiers: Vec<_> = datums.iter().map(|d| d.modifiers.as_slice()).collect();
     assert_eq!(modifiers, [&[][..], &[DatumModifier::FreeState]]);
 }
 
-/// A common datum's compartment has no record of a modifier of its own, so the tolerance is
-/// skipped and the modifier said with it, a material one too; a single datum's is still held.
+/// The compartment has its own material and distance, independent of B's material.
+/// A simple instance and a complex one give the same references and the same entity ids.
+#[test]
+fn the_common_datum_and_its_elements_keep_their_own_modifiers() {
+    let old = "DATUM_REFERENCE_COMPARTMENT('',$,#1,.F.,#32,(SIMPLE_DATUM_REFERENCE_MODIFIER(.MAXIMUM_MATERIAL_REQUIREMENT.)))";
+    let args = "COMMON_DATUM_LIST((#60,#61)),(SIMPLE_DATUM_REFERENCE_MODIFIER(.LEAST_MATERIAL_REQUIREMENT.),#63)";
+    let more = "#60=DATUM_REFERENCE_ELEMENT('',$,#1,.F.,#32,$);
+#61=DATUM_REFERENCE_ELEMENT('',$,#1,.F.,#62,(SIMPLE_DATUM_REFERENCE_MODIFIER(.MAXIMUM_MATERIAL_REQUIREMENT.)));
+#62=DATUM('',$,#1,.F.,'B');
+#63=DATUM_REFERENCE_MODIFIER_WITH_VALUE(.DISTANCE.,#7);";
+    let simple = format!("DATUM_REFERENCE_COMPARTMENT('',$,#1,.F.,{args})");
+    let complex = format!(
+        "(DATUM_REFERENCE_COMPARTMENT()GENERAL_DATUM_REFERENCE({args})SHAPE_ASPECT('',$,#1,.F.))"
+    );
+    let got = changed(old, &simple, more);
+    assert_eq!(got, changed(old, &complex, more));
+    assert_eq!((&got.skipped, &got.partial), (&vec![], &vec![]));
+    assert_eq!(got.parts[0].ids.tolerances[0].datums, [32, 62]);
+    let c = &got.parts[0].pmi.tolerances[0].datums[0];
+    assert_eq!(
+        c.references,
+        [one("A", None), one("B", Some(Material::Maximum))]
+    );
+    assert_eq!(
+        c.modifiers,
+        [
+            DatumModifier::LeastMaterial,
+            DatumModifier::Valued {
+                kind: scx_step::pmi::DatumValue::Distance,
+                value_mm: 12.0,
+            },
+        ]
+    );
+}
+
+/// The limit of 64 applies separately to the list and each of its elements. Beyond it
+/// the modifier is a loss of the common datum.
+#[test]
+fn the_common_datums_own_modifiers_have_the_same_bound_as_an_elements() {
+    let old = "#32,(SIMPLE_DATUM_REFERENCE_MODIFIER(.MAXIMUM_MATERIAL_REQUIREMENT.))";
+    let more = "#60=DATUM_REFERENCE_ELEMENT('',$,#1,.F.,#32,(SIMPLE_DATUM_REFERENCE_MODIFIER(.FREE_STATE.)));
+#61=DATUM_REFERENCE_ELEMENT('',$,#1,.F.,#62,$);
+#62=DATUM('',$,#1,.F.,'B');";
+    let full = "SIMPLE_DATUM_REFERENCE_MODIFIER(.BASIC.),".repeat(64);
+    let own = format!("({full}SIMPLE_DATUM_REFERENCE_MODIFIER(.FREE_STATE.))");
+    let got = changed(old, &format!("COMMON_DATUM_LIST((#60,#61)),{own}"), more);
+    assert_eq!(got.skipped, vec![]);
+    let c = &got.parts[0].pmi.tolerances[0].datums[0];
+    assert_eq!(c.modifiers, [DatumModifier::Basic]);
+    assert_eq!(c.references[0].modifiers, [DatumModifier::FreeState]);
+    assert_eq!(
+        got.partial,
+        [lost(
+            43,
+            Loss::DatumModifier {
+                letters: String::new(),
+                word: "FREE_STATE".into(),
+                value_mm: None,
+            }
+        )]
+    );
+}
+
+/// The schema asks for two elements. A list of one still says which datum is meant and reads as
+/// that datum with the element's modifiers. Where the list has modifiers of its own beside them,
+/// a single datum has no second place for those: the tolerance is skipped and they are said. An
+/// empty list names no datum.
+#[test]
+fn a_common_datum_list_of_one_is_its_datum() {
+    let old = "#32,(SIMPLE_DATUM_REFERENCE_MODIFIER(.MAXIMUM_MATERIAL_REQUIREMENT.))";
+    let more = "#60=DATUM_REFERENCE_ELEMENT('',$,#1,.F.,#32,(SIMPLE_DATUM_REFERENCE_MODIFIER(.FREE_STATE.)));";
+    let a = DatumRef {
+        modifiers: vec![DatumModifier::FreeState],
+        ..one("A", None)
+    };
+    for own in ["$", "()"] {
+        let got = changed(old, &format!("COMMON_DATUM_LIST((#60)),{own}"), more);
+        assert_eq!((&got.skipped, &got.partial), (&vec![], &vec![]), "{own}");
+        let datums = &got.parts[0].pmi.tolerances[0].datums;
+        assert_eq!(datums[..], [a.clone().into()], "{own}");
+    }
+    let said = |word: &str, letters: &str| Loss::DatumModifier {
+        letters: letters.into(),
+        word: word.into(),
+        value_mm: None,
+    };
+    let own = "(SIMPLE_DATUM_REFERENCE_MODIFIER(.BASIC.))";
+    for (list, lost) in [
+        ("(#60)", vec![said("BASIC", ""), said("FREE_STATE", "A")]),
+        ("()", vec![said("BASIC", "")]),
+    ] {
+        let got = changed(old, &format!("COMMON_DATUM_LIST({list}),{own}"), more);
+        let [skipped] = &got.skipped[..] else {
+            panic!("{list}: {:?}", got.skipped)
+        };
+        assert_eq!(skipped.why, Skip::DatumReference, "{list}");
+        assert_eq!(skipped.lost, lost, "{list}");
+    }
+}
+
+/// The first element names a feature instead of a datum. The skipped tolerance lists
+/// the compartment's modifiers, including a material modifier.
 #[test]
 fn a_common_datums_own_material_modifier_is_said_with_the_skipped_tolerance() {
     for (word, more) in [
@@ -434,7 +711,7 @@ fn a_common_datums_own_material_modifier_is_said_with_the_skipped_tolerance() {
         let got = changed(
             "#32,(SIMPLE_DATUM_REFERENCE_MODIFIER(.MAXIMUM_MATERIAL_REQUIREMENT.))",
             &format!("COMMON_DATUM_LIST((#60,#61)),({own})"),
-            "#60=DATUM_REFERENCE_ELEMENT('',$,#1,.F.,#32,$);
+            "#60=DATUM_REFERENCE_ELEMENT('',$,#1,.F.,#30,$);
 #61=DATUM_REFERENCE_ELEMENT('',$,#1,.F.,#32,(SIMPLE_DATUM_REFERENCE_MODIFIER(.MAXIMUM_MATERIAL_REQUIREMENT.)));",
         );
         let said = |word: &str| Loss::DatumModifier {
@@ -582,7 +859,7 @@ ENDSEC;{end}"
 fn a_written_file_has_no_entry_and_the_entries_come_along_onto_the_bodies() {
     let (bodies, mut pmi) = every_kind();
     pmi.tolerances[5].zone = Zone::Unknown;
-    pmi.tolerances[1].datums = vec![Compartment(vec![
+    pmi.tolerances[1].datums = vec![Compartment::new(vec![
         one("A", None),
         one("B", Some(Material::Maximum)),
     ])];
@@ -703,7 +980,7 @@ fn a_reference_never_goes_over_to_another_datum_of_its_letters() {
 #[test]
 fn the_datums_entities_stay_beside_their_records() {
     let (bodies, mut pmi) = every_kind();
-    pmi.tolerances[1].datums = vec![Compartment(vec![one("B", None), one("A", None)])];
+    pmi.tolerances[1].datums = vec![Compartment::new(vec![one("B", None), one("A", None)])];
     let mut lower = pmi.tolerances[2].clone();
     lower.value_mm = 0.1;
     pmi.tolerances[2].lower = vec![lower];
@@ -754,7 +1031,7 @@ fn the_datums_entities_stay_beside_their_records() {
         assert_eq!(pmi.tolerances.len(), ids.tolerances.len());
         for (t, f) in pmi.tolerances.iter().zip(&ids.tolerances) {
             let refs = |t: &Tolerance<I>| {
-                let refs = t.datums.iter().flat_map(|c| &c.0);
+                let refs = t.datums.iter().flat_map(|c| &c.references);
                 refs.map(|d| d.letters.clone()).collect::<Vec<_>>()
             };
             agree(t.frames().into_iter().map(refs).collect(), frames(f));
@@ -1269,7 +1546,7 @@ fn the_zone_of_a_simple_tolerance_without_a_record_is_said_with_it() {
 fn referred(read: &Read) -> (Vec<&str>, &[u64]) {
     let part = &read.parts[0];
     let datums = part.pmi.tolerances[0].datums.iter();
-    let letters = datums.flat_map(|c| c.0.iter().map(|d| d.letters.as_str()));
+    let letters = datums.flat_map(|c| c.references.iter().map(|d| d.letters.as_str()));
     (letters.collect(), &part.ids.tolerances[0].datums)
 }
 
@@ -1348,7 +1625,7 @@ fn a_datum_system_is_the_same_in_each_way_it_is_written() {
     // The modifiers of each reference of the tolerance's one compartment.
     let held_by = |got: &Read| -> Vec<Vec<DatumModifier>> {
         assert_eq!((&got.skipped, &got.partial), (&vec![], &vec![]));
-        let datums = &got.parts[0].pmi.tolerances[0].datums[0].0;
+        let datums = &got.parts[0].pmi.tolerances[0].datums[0].references;
         datums.iter().map(|d| d.modifiers.clone()).collect()
     };
     let got = changed(&compartment, &complex(kind, "#32", moved), "");
@@ -1949,9 +2226,15 @@ fn a_material_modifier_is_held_or_said() {
         let tolerance = &got.parts[0].pmi.tolerances[0];
         let held: Vec<_> = match &got.skipped[..] {
             [] => tolerance.datums[0]
-                .0
+                .references
                 .iter()
                 .filter_map(DatumRef::material)
+                .chain(
+                    tolerance.datums[0]
+                        .modifiers
+                        .iter()
+                        .filter_map(DatumModifier::material),
+                )
                 .collect(),
             [s] => {
                 assert_eq!((s.entity, &s.why), (43, &Skip::DatumReference));
@@ -1993,11 +2276,8 @@ fn a_material_modifier_is_held_or_said() {
             let want = (true, vec![material], rest.collect());
             assert_eq!(read(element, "#32", words), want, "{element} {words:?}");
         }
-        // A common datum, by its list or its entity, and a feature are no datum of a reference.
-        for (base, letters) in [(common, ""), ("#62", "A-A"), ("#30", "")] {
-            if element && base == common {
-                continue;
-            }
+        // A COMMON_DATUM entity and a feature are no datum of a reference.
+        for (base, letters) in [("#62", "A-A"), ("#30", "")] {
             for words in [&[M][..], &[L], &[T], &[M, L, T]] {
                 let said = words.iter().map(|w| (letters.to_owned(), (*w).to_owned()));
                 let want = (false, vec![], said.collect());
@@ -2009,8 +2289,16 @@ fn a_material_modifier_is_held_or_said() {
             }
         }
     }
-    // A common datum with an empty list has no modifier of its own.
-    assert_eq!(read(false, common, &[]), (true, vec![], vec![]));
+    // Only the first material modifier of the whole compartment is held.
+    for (words, held, rest) in [
+        (&[][..], vec![], vec![]),
+        (&[M], vec![max], vec![]),
+        (&[L], vec![least], vec![]),
+        (&[T], vec![], vec![]),
+        (&[M, L, T], vec![max], vec![(String::new(), L.to_owned())]),
+    ] {
+        assert_eq!(read(false, common, words), (true, held, rest));
+    }
     let frame = "GEOMETRIC_TOLERANCE_WITH_MODIFIERS((.MAXIMUM_MATERIAL_REQUIREMENT.))";
     for (own, material, other) in [
         (

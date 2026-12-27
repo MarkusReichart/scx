@@ -144,12 +144,6 @@ impl Fits {
     }
 }
 
-/// The faces edge `e` lies between.
-fn faces_of(body: &Brep, e: EdgeId) -> Vec<FaceId> {
-    body.edge(e)
-        .map_or_else(Vec::new, |e| e.fins().map(|f| f.face).collect())
-}
-
 /// Whether `corner` is one the flat face is asked at: a filling and a cutting chamfer and one
 /// sharp edge.
 fn asked(
@@ -253,7 +247,7 @@ fn read(
     };
     let side_faces = [off(0)?, off(1)?];
     let sharp = body.edge(*eu).ok_or(shape)?;
-    let beside = faces_of(body, *eu);
+    let beside = body.edge_faces(*eu);
     if side_faces[0] == side_faces[1] || !side_faces.iter().all(|f| beside.contains(f)) {
         return Err(shape.into());
     }
@@ -733,8 +727,10 @@ fn past_a_flat_end(
     tol: f64,
 ) -> bool {
     let read = || {
-        let e = run.sole();
-        let v = body.edge(e)?.ends().get(leave.end()).copied()?;
+        // of a pair (row PF7118) its outer end, and the piece that ends there
+        let link = run.along(body).ok()?;
+        let v = link.ends(body).ok()?.get(leave.end()).copied()?;
+        let e = link.at_end(leave.end());
         let (_, Ok(fits)) = found.iter().find(|(x, _)| *x == v)? else {
             return None;
         };
@@ -752,14 +748,12 @@ fn past_a_flat_end(
             // the corner's end by the short way from V; the leave on the side of V's section it
             // was traced on, within a turn of it
             to_end -= period * (to_end / period).round();
-            let EdgeShape::Curve { interval, .. } = body.edge(e)?.shape() else {
-                return None;
-            };
+            let (_, [first, last]) = link.curve(body).ok()?;
             let [lo, hi] = leave.t();
             let beyond = if leave.end() == 0 {
-                lo.max(hi) <= interval.min()
+                lo.max(hi) <= first
             } else {
-                lo.min(hi) >= interval.max()
+                lo.min(hi) >= last
             };
             to_leave = to_leave.rem_euclid(period) - if beyond { 0.0 } else { period };
         }
@@ -884,8 +878,8 @@ pub(crate) fn faces_at(
             }
         }
         if matches!(bends.as_slice(), [p, q] if p != q) {
-            out.extend(faces_of(body, a));
-            out.extend(faces_of(body, b));
+            out.extend(body.edge_faces(a));
+            out.extend(body.edge_faces(b));
         }
     }
     Ok(out.into_iter().collect())
@@ -915,7 +909,7 @@ pub(crate) fn on_planes(
         let mut here = Vec::new();
         let mut planes = true;
         for &e in corner.blended().iter().chain(corner.others()) {
-            for f in faces_of(body, e) {
+            for f in body.edge_faces(e) {
                 if !matches!(surface(body, f), Some(Surface::Nurbs(_)))
                     || here.iter().any(|(x, _)| *x == f)
                 {
@@ -976,7 +970,7 @@ pub(crate) fn corner(
     for (slot, s) in fits.sides.iter().enumerate() {
         let mut mine = None;
         for &x in &ends {
-            if face_at(all, x)?.sole() == s.edge {
+            if face_at(all, x)?.covers(s.edge) {
                 mine = Some(x);
             }
         }

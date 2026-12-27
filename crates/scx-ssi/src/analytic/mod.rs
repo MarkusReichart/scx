@@ -42,6 +42,9 @@
 //!   cylinder's and tangent to it (Viviani's curve), and two cylinders of unequal radii at
 //!   right angles, internally tangent (the tangent tee): the nodal pairs, two exact rational
 //!   quartic lobes through the node by projection from it (research 74 §82);
+//! - a sphere and a cylinder a rounding off touching inside it at one point, for a caller that
+//!   asks [`near_node`]: the lobes of the pair that touches, outside a ball about the touch
+//!   (`nodal.rs`, row PF10173);
 //! - a ring torus and a plane touching its inner equator: the third nodal pair, from
 //!   [`section_by_plane`];
 //! - a screw sweep's wall and a cylinder on its axis: the helices where the profile meets
@@ -61,6 +64,9 @@
 //!   tangent of its centre circle, or two ring tori on parallel axes whose level centre
 //!   circles touch), where the extents keep out the crossing curve: the shared meridian,
 //!   tangent (`bend.rs`, row PF1571);
+//! - two ring tori of one tube radius on parallel axes, centres level, their extents on the outside
+//!   of the centre circles, crossing, touching or apart: the branch of a hyperbola lifted onto the
+//!   tubes, as proved cubics (`level.rs`, issue #636);
 //! - two ring tori linked and touching along two circles (each centre on the other's centre
 //!   circle, the axes square to each other and to the line of centres, the tube radii adding
 //!   up to the common major radius): the two contact circles, tangent, cut where they cross
@@ -99,7 +105,8 @@
 //! One rule decides tangency, here and in the coaxial sections: two crossings whose surfaces
 //! part by no more than the tolerance between them (a cap, a lens or a strip no deeper than
 //! it) are one tangent piece at the deepest point; a miss within the tolerance is the same
-//! touch. A sphere's cap, a cylinder's strip between two lines, a torus's tube top, a
+//! touch. A sphere's cap is one only where it is proved thinner than the document's zone, as two
+//! spheres' lens is ([`ball_at_plane`]). A sphere's cap, a cylinder's strip between two lines, a torus's tube top, a
 //! cone's thin sector between two generators and two meridians' lens are each measured by
 //! that depth, not by the width between the crossings.
 //!
@@ -146,6 +153,7 @@
 //!
 //! | a sphere and a cylinder or ring torus | the touch point where the centre stands the radii's sum from the spine (or, the sphere inside, their difference), or empty past it | every crossing (a quartic) |
 //! | a ring torus and a cylinder, axes parallel, extents on opposite sides of the plane through the axes | the rulings' crossings and touches of the meridians on that plane, or empty | a tilt moving a point past the tolerance, a miss between the tolerance and its slack, extents on one side (a quartic) |
+//! | two ring tori of one tube radius, axes parallel, centres level, extents outside the centre circles | the hyperbola's branch lifted onto the tubes, as cubics stating their distance from both | tubes unlike or not level by more than a rounding, an overlap within two tolerances, an extent inside a centre circle |
 //! | two ring tori linked, each centre on the other's centre circle, axes square, tube radii adding up to the major radius | the two contact circles, tangent, cut at their crossing (a branch point) | a departure from any of those past the tolerance |
 //!
 //! A curve that runs through a branch point is cut there: the surfaces are tangent at it,
@@ -165,6 +173,7 @@ mod crossing;
 mod extruded;
 mod flat;
 mod generator;
+mod level;
 mod linked;
 mod meridian_apart;
 mod meridian_plane;
@@ -172,6 +181,8 @@ mod mirrored;
 mod nodal;
 mod oblique;
 mod overlap;
+mod paired;
+mod polygon;
 mod quadric;
 mod sampled;
 mod screw;
@@ -181,7 +192,7 @@ mod screw_meridian;
 mod screw_plane;
 mod screw_touch;
 mod section;
-pub(crate) use section::{beside_tangents, may_meet};
+pub(crate) use section::{beside_tangents, may_meet, unresolved_touch};
 mod spindle;
 mod swept;
 mod tangent_cones;
@@ -199,6 +210,7 @@ use scx_curve::Curve;
 use scx_num::cert::{Decision, DecisionSite, Proofs};
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
+use scx_num::interval::Ivl;
 use scx_num::units::{Accuracy, Length, Resolution, coincident};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
@@ -323,6 +335,15 @@ pub struct IntersectionPoint {
     /// cross, the surfaces tangent), `Transversal` for a crossing curve whose piece inside
     /// the extents is no longer than the tolerance.
     pub contact: Contact,
+    /// Whether the point stands for a plane's section round a cone's apex that no edge of the
+    /// tolerance can carry, though the plane is farther than the tolerance from the apex, so
+    /// that the tip past it is real. Either every point of the section lies within the
+    /// tolerance of an edge the cone's face has there: it is given by points alone, several
+    /// along a longer one. Or it is an ellipse that passes the cone's axis within half the
+    /// tolerance, where it has no pcurve on the cone: its curve is given, and this point is its
+    /// nearest to the axis. The rest of such an ellipse may lie far from every edge of the face,
+    /// and a face that leaves the point out may hold a piece that an edge can carry.
+    pub narrow: bool,
 }
 
 /// One piece of two coincident patches' overlap: the same region on both, a convex polygon
@@ -426,7 +447,7 @@ pub enum ThinLens {
     /// it (the 12-14 ruling on sub-resolution lenses by operation: removing the lens there
     /// breaks the union into two solids at the line).
     Cross,
-    /// A cone and a cylinder on parallel axes that the caller has decided to cross: the
+    /// A cone and a cone or cylinder on parallel axes that the caller has decided to cross: the
     /// lens of two crossing walls closes on them past a rim, where it is as deep as the walls'.
     /// Read alone they touch there by the depth rule ([`quadric`]'s parallel walls, against the
     /// reach); told so, their section, never a touch. As [`Self::Cross`] for any other pair.
@@ -720,6 +741,35 @@ pub fn shared_crescent(
 pub fn spheres_cross(a: &Sphere, b: &Sphere, tol: f64, zone: f64) -> bool {
     let d = (b.frame().origin() - a.frame().origin()).length();
     coaxial::balls_cross([a.radius().mm(), b.radius().mm()], d, tol, zone)
+}
+
+/// How a whole ball and a whole plane stand to one another ([`ball_at_plane`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BallAtPlane {
+    /// They meet nowhere, by more than the tolerance.
+    Apart,
+    /// One touch: within the tolerance of each other, or the cap between them proved thinner than
+    /// the document's zone.
+    Touch {
+        /// How deep the ball stands past the plane, enclosed; below 0 across a gap.
+        depth: Ivl,
+    },
+    /// They cross in a circle.
+    Crosses {
+        /// How far the circle's middle, and the plane, stand from the ball's centre along the
+        /// plane's normal, enclosed.
+        along: Ivl,
+        /// The circle's radius, enclosed.
+        radius: Ivl,
+    },
+}
+
+/// How [`intersect`] reads the whole ball `k` and the whole plane `p` at the tolerance `tol` and
+/// the document's `zone`, both in mm: the one decision of what is a touch and what a crossing. A
+/// cap exactly the zone deep crosses, and one whose enclosed depth straddles the zone.
+#[must_use]
+pub fn ball_at_plane(k: &Sphere, p: &Plane, tol: f64, zone: f64) -> BallAtPlane {
+    section::ball_at_plane(k, p, [tol, zone])
 }
 
 /// The centroid of a polygon's vertices.
@@ -1020,6 +1070,49 @@ pub fn one_sweep(
     swept::pair(x, ae, y, be, tol.mm(), res.zone().mm())
 }
 
+/// What [`near_node`] answers.
+#[derive(Clone, Debug)]
+pub struct NearNode {
+    /// The two lobes of the pair that touches, outside the ball, each stating how far the section
+    /// may stand from it, and the touch.
+    pub answer: Intersection,
+    /// The touch, the ball's centre.
+    pub touch: Point3,
+    /// The ball's radius. In it the walls are within the tolerance of each other, and the section
+    /// runs there with no curve given.
+    pub within: Length,
+}
+
+/// Where a sphere and a cylinder nearly touching inside it at one point meet (row PF10173), but
+/// for a ball about the touch in which the walls are proved within the tolerance of each other.
+/// **The section left out there is real:** a caller takes the answer only where it proves that
+/// none of it matters. `None` for any other pair, one that touches exactly among them
+/// ([`intersect`]'s own), or one that is not settled so.
+#[must_use]
+pub fn near_node(
+    a: &Surface,
+    ae: &Extent2d,
+    b: &Surface,
+    be: &Extent2d,
+    acc: [Accuracy; 2],
+    res: Resolution,
+) -> Option<NearNode> {
+    if !matches!(
+        (a, b),
+        (Surface::Sphere(_), Surface::Cylinder(_)) | (Surface::Cylinder(_), Surface::Sphere(_))
+    ) {
+        return None;
+    }
+    let [acc_a, acc_b] = acc;
+    let tol = coincident(res, acc_a, acc_b).mm();
+    let on = [
+        coaxial::Revolution::of(a, ae)?,
+        coaxial::Revolution::of(b, be)?,
+    ];
+    let clip = clip::Clip::new(clip::Part::of(a, ae)?, clip::Part::of(b, be)?, tol);
+    nodal::near_sphere_cylinder(on.each_ref(), &clip, tol)
+}
+
 /// How [`lens_by`] certifies two NURBS nets one surface over their extents.
 type Certify<'c> = dyn FnMut(&NurbsSurface<3>, &Extent2d, &NurbsSurface<3>, &Extent2d) -> Option<Vec<Overlap>>
     + 'c;
@@ -1056,8 +1149,18 @@ fn lens_by(
     // Two NURBS patches of one plane, one a rectangle net, as the plane and the other (row
     // PF2277). perf: a degree check per NURBS pair; a plane test of the other net's points where
     // one is such a net.
-    if let Some(x) = flat::coplanar(a, ae, b, be, tol, res) {
-        return Closed::Solved(x);
+    match flat::coplanar(a, ae, b, be, tol, res) {
+        Some(Closed::Solved(x)) => return Closed::Solved(x),
+        // Left undecided there: only an exact certificate may still tell them one surface (row PF9811).
+        Some(_) => {
+            if let (Surface::Nurbs(x), Surface::Nurbs(y)) = (a, b)
+                && let Some(o) = certify(x, ae, y, be)
+            {
+                return Closed::Solved(Intersection::Coincident(o));
+            }
+            return Closed::General;
+        }
+        None => {}
     }
     match (a, b) {
         // One net (the pin's `base_coincidence_check`, whose first test is one surface): the
@@ -1188,10 +1291,12 @@ fn lens_by(
         }
         // Two tubes of one radius whose centre lines touch: a straight leg on a bend, or two
         // bends in a row (PF1571); two ring tori linked and touching along two circles
-        // (PF5216, #32155). perf: a few dot products per pair of these kinds.
+        // (PF5216, #32155); two posts' rounded top edges where the posts meet (issue #636). perf:
+        // a few dot products per pair of these kinds.
         (Surface::Torus(_), Surface::Cylinder(_) | Surface::Torus(_))
         | (Surface::Cylinder(_), Surface::Torus(_)) => bend::meridian(a, ae, b, be, tol.mm())
             .or_else(|| linked::touching(a, ae, b, be, tol.mm()))
+            .or_else(|| level::section(a, ae, b, be, tol.mm()))
             .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, res.zone().mm())),
         // A cone and the extrusion of one of its circles (PF2021: a cone's wall slid aslant).
         // perf: a definition match and a few dot products per pair of these kinds.
@@ -1234,8 +1339,7 @@ fn lens_by(
                 Closed::Solved,
             )
         }
-        (Surface::Cylinder(_) | Surface::Cone(_), Surface::Cylinder(_))
-        | (Surface::Cylinder(_), Surface::Cone(_)) => {
+        (Surface::Cylinder(_) | Surface::Cone(_), Surface::Cylinder(_) | Surface::Cone(_)) => {
             coaxial::coaxial_lens(a, ae, b, be, tol, res.zone().mm(), lens)
         }
         _ => coaxial::coaxial(a, ae, b, be, tol, res.zone().mm()),

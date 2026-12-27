@@ -248,7 +248,7 @@ fn beside(
     budget: &mut Budget,
     cx: &Cx<'_>,
 ) -> Result<Beside, InsertError> {
-    let read = scx_bodyq::classify_point_under(body, at, cx.settings.proofs, budget, cx.stop);
+    let read = scx_bodyq::classify_witness_under(body, at, cx.settings.proofs, budget, cx.stop);
     let (faces, concave) = match read {
         Ok(PointClass::In(r)) => {
             let solid = body.region(r).is_some_and(scx_brep::Region::is_solid);
@@ -557,7 +557,10 @@ pub(crate) fn ends_meet(
         if !matches!(ask.section, Section::Chord | Section::Circle) {
             continue;
         }
-        let e = link.sole();
+        // (a pair a support's seam parts, row PF7118, is left to the routes that follow)
+        let Some(e) = link.pieces().single() else {
+            continue;
+        };
         let Some(b) = between(body, (ask, e, false), &asked, &mut flats, budget, cx)? else {
             continue;
         };

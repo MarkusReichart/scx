@@ -135,7 +135,9 @@ pub enum BooleanRefusal {
     },
     /// The result needs an edge no longer than the document's resolution allows: a solid whose thickness is the resolution within rounding (two
     /// blocks whose faces stand the resolution apart, the first less the second, `PF1574`),
-    /// whose edges across it come out a hair under. No body of that resolution holds it; a
+    /// whose edges across it come out a hair under; or a slim cone's tip past a face by more
+    /// than the resolution, whose section by the face lies within it of the cone's own seam, or
+    /// within half of it of the cone's axis (PF8957). No body of that resolution holds it; a
     /// finer document's resolution builds it.
     ShorterThanResolution,
     /// A piece of `operand`'s face `face` lies within coincidence of the other operand's
@@ -954,7 +956,9 @@ fn fact_entities(fact: &Fact) -> Vec<(Operand, Entity)> {
     let (a, b) = (Operand::from_raw(0), Operand::from_raw(1));
     let other = |o: Operand| if o == a { b } else { a };
     match *fact {
-        Fact::FaceOnFace { a: fa, b: fb } => vec![(a, fa.into()), (b, fb.into())],
+        Fact::FaceOnFace { a: fa, b: fb } | Fact::OneCut { a: fa, b: fb } => {
+            vec![(a, fa.into()), (b, fb.into())]
+        }
         Fact::SameEdge { a: ea, b: eb } => vec![(a, ea.into()), (b, eb.into())],
         Fact::EdgeOnFace {
             operand,
@@ -1206,7 +1210,7 @@ impl fmt::Display for BooleanError {
             Self::Unsupported(BooleanUnsupported::Interference(c)) => match c {
                 InterferenceUnsupported::AtCoincidence { gap } => write!(
                     f,
-                    "the gap [{}, {}] mm is the coincidence to within the floating point",
+                    "the gap [{}, {}] mm is too near the coincidence to tell on which side of it",
                     gap.lower(),
                     gap.upper()
                 ),

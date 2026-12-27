@@ -4,7 +4,9 @@
 //! entity's accuracy and the body's resolution, so it holds every point of the exact entity
 //! and every place within the resolution of one.
 
-use scx_curve::{AngleAxis, Curve2, CurveError};
+use core::convert::Infallible;
+
+use scx_curve::{AngleAxis, Curve, Curve2, CurveError, ParamShift};
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Recorded;
 use scx_num::domain::ParamDomain;
@@ -178,6 +180,21 @@ impl UseGeom {
     /// on the knot can cross it.
     #[must_use]
     pub fn stays(&self, axis: ParamAxis, knot: f64, above: bool) -> bool {
+        let Ok(stays) = self.stays_by(axis, knot, above, &mut |_| Ok::<_, Infallible>(()));
+        stays
+    }
+
+    /// [`UseGeom::stays`], told by `charge` how many weights, control points or spans it reads next,
+    /// at most [`READ_AT_ONCE`] and one more; its error ends the read. A chart's spline whose knots
+    /// crowd on the pcurve's parameter, so that a part of it takes in more, is not read and not said to
+    /// stay.
+    fn stays_by<E>(
+        &self,
+        axis: ParamAxis,
+        knot: f64,
+        above: bool,
+        charge: &mut impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<bool, E> {
         let along = |x: f64, y: f64| match axis {
             ParamAxis::U => x,
             ParamAxis::V => y,
@@ -185,7 +202,7 @@ impl UseGeom {
         let side = |s: i32| if above { s >= 0 } else { s <= 0 };
         let near = |x: &Expansion| side(x.sub(&Expansion::of(knot)).sign());
         let (curve, over) = match self {
-            Self::Point(p) => return near(&Expansion::of(along(p.x, p.y))),
+            Self::Point(p) => return Ok(near(&Expansion::of(along(p.x, p.y)))),
             Self::Pcurve { curve, interval } => (curve, *interval),
         };
         match curve {
@@ -195,41 +212,88 @@ impl UseGeom {
                     Expansion::of(along(o.x, o.y)),
                     Expansion::of(along(d.x, d.y)),
                 );
-                [over.min(), over.max()]
+                return Ok([over.min(), over.max()]
                     .iter()
-                    .all(|t| near(&o.add(&d.mul(&Expansion::of(*t)))))
+                    .all(|t| near(&o.add(&d.mul(&Expansion::of(*t))))));
             }
             Curve2::Nurbs(c)
                 if c.domain().min() <= over.min()
                     && over.max() <= c.domain().max()
-                    && c.weights().is_none_or(|w| w.iter().all(|w| *w > 0.0)) =>
+                    && match c.weights() {
+                        None => true,
+                        Some(w) => all_by(w, charge, |w| *w > 0.0)?,
+                    } =>
             {
-                match c.weighted_points().zip(c.weights()) {
-                    None => c
-                        .points()
-                        .iter()
-                        .all(|p| near(&Expansion::of(along(p[0], p[1])))),
-                    Some((q, w)) => q.iter().zip(w).all(|(q, w)| {
-                        let on = Expansion::of(knot).mul(&Expansion::of(*w));
-                        side(Expansion::of(along(q[0], q[1])).sub(&on).sign())
+                return match c.weighted_points().zip(c.weights()) {
+                    None => all_by(c.points(), charge, |p| {
+                        near(&Expansion::of(along(p[0], p[1])))
                     }),
-                }
+                    Some((q, w)) => {
+                        for (q, w) in q.chunks(READ_AT_ONCE).zip(w.chunks(READ_AT_ONCE)) {
+                            charge(q.len() as u64)?;
+                            if !q.iter().zip(w).all(|(q, w)| {
+                                let on = Expansion::of(knot).mul(&Expansion::of(*w));
+                                side(Expansion::of(along(q[0], q[1])).sub(&on).sign())
+                            }) {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                };
             }
             Curve2::AngleLine(l) => {
                 let along = match axis {
                     ParamAxis::U => AngleAxis::U,
                     ParamAxis::V => AngleAxis::V,
                 };
-                l.stays(along, over, knot, above)
+                return Ok(l.stays(along, over, knot, above));
             }
-            _ => {
-                let p = curve.enclose_over(over.min(), over.max());
+            _ => {}
+        }
+        // by its enclosure, so many spans of a spline at once
+        let (knots, shift, chart) = match curve {
+            Curve2::Nurbs(c) => (c.knots(), ParamShift::NONE, None),
+            Curve2::OnChart(c) => match c.curve() {
+                Curve::Nurbs(n) => (n.knots(), c.shift(), Some(c)),
+                _ => (&[][..], ParamShift::NONE, None),
+            },
+            _ => (&[][..], ParamShift::NONE, None),
+        };
+        // a chart's part reads a span or so more at its ends, where its shift is taken back
+        let batch = chart.map_or(READ_AT_ONCE, |_| READ_AT_ONCE / 2);
+        let mut inner = knots
+            .get(
+                knots.partition_point(|&k| shift.apply(k) <= over.min())
+                    ..knots.partition_point(|&k| shift.apply(k) < over.max()),
+            )
+            .unwrap_or_default();
+        let mut from = over.min();
+        loop {
+            let (some, more) = inner.split_at(inner.len().min(batch));
+            let to = match some.last() {
+                Some(&k) if !more.is_empty() => shift.apply(k),
+                _ => over.max(),
+            };
+            if to > from || from == over.min() {
+                let spans = chart.map_or(some.len() + 1, |c| c.spans_over(from, to));
+                if spans > READ_AT_ONCE + 1 {
+                    return Ok(false);
+                }
+                charge(spans as u64)?;
+                let p = curve.enclose_over(from, to);
                 let x = match axis {
                     ParamAxis::U => p.x,
                     ParamAxis::V => p.y,
                 };
-                if above { x.lo >= knot } else { x.hi <= knot }
+                if !(if above { x.lo >= knot } else { x.hi <= knot }) {
+                    return Ok(false);
+                }
             }
+            if more.is_empty() {
+                return Ok(true);
+            }
+            (inner, from) = (more, to);
         }
     }
 
@@ -283,6 +347,25 @@ impl UseGeom {
     }
 }
 
+/// How many of a pcurve's stored numbers, or knots inside a part of its spline (so one span more), are
+/// read between two charges ([`Face::uv_reach_by`]).
+const READ_AT_ONCE: usize = 256;
+
+/// Whether `holds` holds of every one of `all`, each batch of them charged before it is read.
+fn all_by<T, E>(
+    all: &[T],
+    charge: &mut impl FnMut(u64) -> Result<(), E>,
+    holds: impl Fn(&T) -> bool,
+) -> Result<bool, E> {
+    for some in all.chunks(READ_AT_ONCE) {
+        charge(some.len() as u64)?;
+        if !some.iter().all(&holds) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// How far a side of [`FaceRecord::uv_extent`] may fall short of the true extreme: `1e-12`
 /// times the largest coordinate of the uv box `loose` (at least 1), the extent search's
 /// tolerance ([`scx_curve::Curve2::extent_over`]).
@@ -312,10 +395,18 @@ fn on_net(net: &NurbsSurface<3>, axis: ParamAxis, [from, to]: [f64; 2]) -> Optio
     let (a, b) = (from.max(lo), to.min(hi));
     let first = knots.iter().find(|&&k| k > lo)?.min(b) - lo;
     let last = hi - knots.iter().rev().find(|&&k| k < hi)?.max(a);
-    if !(first > 0.0 && last > 0.0) {
-        return None;
-    }
-    let t = ((lo - from).max(0.0) / first).max((to - hi).max(0.0) / last);
+    // Finite knots can lie further apart than the number range. Over such a span any share would
+    // read as nothing, so it is declined.
+    let share = |over: f64, span: f64| {
+        let over = over.max(0.0);
+        let share = over / span;
+        (span > 0.0 && span.is_finite() && over.is_finite() && share.is_finite()).then_some(share)
+    };
+    // It runs past, so this is over 0: a share that rounds to nothing or to a subnormal is
+    // raised to the least normal number, which is over it.
+    let t = share(lo - from, first)?
+        .max(share(to - hi, last)?)
+        .max(f64::MIN_POSITIVE);
     // the mean value of the power's slope, at most its last: no digits lost for a small `t`
     let p = net.degree(axis);
     #[allow(clippy::cast_precision_loss)]
@@ -338,7 +429,8 @@ impl Face<'_> {
 
     /// [`Face::net_cover`], cut to the net's domain where the face runs on past an open end, and
     /// how far the face is then from the net over it at most, as a share of the diameter of the
-    /// control points there: 0 where it does not run past.
+    /// control points there: 0 only where it does not run past, or past the cut of a direction with
+    /// a period.
     ///
     /// The uv box and [`Face::uv_cover`] do not tell: both are cut to the domain's open ends. A
     /// loop written on an end passes it by a rounding, and a finished body may run on past one by
@@ -374,7 +466,9 @@ impl Face<'_> {
                 let w = w.points().iter();
                 let (least, most) =
                     w.fold((f64::INFINITY, 0.0_f64), |(a, b), &w| (a.min(w), b.max(w)));
-                let share = size * most / least;
+                // The ratio first: it is 1 or more, whatever the weights' common scale. `size` times
+                // a small weight can round to nothing.
+                let share = size * ((most / least) * (1.0 + 1e-12));
                 if !(least > 0.0 && share <= 0.5) {
                     return None;
                 }
@@ -382,35 +476,6 @@ impl Face<'_> {
             }
         };
         past.is_finite().then_some((uv, past * (1.0 + 1e-12)))
-    }
-
-    /// [`Face::uv_cover`] of a face on a net, not cut where the face runs on past an open end: a
-    /// box holding all of the face, for a caller that reads the net's continuation there. `None`
-    /// for a face on no net.
-    ///
-    /// perf: the loops' stored numbers read once for a side cut to an open end.
-    #[must_use]
-    pub fn net_reach(self) -> Option<Extent2d> {
-        let Surface::Nurbs(net) = self.surface() else {
-            return None;
-        };
-        let (c, whole) = (
-            self.uv_cover()?,
-            Boundary::of(self.rec).uncut_box(self.rec)?,
-        );
-        let side = |axis, cut: f64, whole: f64, above| {
-            let kept = cut == whole
-                || net.period(axis).is_some()
-                || self.uses().all(|u| u.geom().stays(axis, cut, above));
-            if kept { cut } else { whole }
-        };
-        let (u, v) = (ParamAxis::U, ParamAxis::V);
-        Extent2d::from_bounds(
-            side(u, c.x_min(), whole.x_min(), true),
-            side(v, c.y_min(), whole.y_min(), true),
-            side(u, c.x_max(), whole.x_max(), false),
-            side(v, c.y_max(), whole.y_max(), false),
-        )
     }
 
     /// The plane the face lies in, by a point of it and its unit normal out of the solid: its
@@ -459,6 +524,61 @@ impl Face<'_> {
 }
 
 impl<S: Stage> Face<'_, S> {
+    /// [`Face::uv_cover`] of a face on a net, not cut where the face runs on past an open end: a
+    /// box holding all of the face, for a caller that reads the net's continuation there. `None`
+    /// for a face on no net.
+    ///
+    /// perf: the loops' stored numbers read once for a side cut to an open end.
+    #[must_use]
+    pub fn net_reach(self) -> Option<Extent2d> {
+        let Surface::Nurbs(_) = self.surface() else {
+            return None;
+        };
+        let Ok(reach) = self.uv_reach_by(|_| Ok::<_, Infallible>(()));
+        reach
+    }
+
+    /// A box of uv that holds all of the face, on any surface: [`Face::uv_box`], but where that is cut
+    /// to an open end or at a net's period, a side stays on the cut only if every use is proved on the
+    /// near side of it ([`UseGeom::stays`]), and is the loops' own enclosure otherwise. The box that
+    /// the face is stored with is over the uv box, so where the two differ it may not hold the face.
+    /// `None` where the uv box is.
+    ///
+    /// `charge` is told before each read how much it is: 1 for each use at each side that was cut,
+    /// and the weights, control points and spans of its pcurve, some hundreds at once. A side that was
+    /// not cut costs nothing.
+    ///
+    /// # Errors
+    ///
+    /// The one `charge` gives, which ends the read.
+    pub fn uv_reach_by<E>(
+        self,
+        mut charge: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Option<Extent2d>, E> {
+        let (Some(cut), Some(whole)) = (self.uv_box(), self.uv_uncut()) else {
+            return Ok(None);
+        };
+        let mut side = |axis, cut: f64, whole: f64, above| {
+            if cut == whole {
+                return Ok(cut);
+            }
+            for u in self.uses() {
+                charge(1)?;
+                if !u.geom().stays_by(axis, cut, above, &mut charge)? {
+                    return Ok(whole);
+                }
+            }
+            Ok(cut)
+        };
+        let (u, v) = (ParamAxis::U, ParamAxis::V);
+        Ok(Extent2d::from_bounds(
+            side(u, cut.x_min(), whole.x_min(), true)?,
+            side(v, cut.y_min(), whole.y_min(), true)?,
+            side(u, cut.x_max(), whole.x_max(), false)?,
+            side(v, cut.y_max(), whole.y_max(), false)?,
+        ))
+    }
+
     /// A box holding the face's region in uv: the hull of its loops when it has an outer
     /// loop, one window of its surface's domain when it is holes in the whole domain, and
     /// `None` when that is unbounded or a pcurve cannot be enclosed. Filled on first read.
@@ -470,7 +590,7 @@ impl<S: Stage> Face<'_, S> {
     /// [`Face::uv_box`] for a caller that proves something of the whole face from it: nothing
     /// of the face is left out at the cut of a closed net. The uv box takes off what passes the
     /// cut by a rounding's bar, and that bar grows with the parameters: on a net of period 1
-    /// whose knots start at `2^34` it is 0.017, and a face that really runs that far past the
+    /// whose knots stand about `2^45` it is 1/32, and a face that really runs that far past the
     /// cut lost its end there (row `PF7782`). Here a side is put on the cut only where every use
     /// is proved on the near side of it ([`UseGeom::stays`]; the joins between uses are then
     /// too), and is the loops' own enclosure otherwise.
@@ -505,6 +625,52 @@ impl<S: Stage> Face<'_, S> {
     #[must_use]
     pub fn uv_uncut(self) -> Option<Extent2d> {
         Boundary::of(self.rec).uncut_box(self.rec)
+    }
+
+    /// [`Face::uv_cover`] with nothing of the face left out past an open end of its surface
+    /// either, where the surface runs on by its end piece: every other box of a face is cut to
+    /// its surface's domain. A side is on an end only where every use is proved on the near side
+    /// of it ([`UseGeom::stays`]; the face lies within its loops), and is the loops' own
+    /// enclosure otherwise, so a box that passes an end is a face that may (rows `PF7720`,
+    /// `PF8713`). `None` where there is no box or a loop is not enclosed.
+    ///
+    /// perf: at a face that reaches an open end its loops' stored numbers read once, and their
+    /// enclosures once more where one is not proved to stay; nothing for any other face.
+    #[must_use]
+    pub fn uv_whole(self) -> Option<Extent2d> {
+        let over = self.uv_cover()?;
+        let domain = self.rec.surface.domain();
+        let side = |axis: ParamAxis, d: ParamDomain, lo: f64, hi: f64| {
+            let ParamDomain::Bounded(d) = d else {
+                return Some((lo, hi));
+            };
+            let on = |k: f64, above: bool| self.uses().all(|u| u.geom().stays(axis, k, above));
+            let below = lo <= d.min() && !on(d.min(), true);
+            let above = hi >= d.max() && !on(d.max(), false);
+            if !below && !above {
+                return Some((lo, hi));
+            }
+            let reach = self.uses().try_fold(Ivl::new(lo, hi), |all, u| {
+                let p = match u.geom() {
+                    UseGeom::Point(p) => Point2::new(Ivl::from(p.x), Ivl::from(p.y)),
+                    UseGeom::Pcurve { curve, interval } => {
+                        curve.enclose_over(interval.min(), interval.max())
+                    }
+                };
+                let x = match axis {
+                    ParamAxis::U => p.x,
+                    ParamAxis::V => p.y,
+                };
+                (x.lo.is_finite() && x.hi.is_finite()).then(|| all.hull(x))
+            })?;
+            Some((
+                if below { reach.lo } else { lo },
+                if above { reach.hi } else { hi },
+            ))
+        };
+        let (u0, u1) = side(ParamAxis::U, domain.u, over.x_min(), over.x_max())?;
+        let (v0, v1) = side(ParamAxis::V, domain.v, over.y_min(), over.y_max())?;
+        Extent2d::from_bounds(u0, v0, u1, v1)
     }
 
     /// The extent the face's region actually reaches in uv: [`FaceRecord::uv_extent`].
@@ -637,6 +803,24 @@ impl Face<'_, Finished> {
         face_box(self.at.t, self.rec, Finished::look(self.at.body).resolution)
     }
 
+    /// A box holding every place a search for the face's nearest point can answer with: its
+    /// surface over its uv box, its edges and their end vertices themselves. `None` where one
+    /// of them has no box.
+    ///
+    /// [`Face::bounding_box`] is grown by the largest record of the rim. A finished body lets a
+    /// vertex stand off a face by the face's, the edge's and its own record added up.
+    #[must_use]
+    pub fn box_with_rim(self) -> Option<Extent3d> {
+        let mut all = self.bounding_box()?;
+        for u in self.uses() {
+            let edge = u.edge();
+            all = all.union(edge.bounding_box()?);
+            all = all.union(edge.start().bounding_box()?);
+            all = all.union(edge.end().bounding_box()?);
+        }
+        Some(all)
+    }
+
     /// A box holding the face's surface over its uv region, not grown by any accuracy or
     /// the resolution (the box [`Face::bounding_box`] grows); `None` for a face that reaches
     /// infinity or cannot be enclosed. For a test of the face's own size, as a rebase's
@@ -765,7 +949,159 @@ pub(crate) fn vertex_box(v: &VertexRecord, resolution: Resolution) -> Option<Ext
 mod tests {
     use super::*;
     use scx_curve::{AngleLine2, arcs::Arcs};
-    use scx_num::{extent1d::Extent1d, frame::Sense};
+    use scx_num::{extent1d::Extent1d, frame::Sense, rational::scale_by_pow2};
+    use scx_nurbs::KnotVector;
+    use scx_nurbs_surface::Net;
+
+    /// A flat net 16 by 1 whose first direction has the knots `[lo, lo, hi, hi]`.
+    fn flat_net(lo: f64, hi: f64) -> NurbsSurface<3> {
+        let points = vec![[0., 0., 0.], [0., 1., 0.], [16., 0., 0.], [16., 1., 0.]];
+        NurbsSurface::new(
+            KnotVector::new(1, vec![lo, lo, hi, hi]).unwrap(),
+            KnotVector::new(1, vec![0., 0., 1., 1.]).unwrap(),
+            Net::new(2, 2, points).unwrap(),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// An eighth of the span past either end, over the widest span whose length is a number and
+    /// over one twice as wide, whose length is not.
+    #[test]
+    fn a_span_longer_than_the_number_range_is_declined() {
+        for (exp, answered) in [(1022, true), (1023, false)] {
+            let h = scale_by_pow2(1., exp);
+            let net = flat_net(-h, h);
+            for asked in [[-1.25 * h, h], [-h, 1.25 * h]] {
+                let got = on_net(&net, ParamAxis::U, asked);
+                assert_eq!(got.is_some(), answered, "2^{exp}, {asked:?}");
+                if let Some((kept, size)) = got {
+                    assert_eq!(kept, [-h, h]);
+                    assert!((0.25..=0.25 * (1. + 1e-11)).contains(&size), "{size:e}");
+                }
+            }
+        }
+    }
+
+    /// The least number past either end of a span of 16: the share rounds to nothing, and what is
+    /// told is still over it.
+    #[test]
+    fn a_share_that_rounds_to_nothing_is_told_as_a_positive_number() {
+        let least = f64::from_bits(1);
+        assert_eq!(least / 16., 0.);
+        for (lo, hi, asked) in [(0., 16., [-least, 16.]), (-16., 0., [-16., least])] {
+            let (kept, size) = on_net(&flat_net(lo, hi), ParamAxis::U, asked).unwrap();
+            assert_eq!(kept, [lo, hi]);
+            assert!((f64::MIN_POSITIVE..1e-300).contains(&size), "{size:e}");
+        }
+    }
+
+    /// A chart's pcurve at a shifted parameter is read by the spans its 3-D spline has there. Where they
+    /// are told apart on the shifted parameter each batch is charged; where 65,535 of them are one
+    /// number on it (t2 1340E) no part is read, whatever may be spent, and it is not said to stay.
+    #[test]
+    fn a_shifted_chart_s_spline_is_charged_by_its_own_spans() {
+        const SPANS: u32 = 65_536;
+        let pcurve = |step: f64, shift: Option<f64>| {
+            let inner = (0..SPANS).map(|k| f64::from(k) * step);
+            let ts: Vec<f64> = inner.chain([1.0]).collect();
+            let points = ts.iter().map(|&t| [t, 0.0, 0.0]).collect();
+            let knots = [vec![0.0], ts, vec![1.0]].concat();
+            let knots = KnotVector::new(1, knots).unwrap();
+            let curve = scx_nurbs::NurbsCurve::new(knots, points, None).unwrap();
+            let chart = scx_curve::Chart::new(
+                scx_num::frame::Frame::WORLD,
+                Sense::Forward,
+                scx_curve::ChartKind::Plane,
+            )
+            .unwrap();
+            let on = scx_curve::OnChart::new(
+                Curve::Nurbs(std::sync::Arc::new(curve)),
+                chart,
+                Extent1d::new(0.0, 1.0).unwrap(),
+                [Point2::new(0.0, 0.0), Point2::new(1.0, 0.0)],
+            )
+            .unwrap();
+            let by = shift.unwrap_or(0.0);
+            let on = match shift {
+                Some(by) => on
+                    .reparametrized(ParamShift::try_affine(by, 1.0).unwrap())
+                    .unwrap(),
+                None => on,
+            };
+            UseGeom::Pcurve {
+                curve: Curve2::OnChart(std::sync::Arc::new(on)),
+                interval: Extent1d::new(by, by + 1.0).unwrap(),
+            }
+        };
+        // what it says and was charged, with `budget` and stopped at the call `stop`
+        let read = |geom: &UseGeom, budget: u64, stop: Option<usize>| {
+            let (mut spent, mut calls) = (0, 0);
+            let stays = geom.stays_by(ParamAxis::V, -0.5, true, &mut |n| {
+                assert!(n <= READ_AT_ONCE as u64 + 1);
+                (calls, spent) = (calls + 1, spent + n);
+                if stop == Some(calls) {
+                    Err("stopped")
+                } else if spent > budget {
+                    Err("exhausted")
+                } else {
+                    Ok(())
+                }
+            });
+            (stays, spent, calls)
+        };
+        let (even, crowded) = (1.0 / f64::from(SPANS), f64::EPSILON / 524_288.0);
+        for (step, shift) in [(even, None), (even, Some(1.0)), (crowded, None)] {
+            let geom = pcurve(step, shift);
+            let (stays, spent, calls) = read(&geom, u64::MAX, None);
+            assert_eq!(stays, Ok(true), "{step} {shift:?}");
+            assert!(spent >= u64::from(SPANS) && calls >= 256, "{spent} {calls}");
+            assert_eq!(read(&geom, 1000, None).0, Err("exhausted"));
+            assert_eq!(read(&geom, u64::MAX, Some(2)).0, Err("stopped"));
+        }
+        let geom = pcurve(crowded, Some(1.0));
+        for (budget, stop) in [(u64::MAX, None), (1000, None), (u64::MAX, Some(2))] {
+            assert_eq!(read(&geom, budget, stop), (Ok(false), 0, 0));
+        }
+    }
+
+    /// A pcurve run on past its spline is read by its enclosure, some hundreds of spans at once,
+    /// each charged before it: one span past the knot is seen, wherever it is.
+    #[test]
+    fn a_long_spline_read_by_its_enclosure_is_charged_in_batches() {
+        let spans = 1000_u32;
+        let read = |low: Option<u32>, fail: Option<usize>| {
+            let at = |k: u32| f64::from(k) / f64::from(spans);
+            let knots = [vec![0.0], (0..=spans).map(at).collect(), vec![1.0]].concat();
+            let points = (0..=spans)
+                .map(|k| [at(k), if low == Some(k) { -1.0 } else { 0.0 }])
+                .collect();
+            let knots = KnotVector::new(1, knots).unwrap();
+            let curve = scx_nurbs::NurbsCurve::new(knots, points, None).unwrap();
+            let geom = UseGeom::Pcurve {
+                curve: Curve2::Nurbs(std::sync::Arc::new(curve)),
+                interval: Extent1d::new(0.0, 1.0 + 1e-9).unwrap(),
+            };
+            let mut told = Vec::new();
+            let stays = geom.stays_by(ParamAxis::V, -0.5, true, &mut |n| {
+                told.push(n);
+                if fail == Some(told.len()) {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            });
+            (stays, told)
+        };
+        let (stays, told) = read(None, None);
+        assert_eq!(stays, Ok(true));
+        assert!(told.iter().all(|n| *n <= 1 + READ_AT_ONCE as u64));
+        assert!(told.iter().sum::<u64>() >= u64::from(spans));
+        for low in [1, 256, 257, 600, 999] {
+            assert_eq!(read(Some(low), None).0, Ok(false), "{low}");
+        }
+        assert_eq!(read(None, Some(2)), (Err(()), told[..2].to_vec()));
+    }
 
     #[test]
     fn a_single_arc_inside_its_patch_and_one_reaching_beyond_it() {

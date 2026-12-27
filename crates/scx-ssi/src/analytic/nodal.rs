@@ -104,6 +104,37 @@
 //! least `R`, so one bound holds at every angle and in both directions, the node included:
 //! `near^2 = |g| (R + r + sqrt((R - r)^2 + 4 k^2 r R)) / s^2`. At square axes it is `2 R |g|`.
 //!
+//! **A sphere and a cylinder near the class** (row `PF10173`: a body turned rounds the axis off
+//! by some 2e-12 mm). Off it by `g`, the axis `d' = R - r + g` from the centre, the section passes
+//! the node at up to `sqrt(2 R |g|)`: 2e-4 mm at `R = 10000`, past the tolerance, while a little
+//! way off it is within a rounding of the lobes. So the two are bounded apart. From the centre,
+//! along `u`, `y` and `z`, the wall's point at the angle `psi` from the node is on the sphere
+//! where `Z^2 = R^2 - d'^2 - r^2 - 2 d' r cos(psi)`; with the cylinder moved by `g` onto the class
+//! `Z_0^2 = 2 d r (1 - cos(psi))`, `d = R - r`, which is never negative. So every point of the
+//! section has a point of the lobes at its angle, on its side, and `|Z^2 - Z_0^2| <= e =
+//! |d'^2 - d^2| + 2 r |g|`. The two stand within `|g| + e / |Z_0|` of each other.
+//!
+//! - *Past the height `h`* above and below the node, `|Z_0| >= h`, that is the bound the curves
+//!   state ([`IntersectionCurve::near`]), and `h` is where it comes under the tolerance.
+//! - *Within it* a point of the lobes stands `|Z_0| sqrt(R / d)` from the node, so the section's
+//!   is in the ball of radius `rho = h sqrt(R / d) + |g| + sqrt(e)` about it. There the walls
+//!   touch: a point of the cylinder's has `|P|^2 - R^2 = Z^2 - Z_0^2` within `e`, where `Z^2 <=
+//!   rho^2` and `Z_0^2 = (d / r) 2 r^2 (1 - cos(psi)) <= (d / r) (rho + |g|)^2`; a point of the
+//!   sphere's lies `q <= rho^2 / 2 R` below the node along `u` and its squared distance from the
+//!   axis is `r^2 - 2 r (g + q) + (g + q)^2 + Y^2`, `Y^2 <= rho^2`. Both distances are asked
+//!   to be within the tolerance. No curve is given there: its error would be past the tolerance, and a caller that adds
+//!   what a curve states to what it allows would let an edge that far off pass for one along it.
+//!
+//! That the walls touch in the ball says nothing of how far the section runs in it: it does run
+//! there, up to `rho` long, or two branches of it do. The answer gives the ball ([`NearNode`]), and
+//! only a caller that proves no such stretch lies inside both of its faces may take it. The cut is
+//! made in the lobe's own angle and its height proved at the stored parameter ([`Cut`]).
+//!
+//! Where either fails, or the ball is no small part of the radii, the pair is the general
+//! path's. A caller asks for this reading by name ([`near_node`](super::near_node)), and
+//! [`intersect`](super::intersect) never gives it: an edge's ends at the ball would stand past the
+//! tolerance from the section.
+//!
 //! **Clipped and oriented.** Each lobe is cut where it crosses a side of either extent (the
 //! roots of a quartic in Bernstein form per piece, [`bernstein_roots`]), and the spans whose
 //! middles lie in both extents are kept. A lobe runs along `n_a x n_b`: that product
@@ -126,12 +157,12 @@ use scx_surface::{Closed, Cylinder};
 use super::Contact::{Tangent, Transversal};
 use super::clip::{Axes, Clip};
 use super::coaxial::{Form, Revolution};
-use super::{Intersection, IntersectionCurve};
+use super::{Intersection, IntersectionCurve, NearNode};
 
 /// A vector of intervals.
 type V = [Ivl; 3];
 
-/// The coefficients of `1, cos(phi), sin(phi), cos(2 phi), sin(2 phi)` in a lobe's
+/// The coefficients of `sin^2(phi), cos(phi), sin(phi), cos^2(phi), sin(2 phi)` in a lobe's
 /// homogeneous point `(N, W)`.
 struct Trig {
     n: [V; 5],
@@ -157,33 +188,174 @@ pub(super) fn nodal(
         }
         _ => return None,
     };
-    Some(answer(&trig, node, clip, &[], 0.0, tol).map_or(Closed::General, Closed::Solved))
+    Some(answer(&trig, node, clip, &[], None, 0.0, tol).map_or(Closed::General, Closed::Solved))
+}
+
+/// A sphere and a cylinder whose axis stands near `R - r` from the centre, not on it (module
+/// docs, "A sphere and a cylinder near the class"): the exact pair's lobes, cut where they leave a
+/// ball about the node, stating how far the section may stand from them, and the node,
+/// `Tangent`: the walls touch in the ball. `None` for any other pair, the exact one among them.
+pub(super) fn near_sphere_cylinder(
+    [ra, rb]: [&Revolution; 2],
+    clip: &Clip<'_>,
+    tol: f64,
+) -> Option<NearNode> {
+    let (s, big, c, r) = match (ra.form, rb.form) {
+        (Form::Sphere { r: big }, Form::Cylinder { r }) => (ra, big, rb, r),
+        (Form::Cylinder { r }, Form::Sphere { r: big }) => (rb, big, ra, r),
+        _ => return None,
+    };
+    let inner = big - r;
+    if inner <= 0.0 {
+        return None;
+    }
+    // Most pairs stand far off the class, so it is asked in plain arithmetic first.
+    let [x, y, _] = c.axes.local(s.axes.o);
+    if (fmath::hypot(x, y) - inner).abs() > tol {
+        return None;
+    }
+    let (off, zz) = off_the_class(s, big, c, r);
+    if off.sign() == 0 {
+        return None;
+    }
+    let touch = Touch::of([big, r], (off.enclosure() / zz.enclosure()).mag(), tol)?;
+    let (trig, node) = sphere_cylinder_form(s, big, c, r, false);
+    let cut = Cut {
+        half: touch.half,
+        top: Ivl::from(2.0) * ((Ivl::from(big) - Ivl::from(r)) * Ivl::from(r)).sqrt(),
+    };
+    let answer = answer(&trig, node, clip, &[], Some(&cut), touch.near, tol)?;
+    // The node as stored is off its enclosure's by half the widths at most.
+    let stored = node.iter().map(|c| c.hi - c.lo).sum::<f64>();
+    Some(NearNode {
+        answer,
+        touch: point(node),
+        within: Length::from_mm((touch.rho + stored) * (1.0 + 1e-12)),
+    })
+}
+
+/// The ball a near sphere and cylinder touch in (module docs, "A sphere and a cylinder near the
+/// class").
+struct Touch {
+    /// How high above and below the node the curve leaves it.
+    half: f64,
+    /// How far the section may stand from the curve past it.
+    near: f64,
+    /// The radius of the ball about the node that holds the section the curve leaves out.
+    rho: f64,
+}
+
+impl Touch {
+    /// For the radii `[R, r]` and the axis's squared distance from the centre `off` from
+    /// `(R - r)^2`: `None` where the section stands past the tolerance outside every ball the
+    /// walls are proved to touch in.
+    fn of([big, r]: [f64; 2], off: f64, tol: f64) -> Option<Self> {
+        let up = |x: Ivl| Ivl::from(x.hi);
+        let (bi, ri, two) = (Ivl::from(big), Ivl::from(r), Ivl::from(2.0));
+        let (d, off, tl) = (bi - ri, Ivl::from(off), Ivl::from(tol));
+        // `|g| = off / (d' + d)`, and `d' >= d - off / d`.
+        let sum = two * d - off / d;
+        if !sum.is_positive() {
+            return None;
+        }
+        let g = up(off / sum);
+        let e = up(off + two * ri * g);
+        // Under the tolerance with the lobe's own rounding, a sixteenth of it, beside it.
+        let half = (e * Ivl::from(1.125) / tl).hi.max(SMALL * tol);
+        // The curve's bound holds from below the stored cut and the ball reaches past it ([`Cut`]),
+        // so nothing lies between.
+        let [low, high] = CUT.map(|f| Ivl::from(half) * Ivl::from(f));
+        let near = (g + e / low).hi;
+        let rho = up(high * (bi / d).sqrt() + g + e.sqrt());
+        // The cylinder's wall from the sphere, then the sphere's from the cylinder.
+        let wide = rho + g;
+        let from_sphere = (Ivl::from((d / ri).hi.max(1.0)) * wide * wide + e) / bi;
+        let sunk = g + rho * rho / (two * bi);
+        let from_cylinder = two * sunk + (sunk * sunk + rho * rho) / ri;
+        let apart = from_sphere.hi.max(from_cylinder.hi);
+        let fits = near + tol / 16.0 <= tol && apart <= tol && rho.hi * SMALL <= d.lo.min(r);
+        fits.then_some(Self {
+            half,
+            near,
+            rho: rho.hi,
+        })
+    }
+}
+
+/// Where the lobes of a sphere and a cylinder leave the node's ball: at the height `half` above and
+/// below it, `top` being the lobes' greatest, `2 sqrt(d r)`.
+struct Cut {
+    half: f64,
+    top: Ivl,
+}
+
+/// How far below and above `half` a cut may lie: [`Touch::of`] takes the curve's bound from the
+/// one and the ball from the other, and [`Cut::at`] proves the stored cut between them.
+const CUT: [f64; 2] = [0.999, 1.001];
+
+impl Cut {
+    /// The parameter `s` whose span `[-s, s]` of a lobe reparametrised by `rho` ([`lobe`]) lies out
+    /// of the ball. `None` where the height at the stored `s` is not proved within [`CUT`] of
+    /// `half`.
+    ///
+    /// The height is read from the exact form, not from the rounded curve: `|Z_0| = top cos(psi) =
+    /// top (1 - t^2) / (1 + t^2)`, `t = tan(psi / 2) = rho s / (1 - s + rho s)` for `s >= 0` and the
+    /// same mirrored, so it falls all the way from the lobe's middle to either end.
+    fn at(&self, rho: f64) -> Option<f64> {
+        let c = self.half / self.top.mid();
+        if !(c > 0.0 && c < 1.0) {
+            return None;
+        }
+        let t = ((1.0 - c) / (1.0 + c)).sqrt();
+        let s = t / (rho * (1.0 - t) + t);
+        if !(s > 0.0 && s < 1.0) {
+            return None;
+        }
+        let (one, x) = (Ivl::from(1.0), Ivl::from(s));
+        let (rest, run) = (one - x, Ivl::from(rho) * x);
+        // `(1 - t^2) / (1 + t^2)` over `t = run / (rest + run)`, `1 - t` never a difference.
+        let whole = rest + run;
+        let height = self.top * rest * (whole + run) / (whole * whole + run * run);
+        let [low, high] = CUT.map(|f| Ivl::from(self.half) * Ivl::from(f));
+        (height.lo >= low.hi && height.hi <= high.lo).then_some(s)
+    }
 }
 
 /// The curves and the node, clipped (module docs), also at the sides `tube`; `None` for
-/// `General`. The section stands within `near` of the exact form's curves.
+/// `General`. The section stands within `near` of the exact form's curves, out of the node's ball
+/// where a `ball` cuts them.
 fn answer(
     trig: &Trig,
     node: V,
     clip: &Clip<'_>,
     tube: &[(Vec3, f64)],
+    ball: Option<&Cut>,
     near: f64,
     tol: f64,
 ) -> Option<Intersection> {
     let mut curves = Vec::new();
     for second in [false, true] {
-        let (forward, off) = lobe(trig, second, false, tol)?;
+        let (forward, off, rho) = lobe(trig, second, false, tol)?;
         let at = |c: &NurbsCurve<3>, t| c.derivs::<2>(t, Approach::Above).ok();
         let [p, d] = at(&forward, 0.0)?;
         let backwards = clip.backwards(Point3::from(p), Vec3::from(d));
-        let curve = if backwards {
-            lobe(trig, second, true, tol)?.0
+        // Run backwards the lobe is made anew from its other end, with a bound of its own.
+        let (curve, off, rho) = if backwards {
+            lobe(trig, second, true, tol)?
         } else {
-            forward
+            (forward, off, rho)
         };
-        // An exact pair's rounding is not stated, as no closed form's is.
-        let near = if near > 0.0 { near + off } else { 0.0 };
-        for [t0, t1] in spans(&curve, clip, tube, tol)? {
+        let mut parts = spans(&curve, clip, tube, tol)?;
+        if let Some(cut) = ball {
+            let s = cut.at(rho)?;
+            for [t0, t1] in &mut parts {
+                (*t0, *t1) = (t0.max(-s), t1.min(s));
+            }
+            parts.retain(|[t0, t1]| t0 < t1);
+        }
+        for [t0, t1] in parts {
+            // An exact pair's rounding is not stated, as no closed form's is.
+            let near = if near > 0.0 { near + off } else { 0.0 };
             curves.push(IntersectionCurve {
                 near: Length::from_mm(near),
                 ..IntersectionCurve::new(
@@ -250,31 +422,31 @@ fn spans(
     Some(kept)
 }
 
-/// The powers of `t` in `(1 + t^2)^2` times each of [`Trig`]'s functions of `phi`
-/// (`cos(phi) = (1 - t^2) / (1 + t^2)`, `sin(phi) = 2 t / (1 + t^2)`).
-const POWERS: [[f64; 5]; 5] = [
-    [1.0, 0.0, 2.0, 0.0, 1.0],
-    [1.0, 0.0, 0.0, 0.0, -1.0],
-    [0.0, 2.0, 0.0, 2.0, 0.0],
-    [1.0, 0.0, -6.0, 0.0, 1.0],
-    [0.0, 4.0, 0.0, -4.0, 0.0],
+/// Quartic Bernstein controls on `[0, 1]` of each [`Trig`] basis function times
+/// `(1+t^2)^2`, scaled by six. Substituting `t = tan(phi/2)` gives, in order,
+/// `4t^2, 1-t^4, 2t(1+t^2), (1-t^2)^2, 4t(1-t^2)`. A power `t^j` contributes
+/// `C(i,j)/C(4,j)` to control i. The first two controls of `sin^2(phi)` and the last two of
+/// `cos^2(phi)` vanish exactly, so an end where one of them is 0 takes nothing from the other's
+/// coefficient, however large: a weight `A cos^2(phi) + B sin^2(phi)` is never a difference.
+/// Forming the ends by cancellation of large interval coefficients can lose the entire rounding
+/// budget for nearly equal cylinders, or for a ring torus with a small hole.
+const CONTROLS: [[f64; 5]; 5] = [
+    [0., 0., 4., 12., 24.],
+    [6., 6., 6., 6., 0.],
+    [0., 3., 6., 12., 24.],
+    [6., 6., 4., 0., 0.],
+    [0., 6., 12., 12., 0.],
 ];
 
-/// `C(i, j) / C(4, j)`, the Bernstein coefficient's share of each power on `[0, 1]`.
-const SHARE: [[f64; 5]; 5] = [
-    [1.0, 0.0, 0.0, 0.0, 0.0],
-    [1.0, 1.0, 0.0, 0.0, 0.0],
-    [1.0, 2.0, 1.0, 0.0, 0.0],
-    [1.0, 3.0, 3.0, 1.0, 0.0],
-    [1.0, 4.0, 6.0, 4.0, 1.0],
-];
-const BINOMIAL: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+/// The most a lobe's weight at its middle and at its ends may differ by, as a factor, before its
+/// halves are reparametrised ([`lobe`]).
+const EVEN: f64 = 32.0;
 
 /// The lobe through `psi` in `[-pi/2, pi/2]` (`phi = psi`, or `psi + pi` for the
 /// `second`), run backwards (`psi` to `-psi`) when `flip`: a NURBS of degree four on
-/// `[-1, 1]` (module docs), and the rounding bound. `None` when a weight is not certainly positive or the rounding
+/// `[-1, 1]` (module docs), the rounding bound and the `rho` both halves are reparametrised by. `None` when a weight is not certainly positive or the rounding
 /// bound passes `tol / 16`.
-fn lobe(trig: &Trig, second: bool, flip: bool, tol: f64) -> Option<(NurbsCurve<3>, f64)> {
+fn lobe(trig: &Trig, second: bool, flip: bool, tol: f64) -> Option<(NurbsCurve<3>, f64, f64)> {
     let sign = |k: usize| {
         let odd_order = k == 1 || k == 2;
         let odd_angle = k == 2 || k == 4;
@@ -287,34 +459,18 @@ fn lobe(trig: &Trig, second: bool, flip: bool, tol: f64) -> Option<(NurbsCurve<3
         }
         s
     };
-    // Homogeneous power coefficients `[x, y, z, w]` of `t^j`.
-    let zero = Ivl::from(0.0);
-    let mut power = [[zero; 4]; 5];
-    for (k, row) in POWERS.iter().enumerate() {
-        let s = sign(k);
-        let n = trig.n.get(k)?;
-        let w = trig.w.get(k)?;
-        let [nx, ny, nz] = *n;
-        let coef = [nx, ny, nz, *w].map(|c| c.times_point(s));
-        for (j, &m) in row.iter().enumerate() {
-            if m != 0.0 {
-                let slot = power.get_mut(j)?;
-                for (x, c) in slot.iter_mut().zip(coef) {
-                    *x = *x + c.times_point(m);
-                }
-            }
-        }
-    }
     let bernstein = |odd: f64| -> Option<[[Ivl; 4]; 5]> {
-        let mut b = [[zero; 4]; 5];
-        for (i, row) in SHARE.iter().enumerate() {
-            for (j, &m) in row.iter().enumerate().take(i + 1) {
-                let scale = Ivl::from(m * if j % 2 == 1 { odd } else { 1.0 })
-                    / Ivl::from(*BINOMIAL.get(j)?);
-                let pj = power.get(j)?;
-                let slot = b.get_mut(i)?;
-                for (x, &c) in slot.iter_mut().zip(pj) {
-                    *x = *x + c * scale;
+        let mut b = [[Ivl::from(0.0); 4]; 5];
+        for (k, row) in CONTROLS.iter().enumerate() {
+            let s = sign(k) * if k == 2 || k == 4 { odd } else { 1.0 };
+            let &[nx, ny, nz] = trig.n.get(k)?;
+            let coef = [nx, ny, nz, *trig.w.get(k)?];
+            for (slot, &m) in b.iter_mut().zip(row) {
+                if m != 0.0 {
+                    let factor = Ivl::from(m * s) / Ivl::from(6.);
+                    for (x, c) in slot.iter_mut().zip(coef) {
+                        *x = *x + c * factor;
+                    }
                 }
             }
         }
@@ -326,6 +482,28 @@ fn lobe(trig: &Trig, second: bool, flip: bool, tol: f64) -> Option<(NurbsCurve<3
     let above = bernstein(1.0)?;
     let mut homogeneous: Vec<[Ivl; 4]> =
         below.iter().chain(above.iter().skip(1)).copied().collect();
+    // A thin crescent's weights run from its ends' to the middle's by `R / d`, and the parameter
+    // bunches where they are small, so whatever encloses the curve over a part of it reads
+    // thousands. Both halves are reparametrised alike (`w_(4+j)` and `w_(4-j)` times `rho^j`, the
+    // same curve) until the two weights are of one size; `rho` a power of two rounds nothing.
+    // perf: a Boolean of rods 4 and 3.99 took a second for 40 ms.
+    let mut halves = 1.0;
+    if let (Some(end), Some(middle)) = (homogeneous.first(), homogeneous.get(4)) {
+        let (mut q, mut rho) = (middle[3].mid() / end[3].mid(), 1.0);
+        while q.is_finite() && q > EVEN {
+            (q, rho) = (q / 16.0, rho * 2.0);
+        }
+        while q > 0.0 && q < 1.0 / EVEN {
+            (q, rho) = (q * 16.0, rho * 0.5);
+        }
+        halves = rho;
+        if rho != 1.0 {
+            for (i, h) in homogeneous.iter_mut().enumerate() {
+                let f = (0..i.abs_diff(4)).fold(1.0, |f, _| f * rho);
+                *h = h.map(|c| Ivl::new(c.lo * f, c.hi * f));
+            }
+        }
+    }
     // Both ends are the node. Where the weight has no `sin(phi)` term it is even in the angle
     // there, so the two ends carry one exact weight. The oblique tee's do not: its second
     // piece is reparametrised (`w_(4+j)` times `rho^j`, the same curve, the knot at 0 being of
@@ -395,14 +573,23 @@ fn lobe(trig: &Trig, second: bool, flip: bool, tol: f64) -> Option<(NurbsCurve<3
     knots.extend([0.0; 4]);
     knots.extend([1.0; 5]);
     let curve = NurbsCurve::new(KnotVector::new(4, knots).ok()?, points, Some(weights)).ok()?;
-    Some((curve, bound))
+    Some((curve, bound, halves))
 }
 
 /// The sphere of radius `big` (`s`'s) against the cylinder of radius `r` (`c`'s), when
 /// the axis stands exactly `big - r > 0` from the centre: the lobes' form and the node.
 fn sphere_cylinder(s: &Revolution, big: f64, c: &Revolution, r: f64) -> Option<(Trig, V)> {
+    if Expansion::difference(big, r).sign() <= 0 || off_the_class(s, big, c, r).0.sign() != 0 {
+        return None;
+    }
+    Some(sphere_cylinder_form(s, big, c, r, true))
+}
+
+/// How far the squared distance of the cylinder's axis `z` from the sphere's centre stands past
+/// `(R - r)^2`, times `|z|^2`, and `|z|^2`, both exactly on the input doubles.
+fn off_the_class(s: &Revolution, big: f64, c: &Revolution, r: f64) -> (Expansion, Expansion) {
     let (centre, o, z) = (s.axes.o, c.axes.o, c.axes.z);
-    // |w|^2 |z|^2 - (w . z)^2 = (R - r)^2 |z|^2, exactly, with w = centre - o.
+    // |w|^2 |z|^2 - (w . z)^2 less (R - r)^2 |z|^2, with w = centre - o.
     let w = [
         Expansion::difference(centre.x, o.x),
         Expansion::difference(centre.y, o.y),
@@ -410,17 +597,25 @@ fn sphere_cylinder(s: &Revolution, big: f64, c: &Revolution, r: f64) -> Option<(
     ];
     let zs = [z.x, z.y, z.z].map(Expansion::of);
     let gap = Expansion::difference(big, r);
-    if gap.sign() <= 0 {
-        return None;
-    }
     let ww = dot_e(&w, &w);
     let zz = dot_e(&zs, &zs);
     let wz = dot_e(&w, &zs);
     let lhs = ww.mul(&zz).sub(&wz.mul(&wz));
     let rhs = gap.mul(&gap).mul(&zz);
-    if lhs.sub(&rhs).sign() != 0 {
-        return None;
-    }
+    (lhs.sub(&rhs), zz)
+}
+
+/// The lobes' form and the node of the sphere of radius `big` and the cylinder of radius `r`
+/// moved square to its axis until that stands `big - r` from the centre, where it stands already
+/// if `exact`.
+fn sphere_cylinder_form(
+    s: &Revolution,
+    big: f64,
+    c: &Revolution,
+    r: f64,
+    exact: bool,
+) -> (Trig, V) {
+    let (centre, o, z) = (s.axes.o, c.axes.o, c.axes.z);
     // The frame, in intervals.
     let (cv, ov, zv) = (ivp(centre), ivp(o), ivv(z));
     let (bi, ri) = (Ivl::from(big), Ivl::from(r));
@@ -429,7 +624,10 @@ fn sphere_cylinder(s: &Revolution, big: f64, c: &Revolution, r: f64) -> Option<(
     let zh = scale(zv, Ivl::from(1.0) / zn);
     let wv = sub(cv, ov);
     let foot = add(ov, scale(zh, dot(wv, zh)));
-    let u = scale(sub(foot, cv), Ivl::from(1.0) / d);
+    let away = sub(foot, cv);
+    // On the class the foot stands `d` away; near it, by the gap more or less.
+    let length = if exact { d } else { dot(away, away).sqrt() };
+    let u = scale(away, Ivl::from(1.0) / length);
     let y = cross(zh, u);
     let p = add(cv, scale(u, bi));
     let root = (d / ri).sqrt();
@@ -438,15 +636,15 @@ fn sphere_cylinder(s: &Revolution, big: f64, c: &Revolution, r: f64) -> Option<(
     let zero = [Ivl::from(0.0); 3];
     // x - p = -r (1 + cos 2phi) u - r sin 2phi y - 2 r sqrt(d / r) cos phi z.
     let n = [
-        sub(p, scale(u, ri)),
+        p,
         neg(scale(zh, two * ri * root)),
         zero,
-        neg(scale(u, ri)),
+        sub(p, scale(u, two * ri)),
         neg(scale(y, ri)),
     ];
     let o = Ivl::from(0.0);
-    let w = [Ivl::from(1.0), o, o, o, o];
-    Some((Trig { n, w }, p))
+    let w = [Ivl::from(1.0), o, o, Ivl::from(1.0), o];
+    (Trig { n, w }, p)
 }
 
 /// The ring torus of radii `[big, small]` about `axes` cut by the plane through `p0` normal
@@ -500,20 +698,18 @@ pub(super) fn torus_plane(
     };
     let x = unit(cross(zv, nv));
     let z = cross(nv, x);
-    // N = D p + 2 d sqrt(R r) cos phi x + r sqrt(R d) sin 2phi z, D = (d + R)/2 + (d - R)/2
-    // cos 2phi.
-    let half = Ivl::from(0.5);
-    let (d0, d2) = ((d + bi) * half, (d - bi) * half);
+    // N = D p + 2 d sqrt(R r) cos phi x + r sqrt(R d) sin 2phi z,
+    // D = d cos^2 phi + R sin^2 phi.
     let (none, zero) = ([Ivl::from(0.0); 3], Ivl::from(0.0));
     let trig = Trig {
         n: [
-            scale(p, d0),
+            scale(p, bi),
             scale(x, two * d * (bi * ri).sqrt()),
             none,
-            scale(p, d2),
+            scale(p, d),
             scale(z, ri * (bi * d).sqrt()),
         ],
-        w: [d0, zero, zero, d2, zero],
+        w: [bi, zero, zero, d, zero],
     };
     // The curve meets the meridian circles' angle `psi` at the height `r sin psi`, and where
     // `x^2 = (R + r cos psi)^2 - d^2`: of the two, the one it crosses rather than grazes.
@@ -530,7 +726,7 @@ pub(super) fn torus_plane(
             tube.extend([(along, -c - h), (along, -c + h)]);
         }
     }
-    Some(answer(&trig, p, clip, &tube, near, tol).map_or(Closed::General, Closed::Solved))
+    Some(answer(&trig, p, clip, &tube, None, near, tol).map_or(Closed::General, Closed::Solved))
 }
 
 /// How many times the opening a ring torus's radii at the node are at least.
@@ -641,6 +837,13 @@ fn crossing_cylinders(
         Some(t) => (t, 0.0),
         None => near_tee(axes, big, r, tol)?,
     };
+    let (trig, p) = crossing_form(axes, big, r, &triple);
+    Some(answer(&trig, p, clip, &[], None, near, tol).map_or(Closed::General, Closed::Solved))
+}
+
+/// The lobes' form and the node of the tee of radii `big` and `r` on `axes`, `triple` the sign of
+/// its side (module docs).
+fn crossing_form(axes: [(Point3, Vec3); 2], big: f64, r: f64, triple: &Expansion) -> (Trig, V) {
     let [(oa, za), (ob, zb)] = axes;
     let one = Ivl::from(1.0);
     let unit = |v: V| scale(v, one / dot(v, v).sqrt());
@@ -665,29 +868,22 @@ fn crossing_cylinders(
     let au2 = rrs / (e * g);
     let aw2 = rrs / (g * g);
     let (au, aw) = (au2.sqrt(), aw2.sqrt());
-    let half = Ivl::from(0.5);
     let two = Ivl::from(2.0);
-    // W = u^2 + w^2, over `1, cos, sin, cos 2phi, sin 2phi`.
+    // W = u^2 + w^2, over `sin^2, cos, sin, cos^2, sin 2phi`.
     let z = Ivl::from(0.0);
-    let w = [
-        (au2 + aw2) * half + w0 * w0,
-        z,
-        two * w0 * aw,
-        (au2 - aw2) * half,
-        z,
-    ];
+    let w02 = w0.square();
+    let w = [aw2 + w02, z, two * w0 * aw, au2 + w02, z];
     // N = W p - 2 r u (b + u n + w c).
     let neg = |v: V| v.map(|x| x.times_point(-1.0));
-    let ru2 = ri * au2;
+    let ru2 = two * ri * au2;
     let n_ = [
-        sub(scale(p, w[0]), scale(n, ru2)),
+        scale(p, w[0]),
         neg(scale(add(bh, scale(c, w0)), two * ri * au)),
         scale(p, w[2]),
         sub(scale(p, w[3]), scale(n, ru2)),
         neg(scale(c, ri * au * aw)),
     ];
-    let trig = Trig { n: n_, w };
-    Some(answer(&trig, p, clip, &[], near, tol).map_or(Closed::General, Closed::Solved))
+    (Trig { n: n_, w }, p)
 }
 
 /// Two cylinders whose axes cross `R - r + gap` apart, `gap` not zero (the tee on the input
