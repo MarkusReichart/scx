@@ -35,12 +35,14 @@ use scx_num::cert::{Basis, Owed};
 use scx_num::domain::ParamDomain;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
+use scx_num::extent3d::Extent3d;
 use scx_num::units::Accuracy;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::NurbsCurve;
 use scx_nurbs::arc_length::AtLength;
-use scx_nurbs_surface::{Boundary, NurbsSurfaceError, ParamAxis};
+use scx_nurbs_surface::closure::ends_within;
+use scx_nurbs_surface::{Boundary, NurbsSurface, NurbsSurfaceError, ParamAxis};
 
 use crate::procedural::{Definition, Offset, Procedural};
 use crate::{Result, Surface, SurfaceError};
@@ -49,11 +51,13 @@ mod hold;
 mod mirror;
 mod offset_across;
 mod sides;
+mod turn;
 mod uniform;
 
 pub use hold::{Held, HoldError, Ray, extend_as_itself, extend_to_hold};
 pub use offset_across::{AcrossOffset, extend_offset_across};
 pub use sides::{ExtendedSides, SideGrown, extend_sides, extend_sides_over, extend_sides_over_by};
+pub use turn::extend_short_of_itself;
 pub use uniform::distance_is_uniform;
 
 /// A surface over a wider domain ([`extend`]): the surface and where continued pieces meet
@@ -228,6 +232,28 @@ pub fn extend(surface: &Surface, to: Extent2d) -> Result<Extended> {
 // perf: the continuation built again for its bound, once per ask past a net's domain
 #[must_use]
 pub fn extended_within(surface: &Surface, to: Extent2d) -> Option<f64> {
+    within_of(surface, to, |n, to| n.extended_within(to).ok()?.1)
+}
+
+/// [`extend_ruling`]'s bound over the box `used` alone
+/// ([`NurbsSurface::extended_ruled_within_over`], row PF9615): what a curve in that box is off by.
+///
+/// [`NurbsSurface::extended_ruled_within_over`]: scx_nurbs_surface::NurbsSurface::extended_ruled_within_over
+// perf: up to three continuations built for the bound, once per ask past a net's domain
+#[must_use]
+pub fn extend_ruling_within_over(surface: &Surface, to: Extent2d, used: Extent2d) -> Option<f64> {
+    within_of(surface, to, |n, to| {
+        n.extended_ruled_within_over(to, used).ok()?
+    })
+}
+
+/// `net`'s bound of a NURBS surface over `to`, a direction it repeats along not continued; 0 for
+/// an analytic kind and `None` for a procedural surface.
+fn within_of(
+    surface: &Surface,
+    to: Extent2d,
+    net: impl FnOnce(&NurbsSurface<3>, Extent2d) -> Option<f64>,
+) -> Option<f64> {
     let n = match surface {
         Surface::Nurbs(n) => n,
         Surface::Procedural(_) => return None,
@@ -240,7 +266,49 @@ pub fn extended_within(surface: &Surface, to: Extent2d) -> Option<f64> {
         ask(ParamAxis::U, d.x_interval(), to.x_interval()),
         ask(ParamAxis::V, d.y_interval(), to.y_interval()),
     );
-    n.extended_within(to).ok().and_then(|(_, by)| by)
+    net(n, to)
+}
+
+/// [`extend`], but a NURBS surface with a ruled direction (degree 1, two lines across) is
+/// continued along it as itself, each ruling one segment over the grown span
+/// ([`NurbsSurface::extended_ruled_within`]), so no knot is left at its old end. With it, a
+/// certified bound on how far it is from the surface's exact continuation, on the old domain
+/// too: there [`extend`] keeps the surface bit for bit, and this one is within rounding of it.
+/// For any other surface, [`extend`] and [`extended_within`].
+///
+/// A solve that splits at knots reads the line at an old end as a piece's edge, though the
+/// surface has nothing there; one on this continuation does not (row `PF7972`).
+///
+/// # Errors
+///
+/// Those of [`extend`].
+///
+/// [`NurbsSurface::extended_ruled_within`]: scx_nurbs_surface::NurbsSurface::extended_ruled_within
+pub fn extend_ruling(surface: &Surface, to: Extent2d) -> Result<(Surface, Option<f64>)> {
+    let ruled = match surface {
+        Surface::Nurbs(n) if n.ruling_pairs().is_some() => n,
+        _ => return Ok((extend(surface, to)?.surface, extended_within(surface, to))),
+    };
+    // a direction the surface repeats along is not continued, as in `extend`
+    let d = ruled.domain();
+    let round = [ParamAxis::U, ParamAxis::V].map(|axis| ruled.period(axis).is_some());
+    let ask = |round: bool, have: Extent1d, to: Extent1d| if round { have } else { to };
+    let to = Extent2d::from_intervals(
+        ask(round[0], d.x_interval(), to.x_interval()),
+        ask(round[1], d.y_interval(), to.y_interval()),
+    );
+    if to.is_contained_by(&d, 0.0) {
+        return Ok((surface.clone(), Some(0.0)));
+    }
+    let (mut s, within) = ruled
+        .extended_ruled_within(to)
+        .map_err(SurfaceError::Nurbs)?;
+    for (axis, round) in [ParamAxis::U, ParamAxis::V].into_iter().zip(round) {
+        if round && s.period(axis).is_none() {
+            s = s.with_period(axis).map_err(SurfaceError::Nurbs)?;
+        }
+    }
+    Ok((Surface::Nurbs(Arc::new(s)), within))
 }
 
 /// The stations an edge is read at when an extension margin is sized (the pin's
@@ -271,14 +339,20 @@ pub const MARGIN_ANGLE: f64 = 2.0 * core::f64::consts::PI / 180.0;
 /// other direction's range of `fb` ([`scx_nurbs::NurbsCurve::trimmed`]): the two rows of a side are
 /// curves in the same parameter and basis, with the same weights, so their difference at a
 /// station is a convex combination of the differences of their control points, and its
-/// length is at least the least of those along their mean direction. It is a proof, not a
+/// length is at least the least of those along their mean direction. Where a row turns towards
+/// half round and past it, a coil's flank, its differences turn with it and that says less and
+/// less, then nothing. So where it would have the `margin` asked again by more than the size of the
+/// surface made, each knot span has its own direction, the difference at a station being a
+/// combination of its span's alone (row PF8816; the pin asks for a continuation without end up to half
+/// a turn and for none from there on, so an auger's flank ended short of a plane its inner radius
+/// had to reach). It is a proof, not a
 /// reading at stations, up to the rounding of the insertions (it sizes the continuation
 /// only: callers certify what they build over the box they get). Past the box's corners
 /// the rows go on narrowing; the margin's one offset past the reach stands for them, as in
 /// the pin.
 ///
 /// [`NurbsSurface::iso`]: scx_nurbs_surface::NurbsSurface::iso
-fn shortest_across(s: &Surface, fb: Extent2d, to: Extent2d) -> Option<f64> {
+fn shortest_across(s: &Surface, fb: Extent2d, to: Extent2d, margin: f64) -> Option<f64> {
     let Surface::Nurbs(n) = s else {
         return None;
     };
@@ -290,6 +364,15 @@ fn shortest_across(s: &Surface, fb: Extent2d, to: Extent2d) -> Option<f64> {
     );
     let mut least = f64::INFINITY;
     let mut moved = false;
+    // The bound below which `margin^2 / bound` is more than the size of the surface made.
+    let mut size: Option<Extent3d> = None;
+    for at in [tu.min(), tu.mid(), tu.max()] {
+        for up in [tv.min(), tv.mid(), tv.max()] {
+            let p = Extent3d::from_point(s.point(Point2::new(at, up)))?;
+            size = Some(size.map_or(p, |b| b.union(p)));
+        }
+    }
+    let turned = margin * margin / size.map(|b| b.min().distance(b.max()))?;
     // `axis` is the parameter held at the side, `along` the other's range on `fb`.
     for (axis, near, far, along) in [
         (ParamAxis::U, u.min(), tu.min(), v),
@@ -315,11 +398,26 @@ fn shortest_across(s: &Surface, fb: Extent2d, to: Extent2d) -> Option<f64> {
             .zip(b.points())
             .map(|(&p, &q)| Point3::from_array(q) - Point3::from_array(p))
             .collect();
-        let mean = diffs.iter().fold(Vec3::ZERO, |m, &d| m + d);
-        let (_, direction) = mean.length_and_unit()?;
-        for &d in &diffs {
-            least = least.min(d.dot(direction.as_vec()));
+        let along_mean = |own: &[Vec3]| -> Option<f64> {
+            let mean = own.iter().fold(Vec3::ZERO, |m, &d| m + d);
+            let (_, direction) = mean.length_and_unit()?;
+            let along = own.iter().map(|d| d.dot(direction.as_vec()));
+            Some(along.fold(f64::INFINITY, f64::min))
+        };
+        let whole = along_mean(&diffs).unwrap_or(0.0);
+        if whole >= turned {
+            least = least.min(whole);
+            continue;
         }
+        let knots = a.knot_vector();
+        let p = knots.degree();
+        let mut own = f64::INFINITY;
+        for (i, span) in diffs.windows(p + 1).enumerate() {
+            if knots.knots().get(i + p) != knots.knots().get(i + p + 1) {
+                own = own.min(along_mean(span)?);
+            }
+        }
+        least = least.min(if whole > 0.0 { own.min(turned) } else { own });
     }
     (moved && least.is_finite() && least > 0.0).then_some(least)
 }
@@ -378,7 +476,8 @@ fn grows(m: f64) -> f64 {
 
 /// The face's box `fb` grown on every side by `margin` (in model length) at the face's
 /// least chord speed across the box in each direction, the same `scale` in both. A direction
-/// that repeats is grown to one period at most, and a side that is one point (a pole) is
+/// that repeats is grown to one period at most, a net that closes with no crease and records no
+/// period to its own ends at most (row PF7739), and a side that is one point (a pole) is
 /// not grown: past it the surface turns over itself; nor is a revolved line grown past its
 /// apex ([`crate::Revolution::line_apex`]).
 #[must_use]
@@ -390,6 +489,15 @@ pub fn grown_by(s: &Surface, fb: Extent2d, margin: f64) -> Extent2d {
 /// surface: [`grown_by`], where it grew past both sides of each direction or the direction is a
 /// whole turn already, or the whole of a sphere. `None` where it could not grow (a pole, an apex,
 /// a side with no speed): the box it gives there falls short, and says nothing of what is past it.
+///
+/// A net whose two ends along a direction are proved one line, or two within `margin` of each other
+/// ([`ends_within`]), and that records no period there: where the margin reaches an end, what is
+/// past it lies at the other end, so the box holds the net's whole range in that direction (row
+/// PF7739). The growth must have gone past both sides of `fb` there all the same: a face the whole way
+/// round has no chord to read a speed from, and is `None`.
+///
+/// The growth is read in each direction by itself, from chords ([`grown_by`]'s sizing), and is no
+/// proved bound where the two run into each other (a skewed net).
 #[must_use]
 pub fn grown_to_hold(s: &Surface, fb: Extent2d, margin: f64) -> Option<Extent2d> {
     if matches!(s, Surface::Sphere(_)) {
@@ -397,21 +505,55 @@ pub fn grown_to_hold(s: &Surface, fb: Extent2d, margin: f64) -> Option<Extent2d>
         let u = fb.x_interval().min();
         return Extent2d::from_bounds(u, 0.0, u + 1.0, 1.0);
     }
-    let to = grown_by(s, fb, margin);
+    // Not stopped at the ends of a net that closes: whether it went past them is what decides.
+    let to = grown_sides(s, fb, SideMargins::all(margin), false);
     let d = s.domain();
-    let holds = |d: ParamDomain, from: Extent1d, to: Extent1d| {
+    let holds = |axis: ParamAxis, d: ParamDomain, from: Extent1d, to: Extent1d| {
         // A turn as whole as its ends' rounding tells.
-        let turn = (d.period()).is_some_and(|p| to.length() >= p * (1.0 - 8.0 * f64::EPSILON));
-        turn || (to.min() < from.min() && to.max() > from.max())
+        if (d.period()).is_some_and(|p| to.length() >= p * (1.0 - 8.0 * f64::EPSILON)) {
+            return Some(to);
+        }
+        if !(to.min() < from.min() && to.max() > from.max()) {
+            return None;
+        }
+        if let Surface::Nurbs(n) = s
+            && n.period(axis).is_none()
+        {
+            let own = own_range(n, axis);
+            if to.min() <= own.min() || to.max() >= own.max() {
+                if n.closes_smoothly(axis) {
+                    return Some(from.union(own));
+                }
+                if ends_within(n, axis, margin) {
+                    return Some(to.union(own));
+                }
+            }
+        }
+        Some(to)
     };
-    (holds(d.u, fb.x_interval(), to.x_interval()) && holds(d.v, fb.y_interval(), to.y_interval()))
-        .then_some(to)
+    let u = holds(ParamAxis::U, d.u, fb.x_interval(), to.x_interval())?;
+    let v = holds(ParamAxis::V, d.v, fb.y_interval(), to.y_interval())?;
+    Some(Extent2d::from_intervals(u, v))
+}
+
+/// The range of `n`'s own parameters along `axis`.
+fn own_range(n: &NurbsSurface<3>, axis: ParamAxis) -> Extent1d {
+    match axis {
+        ParamAxis::U => n.domain().x_interval(),
+        ParamAxis::V => n.domain().y_interval(),
+    }
 }
 
 /// [`grown_by`] with a margin of its own past each side: each side grown by its margin at the
 /// least chord speed across the box in its direction.
 #[must_use]
 pub fn grown_by_sides(s: &Surface, fb: Extent2d, margins: SideMargins) -> Extent2d {
+    grown_sides(s, fb, margins, true)
+}
+
+/// [`grown_by_sides`]; with `capped` false, a net that closes and records no period is grown past
+/// its ends as any other, for [`grown_to_hold`] to see that it was.
+fn grown_sides(s: &Surface, fb: Extent2d, margins: SideMargins, capped: bool) -> Extent2d {
     let (u, v) = (fb.x_interval(), fb.y_interval());
     let mid = |e: Extent1d| 0.5 * (e.min() + e.max());
     // The least chord speed across the box in one direction, at the other's ends and middle.
@@ -441,6 +583,22 @@ pub fn grown_by_sides(s: &Surface, fb: Extent2d, margins: SideMargins) -> Extent
         d.period()
             .map_or(f64::INFINITY, |p| (0.5 * (p - e.length())).max(0.0))
     };
+    // A net that closes with no crease and records no period goes on past either end as its own
+    // other end: it is grown to its ends at most, past which it would lie over itself (the pin
+    // leaves such a side, `SideExtension::Closed`, `surface/extend/analytic.rs`).
+    let ends = |axis: ParamAxis| match s {
+        Surface::Nurbs(n) if capped && n.period(axis).is_none() && n.closes_smoothly(axis) => {
+            Some(own_range(n, axis))
+        }
+        _ => None,
+    };
+    // The sides of `e` moved out by `lo` and `hi`, to those ends themselves and never inside `e`.
+    let moved = |axis: ParamAxis, e: Extent1d, (lo, hi): (f64, f64)| {
+        let (a, b) = (e.min() - lo, e.max() + hi);
+        ends(axis).map_or((a, b), |own| {
+            (a.max(own.min()).min(e.min()), b.min(own.max()).max(e.max()))
+        })
+    };
     let d = s.domain();
     let (su, sv) = (speed(u, v, false), speed(v, u, true));
     let (ru, rv) = (room(d.u, u), room(d.v, v));
@@ -459,13 +617,61 @@ pub fn grown_by_sides(s: &Surface, fb: Extent2d, margins: SideMargins) -> Extent
         Some(t) if t >= v.max() => (f64::INFINITY, t - v.max()),
         _ => (f64::INFINITY, f64::INFINITY),
     };
+    let out =
+        |side: Boundary, margin: f64, speed: f64, r: f64| past(side, by(margin, speed).min(r));
+    let (u0, u1) = moved(
+        ParamAxis::U,
+        u,
+        (
+            out(Boundary::UMin, margins.u_min, su, ru),
+            out(Boundary::UMax, margins.u_max, su, ru),
+        ),
+    );
+    let (v0, v1) = moved(
+        ParamAxis::V,
+        v,
+        (
+            out(Boundary::VMin, margins.v_min, sv, rv).min(below),
+            out(Boundary::VMax, margins.v_max, sv, rv).min(above),
+        ),
+    );
+    Extent2d::from_bounds(u0, v0, u1, v1).unwrap_or(fb)
+}
+
+/// `to` kept from running past a side of a NURBS surface that is one point (a pole,
+/// [`Surface::collapsed_side`]), where it is not already inside: past its pole a net turns over
+/// itself, and [`extend`] would leave the point inside it. Any other side, and any other kind,
+/// is as asked.
+///
+/// For a caller that pads a face's box before it continues the surface over it (row PF9540).
+#[must_use]
+pub fn short_of_poles(s: &Surface, to: Extent2d) -> Extent2d {
+    let Surface::Nurbs(n) = s else {
+        return to;
+    };
+    let (d, (u, v)) = (n.domain(), (to.x_interval(), to.y_interval()));
+    let low = |side, own: f64, x: f64| {
+        if x < own && s.collapsed_side(side) {
+            own
+        } else {
+            x
+        }
+    };
+    let high = |side, own: f64, x: f64| {
+        if x > own && s.collapsed_side(side) {
+            own
+        } else {
+            x
+        }
+    };
+    let (x, y) = (d.x_interval(), d.y_interval());
     Extent2d::from_bounds(
-        u.min() - past(Boundary::UMin, by(margins.u_min, su).min(ru)),
-        v.min() - past(Boundary::VMin, by(margins.v_min, sv).min(rv)).min(below),
-        u.max() + past(Boundary::UMax, by(margins.u_max, su).min(ru)),
-        v.max() + past(Boundary::VMax, by(margins.v_max, sv).min(rv)).min(above),
+        low(Boundary::UMin, x.min(), u.min()),
+        low(Boundary::VMin, y.min(), v.min()),
+        high(Boundary::UMax, x.max(), u.max()),
+        high(Boundary::VMax, y.max(), v.max()),
     )
-    .unwrap_or(fb)
+    .unwrap_or(to)
 }
 
 /// `s` continued past a face's box `fb` by `margin` (model length) on every side, and the
@@ -504,7 +710,7 @@ pub fn extend_by_side_margins(
         return (s.clone(), fb);
     };
     let first = (made.surface, to);
-    match shortest_across(&first.0, fb, to) {
+    match shortest_across(&first.0, fb, to, largest) {
         Some(shortest) if shortest < largest * (1.0 - 1.0e-9) => {
             let wider = grown_by_sides(s, fb, margins.scaled(largest / shortest));
             extend(s, wider).map_or(first, |x| (x.surface, wider))
@@ -559,7 +765,7 @@ pub fn extend_ruled_by_margin(
     let Ok(first) = extend_sides_over(s, net, ContinueAs::Ruled, margin, budget, stop) else {
         return (s.clone(), fb, Vec::new());
     };
-    let made = match shortest_across(&first.surface, net, first.to) {
+    let made = match shortest_across(&first.surface, net, first.to, margin) {
         Some(shortest) if shortest < margin * (1.0 - 1.0e-9) => {
             let again = margin * (margin / shortest);
             extend_sides_over(s, net, ContinueAs::Ruled, again, budget, stop).unwrap_or(first)
@@ -660,7 +866,7 @@ pub fn extend_ruled_past(
         let (grown, to) = natural_rest(s, fb, asked);
         return (grown, to, Vec::new());
     };
-    let made = match shortest_across(&first.surface, net, first.to) {
+    let made = match shortest_across(&first.surface, net, first.to, largest) {
         Some(shortest) if shortest < largest * (1.0 - 1.0e-9) => {
             let k = largest / shortest;
             let again = asked.map(|a| a.map(|m| m * k));

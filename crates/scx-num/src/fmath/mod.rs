@@ -10,7 +10,8 @@
 //! `-`, `*`, `/`, `sqrt` and the error-free transformations are used, all of them
 //! correctly rounded by IEEE 754, so the bits do not depend on the platform.
 //!
-//! Every function is correctly rounded (round to nearest, ties to even), by Ziv's
+//! Every function is correctly rounded (round to nearest, ties to even; for `erfc` and
+//! `ln_gamma` at every input known, by a search and not by a proof, see Accuracy), by Ziv's
 //! strategy: the double-double result carries a proven error bound, and a rounding test
 //! (`dd::round_or` and its scaled forms) keeps it only when every value within the bound
 //! rounds to the same double. Otherwise a slower path decides: for `sin`, `cos`, `tan`,
@@ -53,7 +54,14 @@
 //! (`powf(1781, 5)`).
 //!
 //! `exp_m1`, `ln_1p`, `log`, `asinh`, `acosh` and `atanh` came later (PF5073), built and tested
-//! the same way; they are not in these tables.
+//! the same way; they are not in these tables. Nor are `erfc` and `ln_gamma` (issue 522), whose
+//! promise rests on one thing more. Of the others it is proved that no result lies halfway
+//! between two doubles, or such results are decided exactly. For these two no theorem known to
+//! us says so: that the accurate phase always reaches a decision rests on CORE-MATH's search for
+//! the nearest cases. For `erfc` that is `2^-113` of the value away, where the phase resolves
+//! `2^-439`; for `ln_gamma` `2^-118`, where it resolves `2^-463` of `max(|v|, 1)`. Each result
+//! it decides is proved by its own rounding test. An input nearer than that, if there is one,
+//! still ends after the 512 bits, with one of the two doubles beside its true value.
 //!
 //! `tests/fmath_worst.rs` keeps that, pinning each function's misround count at 0, and
 //! `tests/fmath.rs` holds random inputs and a table of hard
@@ -89,6 +97,12 @@
 //! 294 to 305, `sinh` 215 to 238, `cosh` 199 to 216, `tanh` 224 to 244, `cbrt` 123 to
 //! 114, `hypot` 188 to 179, `powf` 444 to 466, `powi` 351 to 368.
 //!
+//! `exp` has had a fast path of its own since. MEASURED 2026-12-26, off the repository, on a
+//! Ryzen 9 3900X, one core pinned, 4,096 random inputs in `[-10, 10]`, before and after:
+//! independent calls 18.7 to 11.8 ns and dependent calls 32.4 to 17.7 ns on the default x86-64
+//! target, 27.1 to 15.1 ns and 37.0 to 21.9 ns on `wasm32-wasip1`. No call takes more than
+//! about 10 us on x86-64 and 33 us on wasm32 (research note 70, section 4.1).
+//!
 //! The default x86-64 target has no fused multiply-add instruction, so every
 //! [`crate::eft::two_prod`] is a call to a library `fma`: on `x86_64-unknown-linux-gnu`,
 //! `compiler_builtins`' own, which picks a hardware or software path at run time (each
@@ -106,9 +120,11 @@ mod accurate;
 mod big;
 pub(crate) mod dd;
 mod degrees;
+mod erf;
 mod exp;
 #[cfg(test)]
 mod fast_check;
+mod gamma;
 mod hyper;
 mod inverse;
 mod log;
@@ -152,6 +168,34 @@ pub fn ln(x: f64) -> f64 {
 #[must_use]
 pub fn ln_1p(x: f64) -> f64 {
     log::ln_1p(x)
+}
+
+/// `erfc(x) = 1 - erf(x)`, the complementary error function: twice the area under
+/// `e^(-t^2) / sqrt(pi)` past `x`. `erfc(z / sqrt(2)) / 2` is the part of a normal
+/// distribution past `z` standard deviations. It keeps its relative accuracy where it is
+/// tiny (`1 - erf(x)` in doubles is 0 from about 5.9 on); it is subnormal from about 26.543
+/// and 0 from about 27.23.
+///
+/// Correctly rounded wherever the rounding test decides, which is every input known; if one
+/// exists that it does not, the result is one of the two doubles beside the true value (see
+/// the module's notes on accuracy).
+#[inline]
+#[must_use]
+pub fn erfc(x: f64) -> f64 {
+    erf::erfc(x)
+}
+
+/// `ln |Gamma(x)|`, the logarithm of the gamma function's magnitude, so
+/// `ln_gamma(n + 1)` is `ln(n!)`. The sign of `Gamma(x)`, which is negative between -1 and 0,
+/// -3 and -2 and so on, is not part of the result.
+///
+/// Infinite at the poles (zero and the negative integers), as C99's `lgamma`. Rounded as
+/// [`erfc`] is. Below -1/2 every call takes the multi-precision path, some hundred times
+/// slower.
+#[inline]
+#[must_use]
+pub fn ln_gamma(x: f64) -> f64 {
+    gamma::ln_gamma(x)
 }
 
 /// The logarithm of `x` to `base`, rounded once: a whole power of the base gives the whole

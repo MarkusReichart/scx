@@ -21,7 +21,7 @@ use core::f64::consts::TAU;
 use std::collections::BTreeSet;
 
 use scx_boolean::{BooleanError, BooleanRefusal, Cut, CutRefusal, NoItems, imprint_curves};
-use scx_brep::op::{Cx, Done, Report};
+use scx_brep::op::{Cx, Done, Report, carried};
 use scx_brep::{
     Brep, Edge, EdgeId, EdgeShape, FaceId, FitCause, Merge, Origin, Origins, PcurveWriteError,
     VertexId,
@@ -35,7 +35,6 @@ use scx_num::vector3d::Point3;
 use scx_surface::{Surface, Torus};
 
 use super::GrooveTipError;
-use super::host::carried;
 
 /// A seam of the part's host: its edge, and the curve over the stretch it has there.
 struct Seam {
@@ -82,16 +81,7 @@ fn seated(
         draft.edit_face(f, |r| r.surface = host.clone());
         let fitted = draft
             .write_pcurves_fitting(f, cx.doc, cx.settings.proofs, budget, cx.stop)
-            .map_err(|e| match e {
-                _ if cx.stop.is_set() => GrooveTipError::Boolean(BooleanError::Cancelled),
-                PcurveWriteError::Fit {
-                    cause: FitCause::Exhausted(_),
-                    ..
-                } => GrooveTipError::Boolean(BooleanError::Exhausted {
-                    limit: budget.limit(),
-                }),
-                _ => GrooveTipError::Seam,
-            })?;
+            .map_err(|e| cut_short(&e, budget, cx).unwrap_or(GrooveTipError::Seam))?;
         if fitted.iter().any(|u| u.raise.is_some()) {
             return Err(GrooveTipError::Seam);
         }
@@ -101,6 +91,25 @@ fn seated(
         .map_err(|_| GrooveTipError::Seam)?;
     let report = Report::new(Vec::new(), Vec::new(), Vec::new(), 0);
     Ok(Some(Done::new(out, changes, report)))
+}
+
+/// The refusal of a curve not written on a surface because the budget or a stop ended it; `None`
+/// where it cannot be written there.
+pub(super) fn cut_short(
+    e: &PcurveWriteError,
+    budget: &Budget,
+    cx: &Cx<'_>,
+) -> Option<GrooveTipError> {
+    match e {
+        _ if cx.stop.is_set() => Some(GrooveTipError::Boolean(BooleanError::Cancelled)),
+        PcurveWriteError::Fit {
+            cause: FitCause::Exhausted(_),
+            ..
+        } => Some(GrooveTipError::Boolean(BooleanError::Exhausted {
+            limit: budget.limit(),
+        })),
+        _ => None,
+    }
 }
 
 /// Whether two curves are one circle, wherever each starts and whichever way it runs: to the

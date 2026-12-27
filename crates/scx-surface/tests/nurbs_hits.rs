@@ -28,6 +28,9 @@
 //!   of all the way round, a bore's circle a ball's rim up to the tolerance (PF8360);
 //! - a line ending a rounding short of a patch meets it at its end, the hit's `uv` the end's
 //!   own foot, whichever end it is and however steeply it leaves (PF6533);
+//! - a line crossing a rational wall at a grazing angle a million away from the origin crosses
+//!   it at the two places the ellipse's equation gives (PF8543);
+//! - a ball that far away is met at its poles and across its seam as one at home (PF8543);
 //! - the budget and the stop end the search with their errors; a search that finishes gives
 //!   the same bits under any budget (a NURBS curve: `nurbs_curve_hits.rs`).
 
@@ -3400,5 +3403,247 @@ fn a_line_that_crosses_the_plane_past_a_corner_is_hit_only_within_the_tolerance_
         let c = straight([x - l, x + l, -0.001 * l], [x + l, x - l, 0.001 * l]);
         let to = |p: Point3| to_rect(p, 1.0, 1.0);
         hit_as_near(&c, &face, &to, &format!("{a}, {l}"));
+    }
+}
+
+/// The patch over `x` in `[0, 5]` and `y` in `[-25, 25]` through the rows at `y` and `z = f(x, y)`,
+/// with a knot at `y = 0`: of degree `d` along `y`, and with its parameters the other way round.
+fn knotted(d: usize, ys: &[f64], f: impl Fn(f64, f64) -> f64) -> [(Surface, Extent2d); 2] {
+    let n = ys.len();
+    let at = |i: usize, j: usize| {
+        let (x, y) = (5.0 * i as f64, ys[j]);
+        [x, y, f(x, y)]
+    };
+    let mut knots = vec![0.0; d + 1];
+    knots.push(0.5);
+    knots.extend(vec![1.0; d + 1]);
+    let long = || KnotVector::new(d, knots.clone()).unwrap();
+    let short = || KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+    let along = (0..n).flat_map(|j| [at(0, j), at(1, j)]).collect();
+    let across = (0..2).flat_map(|i| (0..n).map(move |j| (i, j)));
+    let across = across.map(|(i, j)| at(i, j)).collect();
+    [
+        NurbsSurface::new(long(), short(), Net::new(n, 2, along).unwrap(), None),
+        NurbsSurface::new(short(), long(), Net::new(2, n, across).unwrap(), None),
+    ]
+    .map(|s| {
+        let s = Surface::Nurbs(s.unwrap().into());
+        let se = bounds(&s, 1.0);
+        (s, se)
+    })
+}
+
+/// The saddle `z = x y / 100`, smooth over its knot line.
+fn knotted_saddle() -> [(Surface, Extent2d); 2] {
+    knotted(2, &[-25.0, -12.5, 12.5, 25.0], |x, y| x * y / 100.0)
+}
+
+/// The roof `z = -|y| / 2`, its ridge the knot line.
+fn ridge() -> [(Surface, Extent2d); 2] {
+    knotted(1, &[-25.0, 0.0, 25.0], |_, y| -0.5 * y.abs())
+}
+
+/// A line lying in a patch, across it and out over both its sides, along the knot line at its
+/// middle and beside it: one overlap, the tolerance past each side at most. Along the knot line
+/// the feet just past a side lay across it, in neither patch, and the call was undecided (row
+/// PF8784).
+#[test]
+fn a_line_along_a_knot_line_overlaps_the_patch_to_its_sides() {
+    let faces = knotted_saddle().map(|f| (f, &[0.0, 1.0, -7.0][..], 0.01));
+    let creased = ridge().map(|f| (f, &[0.0][..], 0.0));
+    for ((s, se), ys, slope) in faces.iter().chain(&creased) {
+        for &y in *ys {
+            for (a, b) in [(25.0, -25.0), (-25.0, 25.0), (25.0, 2.0), (2.0, -25.0)] {
+                let (c, ce) = straight([a, y, slope * a * y], [b, y, slope * b * y]);
+                let say = format!("y {y}, from {a} to {b}, slope {slope}");
+                let got = hits(&c, &ce, s, se).unwrap_or_else(|e| panic!("{say}: {e:?}"));
+                let [CurveSurfaceHit::Overlap { t }] = got.as_slice() else {
+                    panic!("{say}: {got:?}");
+                };
+                let x = [t.min(), t.max()].map(|t| c.point(t).x);
+                let (lo, hi) = (x[0].min(x[1]), x[0].max(x[1]));
+                let (from, to) = (a.min(b).max(0.0), a.max(b).min(5.0));
+                assert!((lo - from).abs() <= 1.1 * TOL, "{say}: from {lo}");
+                assert!((hi - to).abs() <= 1.1 * TOL, "{say}: to {hi}");
+            }
+        }
+    }
+}
+
+/// A line through a point of the knot line, across the patch: one hit there, in the patch, on its
+/// side and half a tolerance past it, on a smooth knot line and on a ridge, where the two patches
+/// have a normal each. None at two tolerances past the side.
+#[test]
+fn a_line_across_a_knot_line_is_hit_once() {
+    for (s, se) in knotted_saddle().iter().chain(&ridge()) {
+        for x in [2.0, 5.0 - 0.5 * TOL, 5.0, 5.0 + 0.5 * TOL, 5.0 + 2.0 * TOL] {
+            for d in [[0.0, 0.0, 1.0], [0.0, 0.3, 1.0], [0.0, -0.3, 1.0]] {
+                let (c, ce) = straight([x - d[0], -d[1], -d[2]], [x + d[0], d[1], d[2]]);
+                let say = format!("x {x}, along {d:?}");
+                let got = hits(&c, &ce, s, se).unwrap_or_else(|e| panic!("{say}: {e:?}"));
+                assert_eq!(got.len(), usize::from(x < 5.0 + TOL), "{say}: {got:?}");
+                for h in &got {
+                    let CurveSurfaceHit::Point { point, .. } = h else {
+                        panic!("{say}: {got:?}");
+                    };
+                    let off = point.distance(Point3::new(x, 0.0, 0.0));
+                    assert!(off <= 2.0 * TOL, "{say}: {off} off, {got:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A line half a tolerance past the side of a face that is flat up to a crease and falls away
+/// past it, across the crease, `0.4` tolerances above the flat part there: it lies along the flat
+/// part and leaves at the crease. The flat part continued past the crease stays within `0.71`
+/// tolerances of it to its end, and the face there is 0.05 mm away: no overlap reaches it (t2's
+/// review of PF8784).
+#[test]
+fn a_line_past_the_side_of_a_creased_face_leaves_it_at_the_crease() {
+    let faces = knotted(1, &[-25.0, 0.0, 25.0], |x, y| {
+        -0.1 * y.max(0.0) * (1.0 + 0.00001 * x)
+    });
+    let at = |y: f64| [5.0 + 0.5 * TOL, y, (0.4 + 0.1 * y) * TOL];
+    for (s, se) in &faces {
+        for (a, b) in [(-1.0, 1.0), (1.0, -1.0), (-1.0, 0.3), (0.7, -1.0)] {
+            let (c, ce) = straight(at(a), at(b));
+            let say = format!("from {a} to {b}");
+            let got = hits(&c, &ce, s, se).unwrap_or_else(|e| panic!("{say}: {e:?}"));
+            let [CurveSurfaceHit::Overlap { t }] = got.as_slice() else {
+                panic!("{say}: {got:?}");
+            };
+            let y = [t.min(), t.max()].map(|t| c.point(t).y);
+            let (lo, hi) = (y[0].min(y[1]), y[0].max(y[1]));
+            assert!(lo == -1.0, "{say}: from {lo}");
+            assert!(hi.abs() <= 10.0 * TOL, "{say}: to {hi}");
+        }
+    }
+}
+
+/// Row `PF8543`: an ellipse's wall (2.5 by 2, 7 tall) turned and set down at (630000, -220500,
+/// 693000), and a line across its foot 0.01 inside its end, 6 long, square to its long axis. It
+/// was left undecided: the wall's stored points are rounded at the size of their coordinates,
+/// and so were the sums over them. By the ellipse, at 2.49 of 2.5 its half width is
+/// `2 sqrt(1 - 0.996^2)`.
+#[test]
+fn a_far_line_grazing_a_rational_wall_crosses_it_where_the_ellipse_does() {
+    let turn =
+        scx_num::math::Affine::rotation(Point3::ORIGIN, Vec3::new(1., 2., 3.), 0.45).unwrap();
+    let w = core::f64::consts::FRAC_1_SQRT_2;
+    let half = [
+        ([19.5, 10.], 1.),
+        ([19.5, 8.], w),
+        ([22., 8.], 1.),
+        ([24.5, 8.], w),
+        ([24.5, 10.], 1.),
+    ];
+    let other = half.map(|([x, y], w)| ([44. - x, 20. - y], w));
+    let half_width = 2. * (1. - 0.996_f64 * 0.996).sqrt();
+    let nets = [
+        (half, (3. - half_width) / 6.),
+        (other, (3. + half_width) / 6.),
+        (
+            other.map(|([x, y], w)| ([44. - x, y], w)),
+            (3. + half_width) / 6.,
+        ),
+    ];
+    let at = |[x, y, z]: [f64; 3], k: f64| {
+        turn.apply(Point3::new(x, y, z)) + Vec3::new(630_000., -220_500., 693_000.) * k
+    };
+    // the wall set down at `k` of the way out
+    let wall = |net: [([f64; 2], f64); 5], k: f64| {
+        let points = net
+            .iter()
+            .flat_map(|&([x, y], _)| [-1., 6.].map(|z| at([x, y, z], k).to_array()))
+            .collect();
+        let weights = net.iter().flat_map(|&(_, w)| [w; 2]).collect();
+        NurbsSurface::new(
+            KnotVector::new(2, vec![0., 0., 0., 1., 1., 2., 2., 2.]).unwrap(),
+            KnotVector::new(1, vec![-1., -1., 6., 6.]).unwrap(),
+            Net::new(5, 2, points).unwrap(),
+            Some(Net::new(5, 2, weights).unwrap()),
+        )
+        .unwrap()
+    };
+    // the last place enclosed as stored, and the first enclosed about a point of its own
+    let (mut near, mut far) = (0., 1.);
+    while far - near > 1e-6 {
+        let k = 0.5 * (near + far);
+        if wall(half, k).far_out() {
+            far = k;
+        } else {
+            near = k;
+        }
+    }
+    assert!((0.02..0.5).contains(&near), "{near}");
+    let under = (0..32).map(|i| near * f64::from(i) / 31.);
+    for k in under.chain([far, 2. * far, 1., 8.]) {
+        let (a, b) = (at([19.51, 7., 0.], k), at([19.51, 13., 0.], k));
+        let line = Line::new(a, b - a).unwrap();
+        for (net, want) in nets {
+            // the net's `v` is its height, so the foot of the wall lies at 0
+            let got = intersect_curve(
+                &Curve::Line(line),
+                &Extent1d::new(0., 1.).unwrap(),
+                &Surface::Nurbs(wall(net, k).into()),
+                &Extent2d::from_bounds(0., 0., 2., 5.).unwrap(),
+                Resolution::new(Length::from_mm(1e-5)).unwrap(),
+                &mut Budget::unlimited(),
+                &Stop::new(),
+            );
+            let Ok(
+                [
+                    CurveSurfaceHit::Point {
+                        t,
+                        contact: Contact::Crossing,
+                        ..
+                    },
+                ],
+            ) = got.as_deref()
+            else {
+                panic!("{k}: {got:?}")
+            };
+            // the coordinates round by 1e-10 (1e-9 at 8), and the wall leaves the line by 1 in
+            // 18 there
+            assert!((t - want).abs() < 1e-9 * k.max(1.), "{k}: {t} {want}");
+        }
+    }
+}
+
+/// Row `PF8543`, the control: a ball far from the origin is met as one at home, through a pole
+/// (whose stored numerators round apart there) and beside it, and across its seam by a box that
+/// runs from below the domain's start.
+#[test]
+fn a_far_ball_is_met_at_its_poles_and_across_its_seam() {
+    let c = Point3::new(630_000.3, -220_500.7, 693_000.1);
+    let (s, se) = sphere(c, 1.0);
+    let ce = Extent1d::new(-3.0, 3.0).unwrap();
+    let Surface::Nurbs(n) = &s else { panic!() };
+    let n = NurbsSurface::clone(n).with_periods();
+    let period = n.period(scx_nurbs_surface::ParamAxis::U).unwrap();
+    let s = Surface::Nurbs(n.into());
+    let (lo, hi) = (se.min(), se.max());
+    let past = Extent2d::from_bounds(-0.3 * period, lo.y, 0.7 * period, hi.y).unwrap();
+    for (from, d) in [
+        ([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+        ([0.0, 0.0, 1.0], [0.3, 0.1, 1.0]),
+        ([0.0, 0.0, 1.0], [-1.0, 0.0, 0.5]),
+        ([1e-3, 3e-4, 0.0], [0.0, 0.0, 1.0]),
+        ([0.1, 0.03, 0.0], [0.0, 0.0, 1.0]),
+        ([0.0, 0.2, 0.1], [1.0, 0.0, 0.0]),
+        ([0.0, -0.2, 0.1], [1.0, 0.0, 0.0]),
+        ([0.0, 0.0, 0.1], [1.0, 0.0, 0.0]),
+    ] {
+        let o = [c.x + from[0], c.y + from[1], c.z + from[2]];
+        for se in [&se, &past] {
+            let got = points(&hits(&line(o, d), &ce, &s, se).unwrap());
+            let want = roots(from, d, Point3::ORIGIN, 1.0).unwrap();
+            assert_eq!(got.len(), 2, "{from:?} {d:?}: {got:?}");
+            for ((t, _, contact), w) in got.iter().zip(want) {
+                assert_eq!(*contact, Contact::Crossing, "{from:?} {d:?}");
+                assert!((t - w).abs() <= 4.0 * TOL, "{from:?} {d:?}: {t} {w}");
+            }
+        }
     }
 }

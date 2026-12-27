@@ -83,6 +83,49 @@ unless marked absolute.
 `sinh` and `tanh` state their error absolutely. The cost of cancellation then shows up as a
 fallback only where it happens.
 
+**12-26: `exp` has a fast path of its own.** It is that of `exp_rn` in Fushimi
+(<https://github.com/mattiasgronlund/fushimi>, commit `2a14f1be`): the reduction
+`x = k ln(2)/4096 + r`, two tables of 64 entries (the second is every other entry of `EXP2_J`),
+a polynomial of degree 4, and a direct test of `lo` against half a gap less `2^-68`. `exp_core` stays
+for the hyperbolic functions, `exp_m1` and `powf`. `docs/06-licence-and-source.md` records the source.
+
+- **The last phase does not change.** `accurate::exp` takes the arguments that the rounding test
+  leaves, 3 in 100,000: 128 bits, and then 512. It is the same code as before.
+- **The end of the ladder is not reached.** V. Lefèvre and J.-M. Muller ("Worst Cases for Correct
+  Rounding of the Elementary Functions in Double Precision", ARITH-15, 2001, table 2 and property 1)
+  searched all doubles whose exponential does not underflow or overflow. An error below `2^-112` is
+  sufficient to round `e^x` correctly for `|x| >= 2^-30`, and `2^-157` for a smaller `|x|`. The 512-bit
+  phase resolves `2^-464`. If it did not decide, `ziv` would return its 512-bit value rounded, as for
+  every function; `an_undecided_value_ends_beside_its_halfway_point` in `big.rs` forces that.
+- **The time has a limit.** A call makes at most two evaluations, at 128 and at 512 bits, and their
+  cost is almost the same for each `x`. MEASURED 2026-12-26 on a Ryzen 9 3900X, off the repository, for
+  2,508 inputs over the domain and for the vendored worst cases, with both evaluations forced: at most
+  9.5 us on x86-64 and 33 us on `wasm32-wasip1`. Of the 1,000 worst cases, 995 are in `(-745, 709.78)`;
+  128 bits decide 551 of them and 512 bits the other 444. The function before had the same limit.
+- **The bound, by hand.** `h + l` is within `2^-70.2` of `e^z 2^-e`, and the test allows `2^-68`. With `|r| < 2^-13.53`
+  and `k C2` below `2^-21.1`: the reduction is off by `2^-73.4` (the rest of `ln(2)/4096` after `C1 + C2`, `2^-98.2`,
+  times `k`, and two roundings), the series by `2^-74.5`, the sum of the low parts by `2^-74.0`, all times a
+  table value below 2; the products by `2^-71.2`, most of it the product of the two low parts, which is left out. The
+  tables' own rest is below `2^-106`. All 192 table entries and the constants were computed again in 90 digits, with
+  the same bits. The largest error seen in 400,000 pairs is `2^-71.09`.
+- **What is proved.** `fast_exp_near_correct` in Fushimi's `rocq/theories/FastExp.v`: a value that the
+  path returns for a finite `x` is `e^x` rounded to nearest. That proof is about a copy of Fushimi's
+  Rust in Rocq. A second proof, in Rattle (<https://github.com/anthropics/rattle>), is about the text
+  here: <https://github.com/mattiasgronlund/scx-profs>, tag `exp-1`. It covers all functions of `exp.rs`
+  from `fast_exp` to `exp_edge`, on the targets where `two_prod_err` is a `mul_add` (x86-64, aarch64).
+  A script compares the two texts.
+- **What is not proved.** `accurate::exp` as it is here (the repository has a proof of a later text of
+  it), and the product without an FMA, `two_prod_split`, which wasm32 uses. Tests cover these parts.
+- **How to run it again.** In a checkout of that tag, `python3 proofs/compare.py --part exp --scx SCX`
+  compares the texts; it needs only Python. `proofs/check.sh RATTLE` checks the proof; it needs a built
+  Rattle, and its `README.md` says how to build it.
+- **What differs from Fushimi.** `fast_exp` counts its steps from `FROM`, because the Rattle proof needs a
+  count that is never negative. `exp` returns infinity at once above 709.7827.., the last `x` with a
+  finite result; Fushimi leaves `(709.7827.., 710)` to its slow phase.
+- **Seen.** The function before and this one agree bit for bit on 400 million random inputs on x86-64,
+  401 million on `x86-64-v3` and 202 million on `wasm32-wasip1`, and on the vendored worst cases.
+  The `exp` row of §6 is of the function before.
+
 ### 4.2 `ln`, `log2`, `log10`
 
 `split`'s reduced logarithm is within `2^-73.5` absolute plus `2^-100` relative everywhere. In the
@@ -116,6 +159,36 @@ a halfway value: five are transcendental, and `log`'s quotient could be `m / 2^q
 
 Checked: 0 misrounded on the CORE-MATH subsets, on every 40th line of the full `expm1`, `log1p`,
 `asinh`, `acosh` and `atanh` files (69,970 inputs), and on random inputs (`tests/fmath.rs`).
+
+### 4.2b `erfc`, `ln_gamma` (issue 522)
+
+| path | bound | radius |
+|---|---|---|
+| `erfc`, `|x| < 1/2`: `1 - erf x` | `2^-71.9` of `erf`'s series | `2^-70` |
+| `erfc a`, `1/2 <= a <= 27.3`: `e^(-a^2) G(a)` | `2^-68.93` for `G` (`2^-69.48` left out, `2^-70.59` from the terms in doubles), `2^-68` for the exponential, `2^-67.39` together | `2^-66` |
+| `erfc(-a)`, `1/2 <= a <= 6`: `2 - erfc a` | the same, of a part below a third of the value | `2^-67` |
+| `ln_gamma` next to 2: `z B(z)`, `x = 2 + z` | `2^-70.5` | `2^-69` |
+| `ln_gamma`, `-1/2 < x < 16` | `2^-70.5` of the series, the logarithms' own (§4.2, §4.2a) and `2^-97` of the parts, absolute | ball, twice each |
+| `ln_gamma` from 16: Stirling | `2^-73.2`: `2^-74.3` from `ln x`, `2^-75.2` left out, `2^-75.1` from the terms in doubles | `2^-72` |
+
+- `G(a) = e^(a^2) erfc a` is a Taylor series at the centre of each of 23 quarters of a binade, and
+  `e^(-a^2)` is taken at the exact `a^2`. From about `x = 26.543` the result is subnormal: `round_scaled_or`
+  rounds it once.
+- `ln Gamma(x)` has zeros at 1 and 2 and, between the poles, two in each unit interval below -2.
+  `z B(z)` and `ln(1 + z)` keep their relative accuracy at the first two. For `x <= -1/2` there is no
+  double-double path: the accurate phase takes `ln(pi / (a sin(pi f))) - ln Gamma(a)` with `a = -x` and
+  `f` the distance from `a` to an integer, which is a double.
+- The accurate phase starts at 192 bits, as `pow`'s. `erfc` there is `1 - erf` below 6 and Laplace's
+  continued fraction from 6; `ln_gamma` is the Stirling series after the recurrence has brought `x` to
+  where it serves. `ln_gamma`'s error is stated against `max(|v|, 1)` and tested so (`ziv_abs`), so
+  next to a zero the test fails rather than trusting cancelled digits.
+
+Special values: `erfc` is 1 up to `2^-55` in size, 2 below -6 and 0 above 27.3. `ln_gamma` is `+inf` at
+zero, at the negative integers and at both infinities, `+0` at 1 and 2, and `+inf` from `2^1015`.
+
+The tables come from `mpmath` at 160 digits; tests in `erf.rs` and `gamma.rs` compute every entry
+again from its definition at 512 bits and compare the bits. CORE-MATH's code was not used; its worst cases are
+(`tests/data/core-math/erfc.wc` and `lgamma.wc`).
 
 ### 4.3 `sin`, `cos`, `sin_cos`, `tan`
 
@@ -152,6 +225,13 @@ closer to one than `2^-108` of itself: a midpoint has 54 significant bits, so `y
 nonzero multiple of a fixed unit. So `atan(y/x)` rounds as `y/x` does. The comment at the
 branch in `inverse.rs` gives the proof. The worst-case counter-example was `y =
 5.13067100162297e-290`, `x = 2.305843009213694e18`.
+
+**12-26: the fallback had an error for the same quotients.** `accurate::atan2` rounded
+`t (1 - 2^-100)` for a tiny ratio `t`. A subnormal quotient can be above a midpoint by only a part in
+`2^105` of itself, and then the result was one unit too low: `y = 0x0353a0aae43eab44`,
+`x = 0x4333c5fd414c343d` (as bits) is an example. The factor is now `1 - 2^-115`. It is between the
+least distance from a midpoint (`2^-107`) and `t^2/3` (`2^-123`). A test in `accurate.rs` has 12
+such ratios.
 
 ### 4.5 `hypot`, `cbrt`
 
@@ -221,6 +301,20 @@ argument that midpoints cannot occur, or an exact decision.
   `y = N/D` in lowest terms with `D` not a power of two would need `x` to be a perfect `D`-th
   power of a rational whose root has a denominator other than a power of two). So it is not a
   midpoint. `powi` uses the same check before squaring in `Big`.
+- **`erfc`, `ln_gamma`.** Here no theorem known to us excludes a midpoint: Lindemann's says nothing
+  about either. What is known comes from search. CORE-MATH's files hold, by their headers, the doubles
+  whose `erfc` agrees with a midpoint in at least 43 bits past the round bit and those whose
+  `ln Gamma` does in at least 44 (commit `441f0ee772d5`, found with BaCSeL). The nearest of the
+  `erfc` file is `0x1.32cf39dceda5ap-16`, at `2^-113` of the value (measured over the file with
+  `mpmath`). The nearest for `ln Gamma` agrees in 64 bits, at `0x1.129b17eed6bebp+579`, so at
+  `2^-118.05`, and in 61 below zero. The 192-bit rung resolves `2^-119` for `erfc` and `2^-143` for
+  `ln_gamma` (of `max(|v|, 1)`), the last rung `2^-439` and `2^-463`. So each value is proved by its
+  own rounding test, and that the ladder always ends in one rests on that search. If no rung decided,
+  the 512-bit value would be rounded as it is (`big::undecided`): the ladder has two rungs and never
+  goes on, and the result is one of the two doubles beside the true value, the same on every
+  platform. For `ln_gamma`, whose last radius is `2^-464` absolute below 1, this holds as no result
+  but the zeros at 1 and 2 is below `2^-54` in size (the argument is at `accurate::ln_gamma`; the
+  least, `5.6e-17`, is found by a test). No input known ends there.
 
 ## 6. Cost
 
@@ -261,14 +355,15 @@ middle double-double.
 
 ## 7. Pins
 
-`tests/fmath_pin.rs` (24 hashes) and `crates/scx-algo/tests/xplat_pin.rs` (6 hashes) are
+`tests/fmath_pin.rs` (24 hashes then) and `crates/scx-algo/tests/xplat_pin.rs` (6 hashes) are
 unchanged. None of their inputs was misrounded before, and every correct result keeps its bits.
 `tests/fmath_worst.rs` pins 0 for every function.
 
 ## 8. Open
 
 - The full CORE-MATH `.wc` files (millions of inputs, the ignored test) were not run on this
-  branch. Only the vendored subsets were.
+  branch. Only the vendored subsets were. `erfc.wc` and `lgamma.wc` were run whole with the two
+  functions of issue 522 (118,638 and 1,618,159 inputs, none misrounded).
 - The accurate phase's `C = 48` is a single constant with room to spare (the largest budget is
   under `2^16`). Per-function constants would shorten the 512-bit runs, which no measured input
   reaches.

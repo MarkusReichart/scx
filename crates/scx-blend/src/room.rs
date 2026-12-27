@@ -119,7 +119,7 @@ use scx_ssi::general::March;
 use scx_surface::Surface;
 use scx_surface::blend::{Section, Size};
 
-use crate::{InsertError, MadeBlend, MadeFace, MadeFill};
+use crate::{InsertError, MadeBlend, MadeCorner, MadeFace};
 
 /// The new face that breaks through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +133,7 @@ pub enum Breaker {
     },
     /// A face of a setback corner's fill.
     Fill {
-        /// The corner's vertex (as [`MadeFill::vertex`]).
+        /// The corner's vertex (as [`MadeCorner::vertex`]).
         vertex: VertexId,
     },
 }
@@ -527,6 +527,7 @@ fn supports(face: Face<'_>, m: &MadeFace) -> BTreeSet<FaceId> {
     let on: &[scx_surface::blend::Support] = match m.blend() {
         MadeBlend::Rolled(b) => b.supports(),
         MadeBlend::OnEdge(e) => core::slice::from_ref(e.support()),
+        MadeBlend::Filled { .. } => &[],
     };
     face.loops()
         .flat_map(scx_brep::Loop::uses)
@@ -564,8 +565,10 @@ fn vertices(face: Face<'_>) -> BTreeSet<VertexId> {
 /// and further than the zone from every edge the blend bounds the face by, puts the loop
 /// outside (row `PF7372`: a mouth touching the contact line may have any of its points there,
 /// its first vertex too, which says nothing of its side). A middle is asked of a curve the face
-/// uses once alone; a pole has no place in the chart. A loop whose place the enclosures do
-/// not decide is taken to be inside.
+/// uses once alone; a pole has no place in the chart. A point is asked in the wall's domain:
+/// a face's loops leave it by rounding alone, and a mouth that starts on the wall's seam,
+/// `-2e-14` where the net begins at 0, was outside every region of it (row `PF9237`). A loop
+/// whose place the enclosures do not decide is taken to be inside.
 ///
 /// # Errors
 ///
@@ -598,6 +601,7 @@ fn swallowed(
         uses.filter(|u| u.edge == e).count()
     };
     let seam = |e: EdgeId| uses_of(e) == 2 && !scx_brep::seam::is_slit(&rec.surface, &rec.loops, e);
+    let domain = face.surface().domain();
     for l in &rest {
         // loops that bound a region only with another (two rings of a tube with no seam) are
         // asked with every loop but this one
@@ -614,7 +618,7 @@ fn swallowed(
                 UseGeom::Point(p) => (*p, None),
             };
             let ats = (i == 0).then_some(start).into_iter().chain(middle);
-            for at in ats {
+            for at in ats.map(|at| domain.held(at)) {
                 let side = by_blend
                     .contains_uv(at)
                     .or_else(|| with_others.contains_uv(at));
@@ -660,7 +664,7 @@ fn beside(
 }
 
 /// The room check of one pass (module docs) on its blended body `out`, whose new faces are
-/// `made` and `fills`', with `changes` from the pass's body to `out`.
+/// `made` and the fills of `corners`, with `changes` from the pass's body to `out`.
 ///
 /// # Errors
 ///
@@ -669,14 +673,14 @@ pub(crate) fn room(
     out: &Brep,
     changes: &Changes,
     made: &[MadeFace],
-    fills: &[MadeFill],
+    corners: &[MadeCorner],
     budget: &mut Budget,
     cx: &mut Cx<'_>,
 ) -> Result<(), InsertError> {
     let made_ids: BTreeSet<FaceId> = made
         .iter()
         .map(MadeFace::face)
-        .chain(fills.iter().flat_map(|f| f.faces().iter().copied()))
+        .chain(crate::made_corner::fill_faces(corners))
         .collect();
     let beside: BTreeSet<FaceId> = made_ids
         .iter()
@@ -693,7 +697,7 @@ pub(crate) fn room(
             });
         }
     }
-    breaks(out, changes, made, fills, budget, cx)
+    breaks(out, changes, made, corners, budget, cx)
 }
 
 /// The crossing half of [`room`]: whether a new face of `out` breaks through a wall. Asked
@@ -708,12 +712,12 @@ pub(crate) fn breaks(
     out: &Brep,
     changes: &Changes,
     made: &[MadeFace],
-    fills: &[MadeFill],
+    corners: &[MadeCorner],
     budget: &mut Budget,
     cx: &mut Cx<'_>,
 ) -> Result<(), InsertError> {
     let stop = cx.stop;
-    let new = new_faces(made, fills);
+    let new = new_faces(made, corners);
     let made_ids: BTreeSet<FaceId> = new.iter().map(|&(id, _)| id).collect();
     let mut pairs = BTreeSet::new();
     // (new face, neighbour) pairs asked under row BL28, in debug builds only: everything of
@@ -899,8 +903,8 @@ pub(crate) fn breaks(
     Err(refusal(out, (face, by), at, depth, opens))
 }
 
-/// The faces a blend made, each with what it is the face of.
-pub(crate) fn new_faces(made: &[MadeFace], fills: &[MadeFill]) -> Vec<(FaceId, Breaker)> {
+/// The faces a blend made, its rounds' and its fills', each with what it is the face of.
+pub(crate) fn new_faces(made: &[MadeFace], corners: &[MadeCorner]) -> Vec<(FaceId, Breaker)> {
     let rounds = made.iter().map(|m| {
         let by = Breaker::Round {
             edge: m.edge(),
@@ -908,7 +912,7 @@ pub(crate) fn new_faces(made: &[MadeFace], fills: &[MadeFill]) -> Vec<(FaceId, B
         };
         (m.face(), by)
     });
-    let filled = fills.iter().flat_map(|f| {
+    let filled = corners.iter().filter(|c| c.is_filled()).flat_map(|f| {
         let by = Breaker::Fill { vertex: f.vertex() };
         f.faces().iter().map(move |&id| (id, by))
     });
@@ -1405,7 +1409,7 @@ mod tests {
             let opts = crate::BlendOptions::default();
             let done = crate::blend_with(&part, &[ask], &opts, &mut plain.cx(&doc)).unwrap();
             let out = &done.done.body;
-            let new = new_faces(&done.made, &done.fills);
+            let new = new_faces(&done.made, &done.corners);
             let ids = new.iter().map(|&(id, _)| id).collect();
             let pairs = grown_pairs(out, &new, &ids);
             let end = flat_at(out, 1, 18.5).id();
@@ -1426,7 +1430,14 @@ mod tests {
                 let mut cx = plain.cx(&doc);
                 let mark = cx.scratch.owed_mark();
                 let changes = &done.done.changes;
-                let said = breaks(out, changes, &done.made, &done.fills, &mut budget, &mut cx);
+                let said = breaks(
+                    out,
+                    changes,
+                    &done.made,
+                    &done.corners,
+                    &mut budget,
+                    &mut cx,
+                );
                 let notes = cx.scratch.take_owed(mark);
                 let walls = notes
                     .iter()

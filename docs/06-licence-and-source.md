@@ -42,8 +42,21 @@ Rules that follow, until Brett says otherwise:
   header sits in a crate offering MIT.
 - Test data: permissive sources only, each with a recorded origin (standing rule).
 - Dependencies: MIT, Apache-2.0 or compatible; nothing copyleft. Each is reviewed first (01 §1.6).
+- `scx-qif` uses `quick-xml` 0.43 (MIT, Copyright (c) 2016 Johann Tuffe) and through it `memchr` 2.8 (Unlicense
+  OR MIT, taken as MIT, Copyright (c) 2015 Andrew Gallant). Neither is copied into this repository. A product
+  that ships `scx-qif` carries both notices (sources read 2026-12-25). `quick-xml` has its default features
+  off; `memchr` comes with its own on (`default`, `std`, `alloc`).
+- The fast path of `exp` in `crates/scx-num/src/fmath/exp.rs`, from `fast_exp` to `exp_edge`, comes from
+  Fushimi (<https://github.com/mattiasgronlund/fushimi>, commit `2a14f1be`, `src/dyadic/exp.rs` and
+  `src/dyadic/fast.rs`), which is MIT. Mattias Grönlund wrote the Fushimi code that this repository uses,
+  with Claude, and offers it to SCX under the Apache License, Version 2.0 (statement of 2026-12-26). The
+  statement also covers their other code in Fushimi. It does not cover code of inari, from which Fushimi
+  is a fork (Copyright (c) 2020 Masashi Mizuno), and none of that is here.
 - Nothing is published until the notices are in place.
 - `prototypes/body-structure/` was written from scratch with nothing copied.
+- `prototypes/field-device/` (#483) is the one prototype with outside crates: wgpu and what it pulls in, 101
+  crates in a lock file of its own, all permissive by their manifests (listed in its README, read
+  2026-12-25). No SCX crate depends on it, it is not published, and CI does not build it.
 
 ### Other kernels read for technique (research 60, 66)
 

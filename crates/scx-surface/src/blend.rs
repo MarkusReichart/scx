@@ -69,9 +69,9 @@ pub use net::{
 pub use offset::{NoIdentityCause, OffsetBlendError};
 pub use rail::{
     CapCircle, Contact, ExtensionClip, ExtensionLimit, GreatArc, JointContact, JointEnd,
-    KnotCrossing, KnotLine, LuneClip, LuneClipError, LuneSide, Narrowing, NetJoint, RailError,
-    RailJoint, RailKnot, RailSpan, RailSweep, SURFACE_EXTENSION, SpanEnd, StationSides, ValleyLune,
-    move_lifted, rail_curve, rail_curve_closed, span_lifted,
+    KnotCrossing, KnotLine, LuneClip, LuneClipError, LuneSide, Narrowing, NetJoint, Past,
+    RailError, RailJoint, RailKnot, RailSpan, RailSweep, SURFACE_EXTENSION, SpanEnd, StationSides,
+    ValleyLune, move_lifted, rail_curve, rail_curve_closed, span_lifted,
 };
 pub(crate) use section::order_of;
 pub(crate) use section::{GAUSS_NODES, GAUSS_WEIGHTS};
@@ -86,6 +86,7 @@ mod lead;
 mod narrow;
 mod net;
 mod offset;
+mod other_way;
 mod rail;
 mod section;
 pub(crate) use section::tay;
@@ -135,6 +136,8 @@ pub struct Support {
     /// (row `PF6113`: a rim chamfer over a round's tangent line at both its joints), or the
     /// roll-on piece's one.
     leads: Option<Arc<Vec<RolledOff>>>,
+    /// Whether the surface is a blend's own net ([`Support::of_blend_net`]); no record writes it.
+    blend_net: bool,
 }
 
 /// Row `PF5145` (Brett's ruling D59): where a chamfer held from the edge rolls on past a smooth
@@ -213,6 +216,7 @@ impl Support {
             stand_in: None,
             spindle: None,
             leads: None,
+            blend_net: false,
         }
     }
 
@@ -235,6 +239,7 @@ impl Support {
             stand_in: Some(Arc::new(stand_in)),
             spindle: None,
             leads: None,
+            blend_net: false,
         }
     }
 
@@ -283,6 +288,7 @@ impl Support {
             stand_in: self.stand_in.clone(),
             spindle: self.spindle.clone(),
             leads: self.leads.clone(),
+            blend_net: self.blend_net,
         }
     }
 
@@ -310,6 +316,75 @@ impl Support {
     /// it (row PF6407).
     fn wall(&self, at: Point2, sides: [scx_nurbs::Approach; 2]) -> Option<corrected::Wall<'_>> {
         corrected::Wall::at_from(self.surface(), self.corrected(), at, sides)
+    }
+
+    /// The same support, its surface a blend's own net standing for the blend's face
+    /// (`crate::Procedural::exact_net`): a line of constant `v`, the section's parameter, is
+    /// no turn where the net's two sides are proved close enough there for the trace asking
+    /// ([`Support::turns_across`], row PF6129).
+    ///
+    /// The net has one knot down `v`, and only where the section is two arcs: the arcs'
+    /// joint. Each station's row is one circle there, so at a station the net does not turn.
+    /// Between two stations the rows' cubic Hermites do not keep the circle's identity where
+    /// the section's angle and its middle both vary, so the two arcs' tangents part by a
+    /// little, which [`scx_nurbs_surface::NurbsSurface::turns_across`], exact, reads as a
+    /// turn. How much is measured at the line, not taken from the support being a blend's.
+    /// A line of constant `u` is asked as any B-spline's: the net is `C0` at a joint of the
+    /// blend's own rail across a fold of its wall.
+    #[must_use]
+    pub fn of_blend_net(mut self) -> Self {
+        self.blend_net = true;
+        self
+    }
+
+    /// Whether the surface is marked as a blend's own net ([`Support::of_blend_net`]).
+    pub(crate) const fn is_blend_net(&self) -> bool {
+        self.blend_net
+    }
+
+    /// Whether the support turns across its surface's knot line `knot` of `axis` for a step
+    /// whose foot starts at `at` and stays in `over`, values of the other parameter: on the
+    /// span of the line holding `at`, [`scx_nurbs_surface::NurbsSurface::turns_across`].
+    ///
+    /// A line down the section of a blend's net ([`Support::of_blend_net`]) is asked on every
+    /// span `over` meets, since a step may cross it in another span than the one it starts in.
+    /// It is a turn unless on each of them it does not turn or its sides' normals are proved to differ
+    /// by so little that the ball's centre, `reach` along them, moves by at most half of the
+    /// tolerance traced to, `tol` (mm), from one side to the other
+    /// ([`scx_nurbs_surface::NurbsSurface::line_normals_within`]). `reach` bounds how far the
+    /// centre stands off the support anywhere on the step, on either side of the line;
+    /// infinite where nothing does, and then nothing is proved. The pin asks no line of a
+    /// blend's face (`may_kink`: only a stored B-spline's). Where the bound is not proved the
+    /// line is a turn, joined as any other's.
+    #[must_use]
+    pub fn turns_across(
+        &self,
+        axis: ParamAxis,
+        knot: f64,
+        at: f64,
+        over: [f64; 2],
+        reach: f64,
+        tol: f64,
+    ) -> bool {
+        let Surface::Nurbs(n) = self.surface() else {
+            return false;
+        };
+        if axis == ParamAxis::U || !self.blend_net {
+            return n.turns_across(axis, knot, at);
+        }
+        let [lo, hi] = over;
+        n.knots(ParamAxis::U).windows(2).any(|w| {
+            let &[a, b] = w else { return false };
+            let mid = 0.5 * (a + b);
+            // a range past the net's ends is on its end spans
+            let first = n.knots(ParamAxis::U).first() == Some(&a);
+            let last = n.knots(ParamAxis::U).last() == Some(&b);
+            a < b
+                && (lo <= b || last)
+                && (hi >= a || first)
+                && n.turns_across(axis, knot, mid)
+                && n.line_normals_within(axis, knot, mid, reach, tol) != Ok(true)
+        })
     }
 
     /// The same support led from the face rolled off by `lead` too (row `PF5145`): a link
@@ -460,8 +535,9 @@ pub enum Size {
 }
 
 impl Size {
-    /// The length the size states (the larger offset for [`Size::Offsets`], a law's
-    /// largest value for [`Size::Law`]).
+    /// The length the size states (the larger offset for [`Size::Offsets`], by its sign, a law's
+    /// largest value for [`Size::Law`]). Offsets may be signed ([`Blend::new`]), so this bounds
+    /// no distance: [`Size::farthest`] does.
     #[must_use]
     pub fn length(&self) -> Length {
         match *self {
@@ -471,6 +547,15 @@ impl Size {
             }
             Self::Law(ref law) => Length::from_mm(law.largest()),
         }
+    }
+
+    /// The greatest of the magnitudes of the lengths the size states: how far the point whose
+    /// feet are the rails stands off either support at most, where the size holds that distance
+    /// ([`Size::Constant`], [`Size::Offsets`]).
+    #[must_use]
+    pub fn farthest(&self) -> Length {
+        let [a, b] = self.lengths().map(|l| l.mm().abs());
+        Length::from_mm(a.max(b))
     }
 
     /// The lengths the size states: the length twice, or the two offsets.
@@ -592,6 +677,8 @@ pub struct Blend {
     narrows: [bool; 2],
     /// Which way each section leaves the edge into its face ([`Blend::opening`]).
     opens: Opens,
+    /// Whether its net keeps every crease its spine gives it ([`Blend::keeping_creases`]).
+    creases: KeepCreases,
     /// Where a support was cut to one piece at a knot line ([`Blend::piece`]), the supports
     /// before the first cut and each line cut since: a cut end is no end of the surface, so a
     /// march whose step turns back across one goes on on the whole supports
@@ -618,6 +705,25 @@ impl fmt::Debug for Opens {
 }
 
 impl PartialEq for Opens {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// Whether a held chamfer's net keeps the creases its spine's knots give it
+/// ([`Blend::keeping_creases`]). As [`Opens`], what the caller hands the net's build and not part of the
+/// definition: a blend read back has none, and equals the one it was stored from.
+#[derive(Clone, Copy, Default)]
+struct KeepCreases(bool);
+
+/// The same text for every one, as every one is equal: no part of the definition.
+impl fmt::Debug for KeepCreases {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeepCreases")
+    }
+}
+
+impl PartialEq for KeepCreases {
     fn eq(&self, _: &Self) -> bool {
         true
     }
@@ -723,6 +829,7 @@ impl Blend {
             section,
             narrows: [false; 2],
             opens: Opens::default(),
+            creases: KeepCreases::default(),
             uncut: None,
         };
         // one wall for every proof of this blend (row PF6407): the corrected one where a varying
@@ -804,14 +911,32 @@ impl Blend {
         self
     }
 
-    /// This blend narrowing at the ends `other` does ([`Blend::narrowing_to`]) and opening as it
-    /// does ([`Blend::opening`]), `other` the blend of the same edge it was made from. A support
-    /// now on another face, with no lead over the edge's own, has its way unknown: that face's
-    /// normal may be turned the other way.
+    /// This blend with a net that keeps the crease at every knot of its spine, where a chamfer
+    /// held from its edge would bend over a small one (row `PF7141`), in every net built of it
+    /// and every edit of one. For the two chamfers of a closing groove on a host, which are parts
+    /// to be united: where they cross nearly along one plane, the crossing is certified face by
+    /// face, and not over one face of the whole turn (row `PF6109`).
+    #[must_use]
+    pub const fn keeping_creases(mut self) -> Self {
+        self.creases = KeepCreases(true);
+        self
+    }
+
+    /// Whether [`Blend::keeping_creases`] was asked.
+    #[must_use]
+    pub const fn keeps_creases(&self) -> bool {
+        self.creases.0
+    }
+
+    /// This blend narrowing at the ends `other` does ([`Blend::narrowing_to`]), opening as it
+    /// does ([`Blend::opening`]) and keeping creases as it does ([`Blend::keeping_creases`]), `other`
+    /// the blend of the same edge it was made from. A support now on another face, with no lead over
+    /// the edge's own, has its way unknown: that face's normal may be turned the other way.
     #[must_use]
     pub fn narrowing_as(mut self, other: &Self) -> Self {
         self.narrows = other.narrows;
         self.opens = other.opens;
+        self.creases = other.creases;
         let pairs = self.supports.iter().zip(&other.supports);
         for (way, (s, o)) in self.opens.into.iter_mut().zip(pairs) {
             if s.leads().is_empty() && !core::ptr::eq(s.surface(), o.surface()) {
@@ -819,6 +944,28 @@ impl Blend {
             }
         }
         self
+    }
+
+    /// The step into the run from `t`, where an end this blend narrows into
+    /// ([`Blend::narrowing_to`]) is nearer to `t` than `step`: signed, away from the nearer such
+    /// end, at most `step`, and at most 0.4 of the way to the other end, so that `t` moved by it once
+    /// and twice is inside the run, short of that end too. `None` where no such end is near, where `t` is not strictly inside
+    /// the run, or where the edge's own range is not known ([`Blend::opening`] gives it; one of no
+    /// width is none).
+    fn step_off_narrow_end(&self, t: f64, step: f64) -> Option<f64> {
+        let [lo, hi] = self.opens.over;
+        if !(lo < t && t < hi) {
+            return None;
+        }
+        let near = |e: f64, narrows: bool| narrows && (t - e).abs() < step;
+        let up = match (near(lo, self.narrows[0]), near(hi, self.narrows[1])) {
+            (true, true) => t - lo <= hi - t,
+            (true, false) => true,
+            (false, true) => false,
+            (false, false) => return None,
+        };
+        let far = if up { hi } else { lo };
+        Some((0.4 * (far - t)).clamp(-step, step))
     }
 
     /// The way each section runs into its face at the spine's parameter `t`

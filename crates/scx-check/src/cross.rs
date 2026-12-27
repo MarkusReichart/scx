@@ -129,7 +129,9 @@
 //! the allowance once it is within [`NEAR`]` allowed` plus the claims of the two pieces its
 //! ends were read on (the top piece's, and the best lower bound's), the width their
 //! certificates leave, unless its top piece reaches into a shared corner's ball ("Shared
-//! corners" below), where cutting still decides. A piece of a tight branch is not held at
+//! corners" below) or leaves a rim ([`Pair::leaves_rim`]), where cutting still decides.
+//! The one cut of a piece leaving a rim keeps that width for what is left of the search.
+//! A piece of a tight branch is not held at
 //! the width another, looser branch of the pair leaves (row `PF2379`: halfcyl3's torus and
 //! cylinder, whose piece beside a vertex claims 1.9e-6 and was settled at 4.6e-4, twice
 //! another branch's claim and 46 times the allowance). A crossing piece whose claim, less
@@ -307,7 +309,8 @@
 //! ([`apart_along_axis`]). A gap greater than the reach times the length
 //! of the axis vector proves the same separation. The projected hulls
 //! of a piece of the net are read only once for this pair. Beside a cone a net is tried
-//! against the planes through its axis at the ask's ends ([`apart_across_meridian`]).
+//! against the planes through its axis at the ask's ends ([`apart_across_meridian`]), and at
+//! its middle where it runs more than half a turn round.
 //!
 //! **Outside the face** (row `PF2378`). A face's uv box is the hull of its pcurves'
 //! enclosures, which may reach past its region: dprism's torus, whose box runs to the quarter
@@ -391,7 +394,10 @@
 //! not share are scored against the other face's `sd`. Two faces of one surface whose
 //! boundaries are all shared are one region or its complement (two lunes of a sphere): the
 //! complement when the classifier found them leaving a shared edge apart, and then clean;
-//! else undecided ([`Why::Enclosure`]). Only a shared piece the tracer gives with width
+//! else one region where the surfaces are the same as numbers, or one plane ([`one_plane`]),
+//! and a point inside one face is proved inside the other past the allowance ([`Pair::laid`],
+//! row PF9165): the faces lie on each other and cross there; else undecided
+//! ([`Why::Enclosure`]). Only a shared piece the tracer gives with width
 //! (`Overlap::has_width` at the allowance, as the boolean reads it) makes the faces one
 //! surface; a piece of no width is where the patches only touch within the coincidence (a
 //! small patch beside a face, PF1516), read as touch points for shells touching and not as
@@ -486,6 +492,17 @@
 //! and depth; else the pair is undecided. A finer ask that runs out of budget leaves the pair as
 //! any ask that does.
 //!
+//! **Loose records** (row `PF8568`). A pair's allowance takes the widest record of an edge or a
+//! vertex near where the faces meet. Two rim points `5.3e-3` apart joined into one vertex record
+//! `2.7e-3`, and so do the two edges that end there, each one number for its whole length: held at
+//! that, a round and the drill it parts from as `h^4` read as one surface for `0.1` along them, and
+//! the round's rim as inside the drill's face. So where the allowance is over [`LOOSE`] times what
+//! the surfaces alone need and an ask with a net side names a shared piece, the ask is made once more
+//! without the records, every span proved. An `Ok` with no coincident piece stands in the first's
+//! place, and only that: its curves are scored at the pair's allowance as any are, and what else it
+//! leaves open (a displaced branch, a meeting it may have beside a tangent curve) is reported as any
+//! answer's is. Where it refuses, or names a shared piece too, the first answer stands.
+//!
 //! **A crossing with no place** (row `PF7605`). A branch the surfaces cross along may claim its
 //! distance from both surfaces alone, as the surfaces traced stood off the stored ones
 //! ([`Withheld::Displaced`]): where they are nearly tangent that does not say where the stored ones
@@ -494,6 +511,12 @@
 //! leaves the pair undecided, never clean. A branch through a crossing strip
 //! ([`Withheld::Strip`], PF3776) is not read so: the surfaces traced are the stored ones and the
 //! strip is a place within the coincidence of both, read as one place, as it was before the row.
+//! Such a branch that is a side of one surface lying along the other ([`Certificate::stretch`],
+//! row PF7452) is scored as a crossing is, by its distance from the two surfaces. So is one over the
+//! cut of a closed net whose rows are apart ([`Withheld::Cut`], row PF9189): the surfaces cross on
+//! either side of the step, and only in the step is there no point of theirs across the curve.
+//!
+//! [`Certificate::stretch`]: scx_ssi::general::Certificate::stretch
 //!
 //! Every ask that names no shared piece is asked once, as before the row: asked
 //! finely at once, the rounds of ordinary bodies cost ten to thirty times as much.
@@ -532,7 +555,8 @@
 //! **Tied folds on one surface** (row `PF2464`). A shared edge whose fold ties says only
 //! that the classifier cannot tell which face lies where near it. Where the closed forms
 //! prove the two surfaces one surface with width at the pair's reach (two planes closer
-//! than it: a box thinner than its reach, whose wide faces a heal brought onto one edge),
+//! than it: a box thinner than its reach, whose wide faces a heal brought onto one edge), or
+//! the two are the very same surface as numbers (two spline sheets laid on each other, row PF9165),
 //! there is no side to tell: the pair is read by the coincident rule above, as it was
 //! before the faces shared the edge, and the tie is no [`Undecided::FacesTangent`]. Any
 //! other tied pair stays [`Undecided::FacesTangent`], unless a net shows the two parting
@@ -649,7 +673,8 @@
 //! its true points can lie from it is none of the face's, as a flat net's line is read past its
 //! rim (a housing's corner ball, an eighth of its sphere, against the plane faces
 //! the sphere runs on through). The net keeps what it owes: nothing here says which side of it
-//! is out.
+//! is out. The plane face may be a net proved flat too (a body written as nets, row `PF9540`):
+//! its distance joins the ball's.
 //!
 //! **Two nets of one ball** (row `PF8328`). Two balls of one size on one centre, their poles apart, are
 //! joined with a face of each beside the other: where one is a net, or both are, the general method is
@@ -659,6 +684,12 @@
 //! (`one_ball`), and no pole of one is a pole of the other (two halves of a dome are asked as
 //! before, by the bands of their meridians); the coincident rule above then scores each face's boundary on the other face's own
 //! surface. No side is read, as beside a plane.
+//!
+//! **Two balls side by side** (row `PF8798`). The corner balls of a block rounded by nearly half its
+//! width have their centres a hair apart. They meet in a circle that runs a hair off both faces' rims
+//! all along, and clearing it of them took steps of that size. Two ball faces that share no vertex are
+//! first read along the line of their centres (module `balls`): where a plane square to it has one
+//! on each side, further apart than the allowance, nothing crosses. Any other pair is asked as before.
 //!
 //! **A ball's net on a wall** (row `PF7719`). The same net against a cylinder's wall, itself a
 //! cylinder or a net proved one, where its poles are on the wall or a hair off it: the two nets
@@ -786,6 +817,7 @@ use self::conic_at::ConicAt;
 use self::corner::Local;
 
 mod asks;
+mod balls;
 mod band;
 mod conic_at;
 mod corner;
@@ -793,6 +825,7 @@ mod corner;
 mod crease_end;
 mod cusp;
 mod fan;
+mod fitted;
 mod narrow;
 mod necked;
 mod opposite;
@@ -916,6 +949,15 @@ const UV_CELLS: usize = 64;
 /// allowance wide either way: a crossing at a tenth of the allowance is still proved
 /// clean and one at twice it still found.
 pub(crate) const WITHIN: f64 = 1.0 / 16.0;
+
+/// How many times what the surfaces alone need a pair's allowance is where its records are loose
+/// (module doc, "Loose records"): under it the second ask would be the first's over again.
+const LOOSE: f64 = 4.0;
+
+/// Whether `t` names a shared piece of two surfaces one of which is a net.
+fn names_a_net_shared(t: &Traced, s: [&Surface; 2]) -> bool {
+    !t.coincident.is_empty() && s.iter().any(|x| matches!(x, Surface::Nurbs(_)))
+}
 
 /// Three times the width of the narrow rim strips (beside a seam or a collapsed point) the
 /// general intersector is not asked about, as a share of the allowance (module doc):
@@ -1399,6 +1441,30 @@ fn bounds(face: Face<'_>) -> Option<Rc<Bounds<'_>>> {
     Some(Rc::new(Bounds::new(out, ends)))
 }
 
+/// [`analytic::intersect`] for two faces of a body, whose surfaces may go on over seams: a crossing
+/// no deeper than the coincidence is read as the touch it is, on whichever side of a seam that lies
+/// (row PF8112).
+fn over_faces(
+    a: &Surface,
+    ae: &Extent2d,
+    b: &Surface,
+    be: &Extent2d,
+    acc: [Accuracy; 2],
+    res: Resolution,
+) -> Closed<Intersection> {
+    analytic::intersect_lens(
+        a,
+        ae,
+        b,
+        be,
+        acc,
+        res,
+        analytic::Rims::default(),
+        analytic::ThinLens::Touch,
+        analytic::Beyond::untold(),
+    )
+}
+
 /// Whether a face is asked of `scx_ssi::analytic`'s closed forms: every surface but a NURBS
 /// net. A procedural face reaches the closed forms the builder's intersector reads (a spindle
 /// part, an extrusion or revolution cut by a plane, a screw wall on a cylinder's axis, ...),
@@ -1719,7 +1785,7 @@ fn one_ball(
         Surface::Sphere(sa),
         Accuracy::new(Length::from_mm(allowed))?,
     );
-    match analytic::intersect(&sa, &whole, &on, &whole, [reach; 2], res) {
+    match over_faces(&sa, &whole, &on, &whole, [reach; 2], res) {
         Closed::Solved(x @ Intersection::Coincident(_)) => Some((x, [sa, on], da.max(db))),
         _ => None,
     }
@@ -1758,7 +1824,7 @@ fn flat_coincident(
         ),
         Read::Cylinder => (cylinder_box(a, &pa, ea)?, cylinder_box(b, &pb, eb)?),
     };
-    match analytic::intersect(&pa, &ba, &pb, &bb, reach, res) {
+    match over_faces(&pa, &ba, &pb, &bb, reach, res) {
         // Each net proved on the other face's surface itself, not only on its own reading
         // (module doc, "On the partner's own surface"; row PF3001).
         // perf: one certificate per NURBS face of a pair the closed form proves one surface.
@@ -1818,7 +1884,7 @@ fn crossing_planes(
         grown_plane(plane_box(b.surface(), &pb, eb)?, allowed),
     );
     let reach = Accuracy::new(Length::from_mm(allowed)).map_or(accs, |r| [r, r]);
-    match analytic::intersect(&pa, &ba, &pb, &bb, reach, res) {
+    match over_faces(&pa, &ba, &pb, &bb, reach, res) {
         Closed::Solved(Intersection::Pieces { mut curves, points }) => {
             // The computed line's own distance from the planes' true line, and the nets' points'
             // from that: one after the other.
@@ -1837,6 +1903,10 @@ fn crossing_planes(
 /// ball's net on a plane"; row `PF7719`). `None` for any other pair, a net with no side drawn to
 /// one point among them: it is asked as before.
 ///
+/// The plane face may be a net proved flat (row `PF9540`), `e` off its plane at most: the foot on
+/// the plane of a common point is within `d + e` of the sphere, and the point `e` from its foot.
+/// So the reading below is taken with `d + e` for `d`, and `e` more.
+///
 /// Only where the surfaces lie is read, never the sphere's side, so what the reading owes is no
 /// bar: each kind of it is a strip, span or piece whose sign is not proved, over which the distance is
 /// ([`scx_surface::recognize::Recognized::owed`]). A common point is in the plane, `h` from the centre, and within `d` of the sphere of
@@ -1848,7 +1918,8 @@ fn crossing_planes(
 /// A cut so shallow that the closed form takes it for a touch is no answer here: its circle would
 /// go unjudged.
 // perf: PF7719: one recognition (kinds up to the cylinder) a pair of a plane and a net with a
-// side drawn to one point, in place of the pair's trace where the net is a ball.
+// side drawn to one point, in place of the pair's trace where the net is a ball. PF9540: of two
+// nets one of which is drawn to a point too, and a second reading of the other where that is a ball.
 fn ball_section(
     faces: [(Face<'_>, Extent2d); 2],
     allowed: f64,
@@ -1858,9 +1929,10 @@ fn ball_section(
     budget: &mut Budget,
 ) -> Option<(Intersection, [Surface; 2], f64)> {
     let [(a, ea), (b, eb)] = faces;
-    let (plane, on_plane, ball, first) = match (a.surface(), b.surface()) {
-        (Surface::Plane(p), Surface::Nurbs(_)) => (p, ea, b, true),
-        (Surface::Nurbs(_), Surface::Plane(p)) => (p, eb, a, false),
+    let (flat, on_flat, ball, first) = match (a.surface(), b.surface()) {
+        (Surface::Plane(_), Surface::Nurbs(_)) => (a, ea, b, true),
+        (Surface::Nurbs(_), Surface::Nurbs(_)) if drawn_to_a_point(b) => (a, ea, b, true),
+        (Surface::Nurbs(_), Surface::Plane(_) | Surface::Nurbs(_)) => (b, eb, a, false),
         _ => return None,
     };
     let net = ball.surface();
@@ -1881,30 +1953,39 @@ fn ball_section(
     if found.deviation > within.length() {
         return None;
     }
+    let (Surface::Plane(plane), lies) =
+        as_proved(flat, RecognizeKinds::Plane, allowed, stop, budget)?
+    else {
+        return None;
+    };
+    let on_plane = plane_box(flat.surface(), &Surface::Plane(plane), on_flat)?;
+    // Both nets' distances: a common point's foot on the plane is within the two of the sphere.
+    let off = (Ivl::from(off) + Ivl::from(lies)).hi;
     let answered = |x: Intersection| {
-        let flat = Surface::Plane(*plane);
+        let flat = Surface::Plane(plane);
         let round = found.surface.clone();
         let on = if first { [flat, round] } else { [round, flat] };
         Some((x, on, off))
     };
-    let step = match ring(plane, sphere, off) {
-        Ring::About(outer) if outer <= 0.5 * allowed => {
+    let past = |x: f64| (Ivl::from(x) + Ivl::from(lies)).hi;
+    let step = match ring(&plane, sphere, off) {
+        Ring::About(outer) if past(outer) <= 0.5 * allowed => {
             return answered(Intersection::Pieces {
                 curves: Vec::new(),
                 points: Vec::new(),
             });
         }
-        Ring::Within(step) if step <= allowed * WITHIN => step,
+        Ring::Within(step) if past(step) <= allowed * WITHIN => past(step),
         _ => return None,
     };
     let whole = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0)?;
-    let flat = Surface::Plane(*plane);
+    let flat = Surface::Plane(plane);
     let on_plane = grown_plane(on_plane, allowed);
     let reach = Accuracy::new(Length::from_mm(allowed)).map_or(accs, |r| [r, r]);
     let solved = if first {
-        analytic::intersect(&flat, &on_plane, &found.surface, &whole, reach, res)
+        over_faces(&flat, &on_plane, &found.surface, &whole, reach, res)
     } else {
-        analytic::intersect(&found.surface, &whole, &flat, &on_plane, reach, res)
+        over_faces(&found.surface, &whole, &flat, &on_plane, reach, res)
     };
     match solved {
         Closed::Solved(Intersection::Pieces { mut curves, points })
@@ -2499,10 +2580,15 @@ fn vertex_near(
 /// taken by a scan of all (`PF4060`, the Full check of a cube's corner dipped `1.01e-5`
 /// under a block's top, ran for minutes).
 fn within_surface(face: Face<'_>, p: Point3, reach: f64, zone: f64) -> bool {
-    let Some(uv) = face.uv_box() else {
-        return true;
+    face.uv_box()
+        .is_none_or(|uv| near_over(face.surface(), uv, p, reach, zone).0)
+}
+
+/// [`within_surface`]'s search over the box `uv` of `surface`, and how many cells it read.
+fn near_over(surface: &Surface, uv: Extent2d, p: Point3, reach: f64, zone: f64) -> (bool, usize) {
+    let Some(uv) = one_period(surface, uv) else {
+        return (true, 0);
     };
-    let surface = face.surface();
     let lower = |c: Extent2d| {
         surface.box_over(c).map(|bx| {
             let iv = [
@@ -2514,9 +2600,10 @@ fn within_surface(face: Face<'_>, p: Point3, reach: f64, zone: f64) -> bool {
         })
     };
     let Some((d, len)) = lower(uv) else {
-        return true;
+        return (true, 0);
     };
     let mut cells = vec![(d, len, uv)];
+    let mut read = 0;
     loop {
         let Some(k) = cells
             .iter()
@@ -2524,15 +2611,16 @@ fn within_surface(face: Face<'_>, p: Point3, reach: f64, zone: f64) -> bool {
             .min_by(|x, y| x.1.0.total_cmp(&y.1.0))
             .map(|(k, _)| k)
         else {
-            return false;
+            return (false, read);
         };
         let (d, len, c) = cells.swap_remove(k);
+        read += 1;
         if d > reach {
-            return false;
+            return (false, read);
         }
         let m = c.mid();
         if (surface.point(m) - p).length() <= reach || len <= zone {
-            return true;
+            return (true, read);
         }
         let (lo, hi) = (c.min(), c.max());
         let at = |u: f64, v: f64| surface.point(Point2::new(u, v));
@@ -2546,7 +2634,7 @@ fn within_surface(face: Face<'_>, p: Point3, reach: f64, zone: f64) -> bool {
         let cut = |a: f64, b: f64| (2.0 * a).partial_cmp(&b) != Some(Ordering::Less);
         let (cut_u, cut_v) = (cut(long_u, long_v), cut(long_v, long_u));
         if (cut_u && !(lo.x < m.x && m.x < hi.x)) || (cut_v && !(lo.y < m.y && m.y < hi.y)) {
-            return true;
+            return (true, read);
         }
         let us: &[(f64, f64)] = if cut_u {
             &[(lo.x, m.x), (m.x, hi.x)]
@@ -2563,12 +2651,39 @@ fn within_surface(face: Face<'_>, p: Point3, reach: f64, zone: f64) -> bool {
                 let Some((q, (d, len))) =
                     Extent2d::from_bounds(x0, y0, x1, y1).and_then(|q| lower(q).map(|l| (q, l)))
                 else {
-                    return true;
+                    return (true, read);
                 };
                 cells.push((d, len, q));
             }
         }
     }
+}
+
+/// `uv` cut to one period in each direction of a cylinder, a cone, a sphere or a torus that has one:
+/// over more of it the surface only takes the same points again. A face whose trims wind on, a
+/// cylinder's under a coil joined to it, has a box of two turns and more (row `PF8806`). [`near_over`]
+/// measures a cell by two chords through its middle. Over one turn of a circle both its ends are one
+/// point and the middle is the one across from it, so the chords are two diameters. Over two turns the
+/// middle is that point too: no width is read, and the cell was cut thinner along the axis without end.
+/// A cell of one turn or less, and every part of it, has its middle off its ends. That holds for
+/// circular sections only: another closed section may pass its start again within its period.
+///
+/// Any other surface keeps its whole box: that it states a period does not alone say that each of its
+/// evaluators wraps by it. A net given one does; the spline profile of a procedural `DraftWall` runs
+/// its last span on past the knots, to points that are not those a period back (row `PF8949`).
+fn one_period(surface: &Surface, uv: Extent2d) -> Option<Extent2d> {
+    match surface {
+        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) | Surface::Torus(_) => {}
+        _ => return Some(uv),
+    }
+    let end = |d: ParamDomain, lo: f64, hi: f64| {
+        d.period().map_or(hi, |p| {
+            let slack = 4.0 * f64::EPSILON * (lo.abs() + p);
+            hi.min(lo + p + slack)
+        })
+    };
+    let (d, lo, hi) = (surface.domain(), uv.min(), uv.max());
+    Extent2d::from_bounds(lo.x, lo.y, end(d.u, lo.x, hi.x), end(d.v, lo.y, hi.y))
 }
 
 /// The pieces two faces of one surface in one parameterization share (module doc, "One NURBS
@@ -2766,9 +2881,9 @@ fn pair<'n, 'b: 'n>(
             }
         }
     }
-    // A tied fold is decided only where the closed forms prove the faces one surface, with
-    // width, at the pair's reach (module doc, "Tied folds on one surface"): then nothing lies
-    // on either side of the other near the edge, and the coincident rule reads the pair.
+    // A tied fold is decided only where the closed forms, or their numbers, prove the faces one
+    // surface, with width, at the pair's reach (module doc, "Tied folds on one surface"): then
+    // nothing lies on either side of the other near the edge, and the coincident rule reads the pair.
     // That closed form is the pair's own, kept for the asking below.
     let mut proved_one: Option<Intersection> = None;
     if let Some(e) = tied {
@@ -2778,7 +2893,7 @@ fn pair<'n, 'b: 'n>(
                 return Ok(());
             }
             let reach = Accuracy::new(Length::from_mm(allowed)).map_or(accs, |r| [r, r]);
-            match analytic::intersect(a.surface(), &ea, b.surface(), &eb, reach, res) {
+            match over_faces(a.surface(), &ea, b.surface(), &eb, reach, res) {
                 Closed::Solved(Intersection::Coincident(pieces))
                     if pieces.iter().any(|o| o.has_width(a.surface(), allowed)) =>
                 {
@@ -2786,6 +2901,13 @@ fn pair<'n, 'b: 'n>(
                 }
                 _ => None,
             }
+        } else if a.surface() == b.surface() {
+            // One spline or procedural surface, as below: its two faces lie on each other here.
+            let pieces = one_surface_overlap(a.surface().domain(), ea, eb);
+            pieces
+                .iter()
+                .any(|o| o.has_width(a.surface(), allowed))
+                .then_some(Intersection::Coincident(pieces))
         } else {
             None
         };
@@ -2873,9 +2995,10 @@ fn pair<'n, 'b: 'n>(
     // perf: SD250 (PF2576): the cells' proof once on each plane x NURBS pair sharing an edge
     // that runs across the box or reaches an ask, in place of the crease's trace where it
     // decides. PF6926: a net x net pair, one of them flat, is tried where the edge runs across
-    // the box and not at the first ask: along a side its bands decide it for less (a block's
-    // twin took twice its work with both). Reading a net's heights costs a product a control
-    // point, once a face.
+    // the box. At the first ask only where the other is curved (PF7834: the ask the bands of a
+    // cone's net and its cap's leave ran to the pair's limit): two flat nets' bands decide them
+    // for less (a block's twin took twice its work with both). Reading a net's heights costs a
+    // product a control point, once a face.
     let plane = |f: Face<'_>| matches!(f.surface(), Surface::Plane(_));
     // Two curved faces on shared edges, decided whole from both faces' enclosures (`band::both`,
     // row PF6873): before the bands, whose many pieces and the search they leave are what it
@@ -2894,7 +3017,9 @@ fn pair<'n, 'b: 'n>(
     {
         return Ok(());
     }
-    let mut creased = !plane(a) && !plane(b);
+    let mut creased = !plane(a)
+        && !plane(b)
+        && (shared.is_empty() || !band::crease::flat_beside_curved(faces, allowed, spans));
     if band::crease::across_the_box([a, b], &shared, allowed, spans) {
         creased = true;
         let most = band::crease::Cells::Most;
@@ -2917,6 +3042,15 @@ fn pair<'n, 'b: 'n>(
     if proved_one.is_none() && budget.charge(1).is_err() {
         out.undecided.push(open(Why::Exhausted));
         return Ok(());
+    }
+    // Two balls' faces with a plane between them, square to the line of the centres (module doc,
+    // "Two balls side by side", row PF8798): their boxes may well meet.
+    if shared.is_empty() && !check_contact && corners_of().is_empty() {
+        match balls::apart([a, b], (allowed, zone, size), budget, stop) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(h) => return halt(h, open, out),
+        }
     }
     // Two faces each a plane or a NURBS face proved flat, or a cylinder and a NURBS face
     // proved on a cylinder, meeting at a smooth joint (module doc, "Flat faces as their
@@ -3006,7 +3140,7 @@ fn pair<'n, 'b: 'n>(
             Some((s, bx)) => (Cow::Owned(s), bx),
             None => (Cow::Borrowed(b.surface()), eb),
         };
-        match analytic::intersect(a.surface(), &ea, &sb, &eb_on, reach, res) {
+        match over_faces(a.surface(), &ea, &sb, &eb_on, reach, res) {
             // Partly one surface (an extrusion partly in a plane): the traced answer reads
             // its crossings and its coincidence together.
             Closed::Solved(Intersection::Mixed { .. }) => None,
@@ -3277,6 +3411,7 @@ fn pair<'n, 'b: 'n>(
         let procedural = |s: &Surface| matches!(s, Surface::Procedural(_));
         let refused = procedural(&nets[0]) || (!procedural(a.surface()) && procedural(&nets[1]));
         let band::Banded {
+            mut corner_reads,
             bands,
             trims: banded_trims,
             short,
@@ -3376,12 +3511,21 @@ fn pair<'n, 'b: 'n>(
                 .map(|((_, [s, _]), [lap, _])| (s, lap.as_slice())),
             ia_box,
         );
+        // How wide a box of the first face is at least along each axis to reach the allowance
+        // across (0 where its speeds are not had: no box is narrower).
+        // perf: PF8080: a sweep over a band's boxes, and fewer asks where one is joined.
+        let least = face_speeds[0]
+            .as_ref()
+            .and_then(band::speeds_of)
+            .map_or([0.0; 2], |m| {
+                m.map(|m| if m > 0.0 { allowed / m } else { 0.0 })
+            });
         // The box pairs asked: the first face's rest against the second's box, then each
         // band's pieces against the second face's box less that band (`asks`).
         let mut asked = asks::Asks::new(
             core::iter::once((rest, vec![ib_box])).chain(bands.iter().zip(&laps).map(
                 |((_, [band_a, band_b]), [lap_a, lap_b])| {
-                    let mut within = band_a.within(ia_box);
+                    let mut within = band::with_slivers_joined(band_a.within(ia_box), least);
                     within.extend_from_slice(lap_a);
                     let other = core::iter::once((band_b, lap_b.as_slice()));
                     (within, band::beyond_all(other, ib_box))
@@ -3541,6 +3685,7 @@ fn pair<'n, 'b: 'n>(
                 })
                 .fold(least, f64::max);
             let Local::Ball { at, r, .. } = corner::local(
+                &mut corner_reads,
                 body,
                 [a, b],
                 charted,
@@ -3562,8 +3707,28 @@ fn pair<'n, 'b: 'n>(
             // not found (row `PF2715`: a short edge of the other face's at the vertex lies in
             // the ball whole, and its passage is not read).
             let found = [
-                corner::hole(a, charted[0], ea, k.vertex, at, r, &towards[0], kept_speeds),
-                corner::hole(b, charted[1], eb, k.vertex, at, r, &towards[1], kept_speeds),
+                corner::hole(
+                    &mut corner_reads,
+                    a,
+                    charted[0],
+                    ea,
+                    k.vertex,
+                    at,
+                    r,
+                    &towards[0],
+                    kept_speeds,
+                ),
+                corner::hole(
+                    &mut corner_reads,
+                    b,
+                    charted[1],
+                    eb,
+                    k.vertex,
+                    at,
+                    r,
+                    &towards[1],
+                    kept_speeds,
+                ),
             ];
             if found.iter().all(Option::is_none) {
                 continue;
@@ -3720,6 +3885,15 @@ fn pair<'n, 'b: 'n>(
         } else {
             Vec::new()
         };
+        // Whether records loosen the pair's allowance past what its surfaces' own places need, and
+        // what the surfaces are asked at without them (module doc, "Loose records").
+        let tight = coincidence_reach_3d(res, Accuracy::ZERO, Accuracy::ZERO, size).mm();
+        let bare = grown([Accuracy::ZERO; 2], pads);
+        let loose = allowed > LOOSE * tight && bare.is_ok();
+        let own = (
+            bare.unwrap_or([Accuracy::ZERO; 2]),
+            Length::from_mm(within.mm().min(res.zone().mm())),
+        );
         for (ea, eb) in formed {
             // A box whose image lies in a proved ball (module doc, "Corners decided first"),
             // or that holds no point of its face (module doc, "Outside the face"), leaves no
@@ -3802,6 +3976,8 @@ fn pair<'n, 'b: 'n>(
             // perf: a second ask, at a finer tolerance, only where the first names a shared piece
             // of two analytic surfaces proved apart in direction; what it does not settle leaves
             // the pair open.
+            // perf: likewise a proved ask without the records, only where they loosen the pair, a net
+            // is asked and the first names a shared piece (module doc, "Loose records").
             let finer = match &asked {
                 Ok(t) if !t.coincident.is_empty() => {
                     crossing_tolerance([sa, sb], [ea, eb], allowed, reach)
@@ -3827,6 +4003,25 @@ fn pair<'n, 'b: 'n>(
                     );
                     unsettled |= open;
                     answer
+                }
+                (Ok(first), None) if loose && names_a_net_shared(&first, [sa, sb]) => {
+                    let (accs, within) = own;
+                    match general::intersect_marched(
+                        sa,
+                        &ea,
+                        sb,
+                        &eb,
+                        accs,
+                        res,
+                        within,
+                        March::PROVED,
+                        budget,
+                        stop,
+                    ) {
+                        Ok(t) if t.coincident.is_empty() => Ok(t),
+                        Err(SsiError::Stopped) => Err(SsiError::Stopped),
+                        _ => Ok(first),
+                    }
                 }
                 (asked, _) => asked,
             };
@@ -3871,10 +4066,7 @@ fn pair<'n, 'b: 'n>(
     let fitted: Vec<(Curve, &Branch, Length)> = traced
         .iter()
         .flat_map(|t| &t.branches)
-        .filter_map(|b| match b.certificate.curve {
-            CurveBound::ToIntersection(d) => Some((Curve::Nurbs(b.curve.clone()), b, d)),
-            CurveBound::ToSurfaces(_) => None,
-        })
+        .filter_map(|b| scored(b).map(|d| (Curve::Nurbs(b.curve.clone()), b, d)))
         .collect();
     // Faces of shells that share neither and meet at a vertex, on no edge: their contacts too
     // (module doc, shells touching).
@@ -3899,6 +4091,7 @@ fn pair<'n, 'b: 'n>(
             for br in &tr.branches {
                 if let CurveBound::ToSurfaces(d) = br.certificate.curve
                     && !unplaced(br)
+                    && scored(br).is_none()
                 {
                     t.curves
                         .push((Curve::Nurbs(br.curve.clone()), d, br.curve.domain()));
@@ -4116,7 +4309,20 @@ fn pair<'n, 'b: 'n>(
         if items.len() == before && !apart && !unsettled {
             // One surface, the same edges bounding both: the faces are one region or
             // its complement, and faces that leave a shared edge apart are not one.
-            out.undecided.push(open(Why::Enclosure));
+            let laid = match pair.laid(budget, stop) {
+                Ok(l) => l,
+                Err(h) => return halt(h, open, out),
+            };
+            match laid {
+                Some((witness, depth)) => out.list.push(Finding::FacesCross {
+                    a: ia,
+                    b: ib,
+                    witness,
+                    depth,
+                    allowed: Length::from_mm(allowed),
+                }),
+                None => out.undecided.push(open(Why::Enclosure)),
+            }
             return Ok(());
         }
     }
@@ -4275,6 +4481,18 @@ fn pair<'n, 'b: 'n>(
         }),
     }
     Ok(())
+}
+
+/// How far `b`'s curve is from what is scored, where it is: a crossing from the true one, and a side
+/// the surfaces cross along, or a crossing over a net's cut, from each surface, as both faces are
+/// that near all along it (module doc, "A crossing with no place").
+fn scored(b: &Branch) -> Option<Length> {
+    match b.certificate.curve {
+        CurveBound::ToIntersection(d) => Some(d),
+        CurveBound::ToSurfaces(d) if b.certificate.stretch.is_some() && !unplaced(b) => Some(d),
+        CurveBound::ToSurfaces(d) if b.withheld() == Some(Withheld::Cut) => Some(d),
+        CurveBound::ToSurfaces(_) => None,
+    }
 }
 
 /// Whether the stored surfaces cross along `b` at a place it does not claim (module doc, "A
@@ -4740,7 +4958,15 @@ fn apart_along_axis(
 /// the intersector cannot settle. So each end of the cone's `u` range is tried as a separating
 /// plane: over at most half a turn from it the cone lies on one side of the plane through the
 /// axis there, and the net is apart where its hulls lie more than `reach` on the other.
-/// The hulls are read as [`apart_along_axis`] reads them.
+/// A cone longer round than that (a hole's chamfer past more than half of its rim, row PF8080) is
+/// cut in two at its middle, and the net is apart from it where it is apart from both halves, each
+/// by a plane of its own. The hulls are read as [`apart_along_axis`] reads them.
+///
+/// The cone's `u` may be lifted by whole turns, and the farther it is the coarser it is stored: the
+/// middle and the quarter the direction is read in each round by up to half an ulp of it, together
+/// at most `EPSILON` of a turn for each turn of the lift. The margin grows with the lift, ten times
+/// that, so a plane read that far off still has the cone on its side of the margin. At a lift where
+/// a quarter turn is lost it is wider than the cone, and nothing beside the cone is said apart.
 fn apart_across_meridian(
     [a, b]: [&Surface; 2],
     [ea, eb]: [Extent2d; 2],
@@ -4781,33 +5007,51 @@ fn apart_across_meridian(
         let l = fmath::hypot(cs, sn);
         (l > 0.).then(|| (x * (cs / l) + y * (sn / l), y * (cs / l) - x * (sn / l)))
     };
-    let (Some((r0, d0)), Some((r1, d1))) = (at(t.x_min()), at(t.x_max())) else {
-        return Ok(false);
-    };
-    // at most half a turn: the far end no further round than opposite the near one
-    if t.x_length() > 0.5 || r1.dot(d0) < 0. || r0.dot(d1) > 0. {
-        return Ok(false);
-    }
     // rounding: a direction and a frame each unit and square to a few ulps, times the
     // coordinates' size
     let size = o.length()
         + radii.iter().fold(0., |m: f64, r| m.max(*r))
         + t.y_min().abs().max(t.y_max().abs());
-    let margin = reach + 64. * f64::EPSILON * size;
-    for (d, away) in [(d0, -1.), (d1, 1.)] {
-        let on = Ivl::from(o.x) * Ivl::from(d.x)
-            + Ivl::from(o.y) * Ivl::from(d.y)
-            + Ivl::from(o.z) * Ivl::from(d.z);
-        if let Some(p) = axial_range(n, s, d, budget, stop)? {
-            let q = p - on;
-            // the cone's side of the first end's plane is `d0`'s, of the last end's `-d1`'s
-            let gap = if away < 0. { -q.hi } else { q.lo };
-            if q.is_finite() && gap > margin {
-                return Ok(true);
+    let (u0, u1) = (t.x_min(), t.x_max());
+    let lift = u0.abs().max(u1.abs()).max(1.);
+    let margin = reach + 64. * f64::EPSILON * size * lift;
+    if !margin.is_finite() {
+        return Ok(false);
+    }
+    let turns = u1 - u0;
+    if turns > 1. || turns.is_nan() {
+        return Ok(false);
+    }
+    let mid = u0 + 0.5 * turns;
+    let parts: &[(f64, f64)] = if turns > 0.5 {
+        &[(u0, mid), (mid, u1)]
+    } else {
+        &[(u0, u1)]
+    };
+    'parts: for &(u0, u1) in parts {
+        let (Some((r0, d0)), Some((r1, d1))) = (at(u0), at(u1)) else {
+            return Ok(false);
+        };
+        // at most half a turn: the far end no further round than opposite the near one
+        if r1.dot(d0) < 0. || r0.dot(d1) > 0. {
+            return Ok(false);
+        }
+        for (d, away) in [(d0, -1.), (d1, 1.)] {
+            let on = Ivl::from(o.x) * Ivl::from(d.x)
+                + Ivl::from(o.y) * Ivl::from(d.y)
+                + Ivl::from(o.z) * Ivl::from(d.z);
+            if let Some(p) = axial_range(n, s, d, budget, stop)? {
+                let q = p - on;
+                // the cone's side of the first end's plane is `d0`'s, of the last end's `-d1`'s
+                let gap = if away < 0. { -q.hi } else { q.lo };
+                if q.is_finite() && gap > margin {
+                    continue 'parts;
+                }
             }
         }
+        return Ok(false);
     }
-    Ok(false)
+    Ok(true)
 }
 
 /// Enclose every clipped patch, or decline the proof if any hull is missing.
@@ -5923,7 +6167,8 @@ impl Follow<'_> {
     }
 
     /// The piece from `(ta, sa)` to `(tb, sb)`, `s` linear over it: cut at `on`'s knots,
-    /// bounded, and halved while its bound is above `tol`; what stays above it is a run.
+    /// bounded (also trying a quadratic correspondence), and halved while its bound is above
+    /// `tol`; what stays above it is a run.
     ///
     /// The pieces wait on a stack, each with its halving depth, the left one on top, so the
     /// runs are met (and [`join`]ed) in order of `t`. Neither the knot cuts (one per knot of
@@ -5981,8 +6226,13 @@ impl Follow<'_> {
                     continue;
                 }
             }
-            let bound =
-                self.gap(ta, sa).max(self.gap(tb, sb)) + self.bend((ta, sa), (tb, sb), sigma);
+            let ends = self.gap(ta, sa).max(self.gap(tb, sb));
+            if ends <= self.tol
+                && fitted::bound(self.c, self.on, (ta, sa), (tb, sb)).is_some_and(|u| u <= self.tol)
+            {
+                continue;
+            }
+            let bound = ends + self.bend((ta, sa), (tb, sb), sigma);
             if matches!(
                 bound.partial_cmp(&self.tol),
                 Some(Ordering::Less | Ordering::Equal)
@@ -6345,6 +6595,56 @@ impl From<BodyqError> for Halt {
     }
 }
 
+/// Whether two planes, looking the same way or opposite ways, are proved to stand no further apart
+/// anywhere in `over`, the box of the faces on them, than the rounding of its own size.
+///
+/// With `n` the cross product of a plane's axes and `o` its origin, `n . (x - o)` is `|n|` times
+/// `x`'s distance from it. The two of these are compared at the box's middle, and their change from
+/// there over the box is the difference of the two `n`: all enclosed, from the planes' numbers as
+/// they stand. So neither where an origin is written on its plane, nor how far it or the box lies,
+/// counts for the limit, and a turn is paid for from the origin it is about. Planes proved apart
+/// throughout the box by less than the limit are not one either.
+fn one_plane([a, b]: [&scx_surface::Plane; 2], over: &Extent3d) -> bool {
+    let normal = |p: &scx_surface::Plane| {
+        let [[ux, uy, uz], [vx, vy, vz]] =
+            [*p.frame().x(), *p.frame().y()].map(|v| [v.x, v.y, v.z].map(Ivl::from));
+        let minor = |a: Ivl, d: Ivl, b: Ivl, c: Ivl| a.mul_ulp(d).sub_ulp(b.mul_ulp(c));
+        [
+            minor(uy, vz, uz, vy),
+            minor(uz, vx, ux, vz),
+            minor(ux, vy, uy, vx),
+        ]
+    };
+    let dot = |[nx, ny, nz]: [Ivl; 3], [x, y, z]: [Ivl; 3]| {
+        nx.mul_ulp(x).add_ulp(ny.mul_ulp(y)).add_ulp(nz.mul_ulp(z))
+    };
+    let spread = |p: Point3, q: Point3| {
+        [(p.x, q.x), (p.y, q.y), (p.z, q.z)].map(|(p, q)| Ivl::from(p).sub_ulp(Ivl::from(q)))
+    };
+    let (na, nb) = (normal(a), normal(b));
+    // Either sense gives a true bound; the one they look along each other in gives the small one.
+    let same = a.frame().z().as_vec().dot(b.frame().z().as_vec()) >= 0.0;
+    let less = |x: Ivl, y: Ivl| if same { x.sub_ulp(y) } else { x.add_ulp(y) };
+    let mid = over.mid();
+    let [ha, hb] = [(a, na), (b, nb)].map(|(p, n)| dot(n, spread(mid, p.frame().origin())));
+    let each = |[a, b, c]: [Ivl; 3], [d, e, f]: [Ivl; 3], g: &dyn Fn(Ivl, Ivl) -> Ivl| {
+        [g(a, d), g(b, e), g(c, f)]
+    };
+    let turn = dot(
+        each(na, nb, &less),
+        each(spread(over.min(), mid), spread(over.max(), mid), &Ivl::hull),
+    );
+    let apart = less(ha, hb).add_ulp(turn);
+    let long = |n: [Ivl; 3]| dot(n, n).sqrt_ulp().lo;
+    // The box's size, from corner to corner: where it lies widens nothing.
+    let size = (over.max() - over.min()).max_dimension();
+    let limit = rounding_of_copies(size).mm() * long(na).min(long(nb));
+    // Zero in the enclosure proves no identity: it is a veto, for planes the enclosure proves apart
+    // are two however far the faces run along them.
+    let known_apart = apart.lo > 0.0 || apart.hi < 0.0;
+    apart.is_finite() && !known_apart && apart.mag() <= limit
+}
+
 /// The pair's faces, their boundaries and the inner searches' width.
 struct Pair<'a> {
     body: &'a Brep,
@@ -6385,6 +6685,36 @@ struct Pair<'a> {
 }
 
 impl Pair<'_> {
+    /// For two faces of one surface with the same edges round both: a point of the lower face
+    /// inside the higher one, and its depth, where that is past the allowance. The two are then
+    /// one region, laid on each other (row PF9165); `None` where they are its two sides, or no
+    /// such point is proved.
+    ///
+    /// Only for the very same surface as numbers, or two planes proved no further apart over the
+    /// faces than the rounding of the faces' own size ([`one_plane`]). Any other two surfaces within the allowance of
+    /// each other may bound a sound body thinner than it, and stay undecided: a box 1e-6 mm high
+    /// comes from a file as its floor and its lid, on the same four edges.
+    fn laid(&self, budget: &mut Budget, stop: &Stop) -> Result<Option<(Point3, Bracket)>, Halt> {
+        let [a, b] = self.faces;
+        let one = match (a.surface(), b.surface()) {
+            (Surface::Plane(x), Surface::Plane(y)) => {
+                let boxes = [a, b].map(Face::bounding_box);
+                matches!(boxes, [Some(p), Some(q)] if one_plane([x, y], &p.union(q)))
+            }
+            (x, y) => x == y,
+        };
+        let Some(p) = one.then(|| a.inner_point()).flatten() else {
+            return Ok(None);
+        };
+        let (on_a, _, _) = self.sd(0, p, budget, stop)?;
+        let (on_b, _, _) = self.sd(1, p, budget, stop)?;
+        let (lo, hi) = (on_a.lo.min(on_b.lo), on_a.hi.min(on_b.hi));
+        Ok((lo > self.allowed)
+            .then(|| Bracket::new(lo, hi))
+            .flatten()
+            .map(|depth| (p, depth)))
+    }
+
     /// Whether every item is proved to score no more than the allowance in uv (see the
     /// module doc): its ends within the allowance of a boundary end of a face it is scored
     /// against cut off, and the rest in cells that lie outside such a face. `false` sends
@@ -7305,6 +7635,7 @@ impl Pair<'_> {
                 .enumerate()
                 .map(|(i, k)| {
                     corner::local(
+                        &mut corner::KeptCorners::default(),
                         self.body,
                         self.faces,
                         self.faces.map(Face::surface),
@@ -7351,6 +7682,25 @@ impl Pair<'_> {
             ls.iter()
                 .any(|l| matches!(*l, Local::Ball { at, r, .. } if box_lower(at, &bx) + c < r))
         })
+    }
+
+    /// The edge bound can settle the part of a crossing nearest the rim, and the
+    /// signed score the part leaving the face. The whole can fail both bounds.
+    /// Try one cut only, on the original span, when it is within the allowance
+    /// of both boundaries and the curve bound fits but the full claim does not.
+    /// The middle must stand a chance of settling by its signed score alone:
+    /// `lower` already has the claim subtracted. This only chooses work. Both
+    /// halves still need their own proofs and futile pieces are still set aside.
+    fn leaves_rim(&self, items: &[Item<'_>], pc: &Piece) -> bool {
+        self.offset == 0.0
+            && pc.claim > self.allowed
+            && pc.claim / 3.0 < self.allowed
+            && pc.edges.is_some_and(|d| d <= self.allowed)
+            && pc.lower.is_finite()
+            && pc.lower + 2.0 * pc.claim < self.allowed
+            && items.get(pc.item).is_some_and(|it| {
+                matches!(it.target, Target::Both) && pc.s0 == it.s0 && pc.s1 == it.s1
+            })
     }
 
     /// Whether piece `pc` of an item claiming `claim` is held at its own certificate's width
@@ -8031,6 +8381,11 @@ impl Pair<'_> {
         let floor = |b: Option<(f64, Point3)>| b.map_or(f64::NEG_INFINITY, |x| x.0);
         // The claim of the piece the best lower bound was read on.
         let mut best_claim = 0.0_f64;
+        // The largest claim of a piece cut once past the width rule ([`Self::leaves_rim`]): its
+        // halves settle at the width that held it whole. Without it a half whose certificate is
+        // finer, away from the branch's nodes, reads the best lower end, and the other half,
+        // meeting neither the allowance nor the narrower width, was cut to [`PIECES`].
+        let mut cut_claim = 0.0_f64;
         let claim = |pc: &Piece| pc.claim;
         let bracket = |lo: f64, hi: f64| {
             let lo = lo.max(0.0);
@@ -8109,14 +8464,18 @@ impl Pair<'_> {
             // ends were read on (module doc, "A traced branch is a fitted curve"). Read on the
             // heap's top, which is past the allowance here.
             let head_top = head.map_or(f64::NEG_INFINITY, |p| p.upper);
-            let near = NEAR * allowed + head.map_or(0.0, claim) + best_claim;
+            let near = NEAR * allowed + head.map_or(0.0, claim) + best_claim.max(cut_claim);
             if (head_top - lo.max(0.0) <= near || head.is_some_and(|pc| self.held(pc, claim(pc))))
                 && !head.is_some_and(|pc| self.reaches_ball(items, pc))
             {
-                return Ok(Outcome::Open {
-                    depth: bracket(lo, top),
-                    why: at_corner(Why::AtAllowance),
-                });
+                let Some(whole) = head.filter(|pc| self.leaves_rim(items, pc)) else {
+                    return Ok(Outcome::Open {
+                        depth: bracket(lo, top),
+                        why: at_corner(Why::AtAllowance),
+                    });
+                };
+                // perf: one cut, two pieces scored, for each item the width rule held whole.
+                cut_claim = cut_claim.max(whole.claim);
             }
             if heap.len() >= PIECES {
                 return Ok(Outcome::Open {
@@ -8714,6 +9073,83 @@ mod tests {
         assert_eq!(slanted, 4, "four slanted sides");
     }
 
+    /// Row PF8806: a point 0.01 off a cylinder and off a torus is near at twice that and apart at half
+    /// of it, over a box of any number of turns that holds the place, and not near over one that does not:
+    /// just under a turn, a turn, just over it, two (where a cell's ends and its middle are one point)
+    /// and more, in either direction of the torus and in both. Each is told in few cells. The bodies'
+    /// frames are turned off the axes, as the cylinder's was under the coil.
+    #[test]
+    fn a_point_beside_a_face_that_winds_on_is_told_in_few_cells() {
+        let zone = 1e-5;
+        let mm = Length::from_mm;
+        let Some(frame) = Frame::new(
+            Point3::new(1.0, 2.0, 3.0),
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::new(fmath::cos(0.6131), fmath::sin(0.6131), 0.0),
+        ) else {
+            panic!("frame")
+        };
+        let (Ok(cylinder), Ok(torus)) = (
+            scx_surface::Cylinder::new(frame, mm(19.0), scx_num::frame::Sense::Forward),
+            scx_surface::Torus::new(frame, mm(19.0), mm(4.0), scx_num::frame::Sense::Forward),
+        ) else {
+            panic!("surfaces")
+        };
+        let turns = [
+            0.75,
+            1.0 - 1e-9,
+            1.0,
+            1.0 + 1e-9,
+            1.25,
+            2.0 - 1e-9,
+            2.0,
+            2.0 + 1e-9,
+            4.0,
+            7.7,
+        ];
+        // the place, a part of a period on from the box's start, and the boxes too short to hold it
+        let (place, short) = (0.6, [0.1, 0.5]);
+        for (surface, both) in [
+            (Surface::Cylinder(cylinder), false),
+            (Surface::Torus(torus), true),
+        ] {
+            let d = surface.domain();
+            let Some(pu) = d.u.period() else {
+                panic!("no turn")
+            };
+            let pv = d.v.period();
+            assert_eq!(pv.is_some(), both);
+            for start in [0.0, -1.3, 2.4] {
+                let u0 = start * pu;
+                // the cylinder's other direction runs over the coil's 60
+                let (v0, high) = pv.map_or((-15.0, 60.0), |p| (start * p, p));
+                let at = Point2::new(u0 + place * pu, v0 + place * high);
+                let (foot, n) = (surface.point(at), surface.normal(at, [Approach::Above; 2]));
+                let Some(n) = n else { panic!("normal") };
+                let p = foot + n.as_vec() * 0.01;
+                let up: &[f64] = if both { &turns } else { &[1.0] };
+                for &tu in &turns {
+                    for &tv in up {
+                        let Some(uv) = Extent2d::from_bounds(u0, v0, u0 + tu * pu, v0 + tv * high)
+                        else {
+                            panic!("box")
+                        };
+                        let (near, a) = near_over(&surface, uv, p, 0.02, zone);
+                        let (far, b) = near_over(&surface, uv, p, 0.005, zone);
+                        assert!(near && !far, "{start} {tu} {tv}: {near} {far}");
+                        assert!(a.max(b) < 2000, "{start} {tu} {tv}: {a} {b}");
+                    }
+                }
+                for tu in short {
+                    let Some(uv) = Extent2d::from_bounds(u0, v0, u0 + tu * pu, v0 + high) else {
+                        panic!("box")
+                    };
+                    assert!(!near_over(&surface, uv, p, 0.02, zone).0, "{start} {tu}");
+                }
+            }
+        }
+    }
+
     /// PF4060: a point off the middle of a sliver face (a slab 1e-4 thick, 50 mm wide, turned
     /// off the axes) is decided by cells cut along the sliver only. Cut in four, the cells'
     /// axis boxes stayed near the point until they were under the zone, and the cells across
@@ -9023,7 +9459,7 @@ mod tests {
     /// A piece of a cone's net beside another piece of the cone (row PF1992), their boxes
     /// overlapping: apart across the plane through the axis at the cone's near end by more
     /// than the reach and no further, from either side and in either order; not where the net
-    /// reaches that plane, nor beside more than half a turn of the cone.
+    /// reaches that plane. More than half a turn of the cone is read in two halves.
     #[test]
     fn a_net_and_a_cone_part_across_a_plane_through_the_axis() {
         use scx_num::frame::Sense;
@@ -9056,7 +9492,51 @@ mod tests {
             assert!(!apart(&net, &cone, n, k, 0.4));
         }
         assert!(!apart(&net, &cone, bx(0.05, 0.3), bx(0.3, 0.6), 0.));
-        assert!(!apart(&net, &cone, bx(0.05, 0.19), bx(0.2, 0.9), 0.));
+        // more than half a turn of the cone: apart from both its halves (row PF8080), and not
+        // where the net lies on the cone's second half, reaches its near end, or its far end
+        assert!(apart(&net, &cone, bx(0.05, 0.19), bx(0.2, 0.9), 1e-5));
+        assert!(!apart(&net, &cone, bx(0.7, 0.75), bx(0.2, 0.9), 0.));
+        assert!(!apart(&net, &cone, bx(0.05, 0.2), bx(0.2, 0.9), 0.));
+        assert!(!apart(&net, &cone, bx(0.9, 0.95), bx(0.2, 0.9), 0.));
+    }
+
+    /// Row PF8080 (t2 1278U): a cone's box lifted by so many turns that its middle and its quarters
+    /// round is no proof. At `2^50` turns the planes stood at 45, 225 and 236 degrees for 0, 135
+    /// and 270, and a net on the cone itself was said apart from it. A lift that is read finely
+    /// still parts what is apart.
+    #[test]
+    fn a_cone_lifted_past_its_quarters_is_not_parted_from_its_own_net() {
+        use scx_num::frame::Sense;
+        let c = scx_surface::Cone::new(Frame::WORLD, Length::from_mm(5.), 0.7, Sense::Forward)
+            .unwrap_or_else(|_| panic!("cone"));
+        let cone = Surface::Cone(c);
+        let bx = |lo, hi| Extent2d::from_bounds(lo, 0., hi, 8.).unwrap_or_else(|| panic!("box"));
+        let net = Surface::Nurbs(Arc::new(
+            c.to_nurbs(&bx(0., 1.)).unwrap_or_else(|_| panic!("net")),
+        ));
+        let stop = Stop::new();
+        let apart = |n: Extent2d, k: Extent2d| {
+            let ask = |s: [&Surface; 2], e| {
+                apart_across_meridian(s, e, 1e-5, &mut Budget::unlimited(), &stop)
+                    .unwrap_or_else(|_| panic!("halt"))
+            };
+            let got = ask([&net, &cone], [n, k]);
+            assert_eq!(got, ask([&cone, &net], [k, n]), "either order");
+            got
+        };
+        for exp in [0_u64, 20, 30, 40, 48, 49, 50, 51] {
+            for sign in [1., -1.] {
+                let lift = sign * f64::from_bits((1023 + exp) << 52);
+                let k = bx(lift, lift + 0.75);
+                assert!(!apart(bx(0.02, 0.04), k), "on the cone, 2^{exp} {sign}");
+                assert!(
+                    !apart(bx(0.5, 0.6), k),
+                    "on its second half, 2^{exp} {sign}"
+                );
+                let beside = apart(bx(0.8, 0.95), k);
+                assert_eq!(beside, exp <= 40, "beside it, 2^{exp} {sign}");
+            }
+        }
     }
 
     /// Row PF4980: the asks keep each piece's image and spent reading by its box's bits, so
@@ -11823,15 +12303,7 @@ mod tests {
         }
     }
 
-    /// Row PF3423: a traced branch's piece beside an edge is bounded by its distance from the
-    /// edge plus the curve's own bound `c`, not its claim `3 c` (module doc). On a cylinder's
-    /// side face, an arc a tenth of the allowance outside its rim claiming `2.5 a` (so
-    /// `c = 0.83 a`): the old bound `0.1 a + 2.5 a` was past the allowance at any cut and the
-    /// piece set aside ([`Pair::futile`]), its new one `0.93 a` settles it whole; an arc
-    /// `0.7 a` outside is still set aside (`1.53 a`), as in
-    /// `a_piece_set_aside_does_not_hide_a_deep_crossing`.
-    #[test]
-    fn a_piece_beside_an_edge_takes_its_curve_bound_not_its_claim() {
+    fn on_cylinder_rim(multiple: f64, check: impl FnOnce(&Pair<'_>, scx_curve::Circle, f64, Vec3)) {
         let draft = generate(Kind::Cylinder, 0, 1).map(|g| g.draft);
         let done = draft.ok().and_then(|d| d.finish(&Document::default()).ok());
         let Some((body, _)) = done else {
@@ -11861,7 +12333,7 @@ mod tests {
             panic!("the axis")
         };
         let a = 1e-5;
-        let claim = 2.5 * a;
+        let claim = multiple * a;
         let pair = Pair {
             body: &body,
             faces: [side, side],
@@ -11880,45 +12352,167 @@ mod tests {
             flat: [None, None],
         };
         let tp = over.min() + 0.625 * (over.max() - over.min());
-        let tp1 = tp + 3.0 * a / rim.radius().mm();
-        for (off, settled) in [(0.1, true), (0.7, false)] {
-            let frame = Frame::new(
-                f.origin() + inward.as_vec() * (-off * a),
-                f.z().as_vec(),
-                f.x().as_vec(),
-            );
-            let Some(arc) =
-                frame.and_then(|g| scx_curve::Circle::new(g, rim.radius(), rim.sense()).ok())
-            else {
-                panic!("the arc outside the rim")
-            };
-            let p_arc = Curve::Circle(arc);
-            let items = [Item {
-                claim,
-                ..Item::on(&p_arc, tp, tp1)
-            }];
-            let (mut budget, stop) = (Budget::unlimited(), Stop::new());
-            let Ok((_, _, pp)) = pair.piece(&items, 0, tp, tp1, &mut budget, &stop) else {
-                panic!("the arc's piece")
-            };
-            // Its distance from the rim plus the curve's bound, a hair over for the rounding.
-            let bound = (off + claim / (3.0 * a)) * a;
-            if settled {
-                assert!(
-                    pp.upper <= a && pp.upper <= bound * (1.0 + 1e-6),
-                    "{off} a off: upper {} against {bound}",
-                    pp.upper
-                );
+        check(&pair, rim, tp, inward.as_vec());
+    }
+
+    /// A short crossing leaving the rim. In units of the allowance the edge bound
+    /// over the whole piece is 0.7 + 0.375, and the signed bound is 1.125.
+    /// On the first half the edge bound is 0.35 + 0.375. On the second half the
+    /// signed bound is -0.35 + 1.125. Neither proof suffices on its own.
+    #[test]
+    fn a_crossing_leaving_the_rim_can_settle_by_two_different_bounds() {
+        on_cylinder_rim(1.125, |pair, rim, t, inward| {
+            let a = pair.allowed;
+            let start = Curve::Circle(rim).point(t);
+            let stop = Stop::new();
+            for reach in [-0.7, 0.7, 6.0] {
+                let line = Curve::Line(scx_curve::Line::new(start, inward * (reach * a)).unwrap());
+                let items = [Item {
+                    claim: pair.claim,
+                    ..Item::on(&line, 0.0, 1.0)
+                }];
+                let mut budget = Budget::unlimited();
                 let got = pair.search(&items, a, &mut budget, &stop);
-                assert!(matches!(got, Ok(Outcome::Clean)), "{off} a off: {got:?}");
-            } else {
-                assert!(pp.upper > a, "{off} a off: upper {}", pp.upper);
-                assert!(
-                    pair.futile(&items, &pp, &mut budget, &stop),
-                    "{off} a off: set aside"
-                );
+                if reach < 0.0 {
+                    assert!(matches!(got, Ok(Outcome::Clean)), "{got:?}");
+                    let mut short = Budget::new(budget.used() - 1);
+                    assert!(matches!(
+                        pair.search(&items, a, &mut short, &stop),
+                        Ok(Outcome::Open {
+                            why: Why::Exhausted,
+                            ..
+                        })
+                    ));
+                    let cancelled = Stop::new();
+                    cancelled.set();
+                    assert!(matches!(
+                        pair.search(&items, a, &mut budget, &cancelled),
+                        Err(CheckError::Cancelled)
+                    ));
+                } else if reach < 1.0 {
+                    assert!(
+                        matches!(
+                            got,
+                            Ok(Outcome::Open {
+                                why: Why::AtAllowance,
+                                ..
+                            })
+                        ),
+                        "{got:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(got, Ok(Outcome::Over { depth, .. }) if depth.lower() > a),
+                        "{got:?}"
+                    );
+                }
             }
-        }
+        });
+    }
+
+    /// The one cut of a crossing leaving the rim does not lower the width its halves settle at.
+    /// The curve starts 0.93 allowances inside the face, dips out of it and comes back, its
+    /// certificate wide (1.05 allowances) near its start and fine past it. The far half's
+    /// middle, 0.11 outside, is the best lower end whatever the near half reads (at most
+    /// 0.93 - 1.05), and the near half's top (0.93 + 0.35) is past that half's own width:
+    /// settled at the width that held the whole, it takes a few pieces, not [`PIECES`].
+    #[test]
+    fn a_crossing_cut_at_the_rim_keeps_the_width_of_its_whole() {
+        on_cylinder_rim(1.05, |pair, rim, t, inward| {
+            let a = pair.allowed;
+            let start = Curve::Circle(rim).point(t);
+            let points = [0.93, -0.66, 0.15]
+                .iter()
+                .map(|x| start + inward * (x * a))
+                .map(|p| [p.x, p.y, p.z])
+                .collect();
+            let made = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+                .and_then(|k| NurbsCurve::new(k, points, None));
+            let Ok(made) = made else { panic!("a curve") };
+            let curve = Curve::Nurbs(made.into());
+            let ball = (curve.point(0.0), Length::from_mm(0.75 * a));
+            let items = [Item {
+                claim: pair.claim,
+                away: Some(Away {
+                    within: Length::from_mm(1e-4 * a),
+                    balls: [Some(ball), None],
+                }),
+                ..Item::on(&curve, 0.0, 1.0)
+            }];
+            let (mut budget, stop) = (Budget::new(1 << 20), Stop::new());
+            let whole = pair.piece(&items, 0, 0.0, 1.0, &mut budget, &stop);
+            let Ok((_, _, whole)) = whole else {
+                panic!("the whole is scored")
+            };
+            assert!(pair.leaves_rim(&items, &whole), "the cut is taken");
+            let mut budget = Budget::new(1 << 20);
+            let got = pair.search(&items, a, &mut budget, &stop);
+            assert!(
+                matches!(
+                    got,
+                    Ok(Outcome::Open {
+                        why: Why::AtAllowance,
+                        ..
+                    })
+                ),
+                "{got:?} in {} units",
+                budget.used()
+            );
+            assert!(budget.used() < 1000, "{} units", budget.used());
+        });
+    }
+
+    /// Row PF3423: a traced branch's piece beside an edge is bounded by its distance from the
+    /// edge plus the curve's own bound `c`, not its claim `3 c` (module doc). On a cylinder's
+    /// side face, an arc a tenth of the allowance outside its rim claiming `2.5 a` (so
+    /// `c = 0.83 a`): the old bound `0.1 a + 2.5 a` was past the allowance at any cut and the
+    /// piece set aside ([`Pair::futile`]), its new one `0.93 a` settles it whole; an arc
+    /// `0.7 a` outside is still set aside (`1.53 a`), as in
+    /// `a_piece_set_aside_does_not_hide_a_deep_crossing`.
+    #[test]
+    fn a_piece_beside_an_edge_takes_its_curve_bound_not_its_claim() {
+        on_cylinder_rim(2.5, |pair, rim, tp, inward| {
+            let (a, claim, f) = (pair.allowed, pair.claim, rim.frame());
+            let tp1 = tp + 3.0 * a / rim.radius().mm();
+            for (off, settled) in [(0.1, true), (0.7, false)] {
+                let frame = Frame::new(
+                    f.origin() + inward * (-off * a),
+                    f.z().as_vec(),
+                    f.x().as_vec(),
+                );
+                let Some(arc) =
+                    frame.and_then(|g| scx_curve::Circle::new(g, rim.radius(), rim.sense()).ok())
+                else {
+                    panic!("the arc outside the rim")
+                };
+                let p_arc = Curve::Circle(arc);
+                let items = [Item {
+                    claim,
+                    ..Item::on(&p_arc, tp, tp1)
+                }];
+                let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+                let Ok((_, _, pp)) = pair.piece(&items, 0, tp, tp1, &mut budget, &stop) else {
+                    panic!("the arc's piece")
+                };
+                // Its distance from the rim plus the curve's bound, a hair over for the rounding.
+                let bound = (off + claim / (3.0 * a)) * a;
+                if settled {
+                    assert!(
+                        pp.upper <= a && pp.upper <= bound * (1.0 + 1e-6),
+                        "{off} a off: upper {} against {bound}",
+                        pp.upper
+                    );
+                    let got = pair.search(&items, a, &mut budget, &stop);
+                    assert!(matches!(got, Ok(Outcome::Clean)), "{off} a off: {got:?}");
+                } else {
+                    assert!(pp.upper > a, "{off} a off: upper {}", pp.upper);
+                    assert!(
+                        pair.futile(&items, &pp, &mut budget, &stop),
+                        "{off} a off: set aside"
+                    );
+                }
+            }
+        });
     }
 
     /// A long branch claiming past the allowance beside an edge is set aside whole, not halved until its edge distance narrows.

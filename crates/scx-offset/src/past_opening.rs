@@ -45,7 +45,7 @@
 use std::collections::BTreeSet;
 
 use scx_bodyq::{ConvexAlong, convex_along};
-use scx_boolean::{BooleanError, BooleanOp, boolean, manifold};
+use scx_boolean::{BooleanError, BooleanOp, boolean, manifold, uncontacted};
 use scx_brep::op::{Cx, Done, Report};
 use scx_brep::{Brep, EdgeShape, Face, FaceId, Origin};
 use scx_curve::Curve;
@@ -61,7 +61,7 @@ use crate::consumed::extent;
 use crate::error::OffsetError;
 use crate::join::{Join, offset_faces_opened};
 use crate::margin::outward_sign;
-use crate::shell::{Shelled, operands_as};
+use crate::shell::{Outer, Shelled, operands_as};
 use crate::surface::offset_over;
 use crate::thin::outward_plane;
 
@@ -370,10 +370,11 @@ fn sides(body: &Brep, p: Plane, cx: &mut Cx<'_>) -> Result<Option<[Side; 2]>, Of
             BooleanOp::Subtract
         };
         let part = match boolean(body, &cutter, o, cx) {
-            Ok(done) => done.body,
+            Ok(done) if uncontacted(&done).is_ok() => done.body,
+            Ok(_) => return Ok(None),
             Err(e) => return halted(&e).map_or(Ok(None), Err),
         };
-        if manifold(&part).is_err() || part.faces().len() == 0 {
+        if part.faces().len() == 0 {
             return Ok(None);
         }
         let open: BTreeSet<FaceId> = part
@@ -443,6 +444,7 @@ fn side_cavity(side: Side, wall: f64, cx: &mut Cx<'_>) -> Result<Option<Brep>, O
 pub(crate) fn shell_past_opening(
     body: &Brep,
     opened: &BTreeSet<FaceId>,
+    outer: Outer<'_>,
     wall: f64,
     cx: &mut Cx<'_>,
 ) -> Result<Option<Done<Shelled>>, OffsetError> {
@@ -477,11 +479,11 @@ pub(crate) fn shell_past_opening(
     if manifold(&united).is_err() || united.faces().any(|f| on_plane(f, p, tol) == Some(false)) {
         return Ok(None);
     }
-    let done = match boolean(body, &united, BooleanOp::Subtract, cx) {
+    let done = match boolean(outer.body, &united, BooleanOp::Subtract, cx) {
         Ok(done) => done,
         Err(e) => return halted(&e).map_or(Ok(None), Err),
     };
-    if manifold(&done.body).is_err() {
+    if uncontacted(&done).is_err() {
         return Ok(None);
     }
     let changes = operands_as(done.changes, |_| vec![Origin::Free]);

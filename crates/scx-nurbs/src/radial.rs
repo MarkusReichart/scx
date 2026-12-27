@@ -43,15 +43,23 @@ pub fn radial_sq_range(
     x: Vec3,
     y: Vec3,
 ) -> Option<Ivl> {
+    squares(net, degrees, o, [x, y])
+}
+
+/// [`radial_sq_range`] of the sum of the squares along each of the directions `across`.
+fn squares<const N: usize>(
+    net: &[[Ivl; 4]],
+    degrees: (usize, usize),
+    o: [Ivl; 3],
+    across: [Vec3; N],
+) -> Option<Ivl> {
     let (p, q) = degrees;
-    let (x, y) = (
-        [x.x, x.y, x.z].map(Ivl::from),
-        [y.x, y.y, y.z].map(Ivl::from),
-    );
+    let across = across.map(|d| d.to_array().map(Ivl::from));
+    let sum = |terms: [Ivl; N]| terms.into_iter().reduce(|a, b| a + b);
     if net.len() != (p + 1) * (q + 1) {
         return None;
     }
-    // (a, b, w) of each control point.
+    // (a, b, w) of each control point, one of `a`, `b` for each direction.
     let mut abw = Vec::with_capacity(net.len());
     for &[hx, hy, hz, w] in net {
         if !(w.lo > 0.0 && w.hi.is_finite()) {
@@ -59,7 +67,7 @@ pub fn radial_sq_range(
         }
         let rel = [hx - w * o[0], hy - w * o[1], hz - w * o[2]];
         let dot = |d: &[Ivl; 3]| rel[0] * d[0] + rel[1] * d[1] + rel[2] * d[2];
-        abw.push((dot(&x), dot(&y), w));
+        abw.push((across.each_ref().map(dot), w));
     }
     let bu: Vec<Ivl> = (0..=p)
         .map(|i| binomial(p, i).map(Ivl::from))
@@ -71,17 +79,21 @@ pub fn radial_sq_range(
     let zero = Ivl::from(0.0);
     let mut num = vec![zero; (2 * p + 1) * cols];
     let mut den = vec![zero; (2 * p + 1) * cols];
-    for (s, &(a1, b1, w1)) in abw.iter().enumerate() {
+    for (s, &(a1, w1)) in abw.iter().enumerate() {
         let (i1, j1) = (s / (q + 1), s % (q + 1));
-        for (t, &(a2, b2, w2)) in abw.iter().enumerate().skip(s) {
+        for (t, &(a2, w2)) in abw.iter().enumerate().skip(s) {
             let (i2, j2) = (t / (q + 1), t % (q + 1));
             let c = *bu.get(i1)? * *bu.get(i2)? * *bv.get(j1)? * *bv.get(j2)?;
             let (n, d) = if s == t {
-                (sq(a1) + sq(b1), sq(w1))
+                (sum(a1.map(sq))?, sq(w1))
             } else {
                 // the pairs (s, t) and (t, s) land on one coefficient: counted twice
                 let two = Ivl::from(2.0);
-                ((a1 * a2 + b1 * b2) * two, w1 * w2 * two)
+                let mut both = a1;
+                for (a, b) in both.iter_mut().zip(a2) {
+                    *a = *a * b;
+                }
+                (sum(both)? * two, w1 * w2 * two)
             };
             let k = (i1 + i2) * cols + j1 + j2;
             *num.get_mut(k)? = *num.get(k)? + c * n;
@@ -120,6 +132,42 @@ impl NurbsCurve<3> {
     /// range is not certified.
     #[must_use]
     pub fn radial_sq_range(&self, lo: f64, hi: f64, o: Point3, x: Vec3, y: Vec3) -> Option<Ivl> {
+        self.squares(lo, hi, o, [x, y])
+    }
+
+    /// An interval holding the squared distance of every point of the curve over `[lo, hi]`
+    /// from the line through `o` along `z`, both as given: `z` need not be unit, and no basis
+    /// across it is asked for, whose lean towards `z` would count the height along the line as
+    /// distance from it. It is `|(S - o) x z|^2 / z . z`, and the cross product's three
+    /// coordinates are read along `(0, z, -y)`, `(-z, 0, x)` and `(y, -x, 0)` of `z`'s own,
+    /// which are exact. Otherwise as [`Self::radial_sq_range`].
+    #[must_use]
+    pub fn axis_sq_range(&self, lo: f64, hi: f64, o: Point3, z: Vec3) -> Option<Ivl> {
+        let across = [
+            Vec3::new(0.0, z.z, -z.y),
+            Vec3::new(-z.z, 0.0, z.x),
+            Vec3::new(z.y, -z.x, 0.0),
+        ];
+        let size = z
+            .to_array()
+            .map(|c| sq(Ivl::from(c)))
+            .into_iter()
+            .reduce(|a, b| a + b)?;
+        if !size.is_positive() {
+            return None;
+        }
+        let out = self.squares(lo, hi, o, across)? / size;
+        out.is_finite().then_some(out)
+    }
+
+    /// The sum of the squares along each of `across`, joined over the pieces.
+    fn squares<const N: usize>(
+        &self,
+        lo: f64,
+        hi: f64,
+        o: Point3,
+        across: [Vec3; N],
+    ) -> Option<Ivl> {
         if !(lo < hi && lo.is_finite() && hi.is_finite()) {
             return None;
         }
@@ -148,10 +196,63 @@ impl NurbsCurve<3> {
                 .map(|(&a, b)| Ivl::from(a) - Ivl::from(b))
                 .collect::<Vec<_>>();
             let rel = [*rel.first()?, *rel.get(1)?, *rel.get(2)?];
-            let r = radial_sq_range(&net, (p, 0), rel, x, y)?;
+            let r = squares(&net, (p, 0), rel, across)?;
             out = Some(out.map_or(r, |s| s.hull(r)));
         }
         out
+    }
+
+    /// The Bernstein coefficients, enclosed, of `w^2 (d^2 - r^2)` and of the weight `w` over
+    /// `[lo, hi]`, a piece of one knot span: `d` the distance from the axis through `o` across
+    /// which `x` and `y` are a unit basis (taken as given), so the first has the sign of `d - r`
+    /// everywhere. `None` where `[lo, hi]` is not such a piece or a weight is not provably
+    /// positive.
+    #[must_use]
+    pub fn radial_gap(
+        &self,
+        lo: f64,
+        hi: f64,
+        o: Point3,
+        x: Vec3,
+        y: Vec3,
+        r: f64,
+    ) -> Option<(Vec<Ivl>, Vec<Ivl>)> {
+        let ([cx, cy, cz, weight], origin) = self.piece_coefficients(lo, hi)?;
+        if !weight.iter().all(|w| w.is_positive()) {
+            return None;
+        }
+        let from = o.to_array();
+        let across = |d: Vec3| -> Vec<Ivl> {
+            let d = d.to_array().map(Ivl::from);
+            let off = (0..3)
+                .filter_map(|i| {
+                    let (a, b, d) = (*from.get(i)?, *origin.get(i)?, *d.get(i)?);
+                    Some((Ivl::from(a) - Ivl::from(b)) * d)
+                })
+                .fold(Ivl::from(0.0), |s, t| s + t);
+            let parts = cx.iter().zip(&cy).zip(&cz).zip(&weight);
+            parts
+                .map(|(((&a, &b), &c), &w)| a * d[0] + b * d[1] + c * d[2] - w * off)
+                .collect()
+        };
+        let (a, b, r) = (across(x), across(y), Ivl::from(r));
+        let p = self.degree();
+        let zero = Ivl::from(0.0);
+        let mut gap = vec![zero; 2 * p + 1];
+        for i in 0..=p {
+            for j in i..=p {
+                let c = Ivl::from(binomial(p, i)?) * Ivl::from(binomial(p, j)?)
+                    / Ivl::from(binomial(2 * p, i + j)?);
+                let of = |v: &[Ivl]| Some(*v.get(i)? * *v.get(j)?);
+                let rw = |k: usize| Some(*weight.get(k)? * r);
+                let term = of(&a)? + of(&b)? - rw(i)? * rw(j)?;
+                // the pairs (i, j) and (j, i) land on one coefficient: counted twice
+                let twice = if i == j { 1.0 } else { 2.0 };
+                let k = gap.get_mut(i + j)?;
+                *k = *k + c * term * Ivl::from(twice);
+            }
+        }
+        Some((gap, weight))
     }
 }
 
@@ -230,5 +331,96 @@ mod tests {
             .unwrap_or_else(|| panic!("range"));
         assert!(r.hi.sqrt() >= off, "{off} outside {r:?}");
         assert!(r.hi.sqrt() < 1e-7, "{r:?}");
+    }
+
+    /// Seen from an axis `2^34` below, an `x` that leans by the frame's tolerance reads a line
+    /// `2^-15` nearer or farther than it stands. The distance from the axis itself does not, with
+    /// `z` leaning or of another length either.
+    #[test]
+    fn the_distance_from_an_axis_takes_no_basis() {
+        let far = 17_179_869_184.0;
+        let knots =
+            crate::KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap_or_else(|e| panic!("{e}"));
+        let up = NurbsCurve::<3>::new(knots, vec![[11.0, 0.0, 0.0], [11.0, 0.0, 17.0]], None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let o = Point3::new(0.0, 0.0, -far);
+        for lean in [0.0, 1.0, -1.0] {
+            let x = Vec3::new(1.0, 0.0, lean / 562_949_953_421_312.0);
+            let r = up
+                .radial_sq_range(0.0, 1.0, o, x, Vec3::Y)
+                .unwrap_or_else(|| panic!("range"));
+            let off = r.mid().sqrt() - 11.0;
+            assert!((off - lean / 32_768.0).abs() < 1e-9, "{off}");
+        }
+        for z in [Vec3::Z, Vec3::Z * 3.0] {
+            let r = up
+                .axis_sq_range(0.0, 1.0, o, z)
+                .unwrap_or_else(|| panic!("range"));
+            assert!(
+                r.lo <= 121.0 && 121.0 <= r.hi && r.hi - r.lo < 1e-11,
+                "{r:?}"
+            );
+        }
+        // An axis up the diagonal of x and z: from its foot the line runs from 11 / sqrt 2 out
+        // to nearer it.
+        let r = up
+            .axis_sq_range(0.0, 1.0, Point3::ORIGIN, Vec3::new(1.0, 0.0, 1.0))
+            .unwrap_or_else(|| panic!("range"));
+        assert!(r.lo <= 0.0 && 60.5 <= r.hi && r.hi < 60.5 + 1e-9, "{r:?}");
+        assert!(up.axis_sq_range(0.0, 1.0, o, Vec3::ZERO).is_none());
+    }
+
+    /// An edge's interval may start or end one number off a knot. The piece between the two is
+    /// enclosed as any other.
+    #[test]
+    fn a_piece_as_short_as_a_rounding_is_enclosed() {
+        let knots = crate::KnotVector::new(1, vec![0.0, 0.0, 1.1, 2.3, 3.0, 3.0])
+            .unwrap_or_else(|e| panic!("{e}"));
+        let points = [0.0, 1.1, 2.3, 3.0].map(|z| [11.0, 0.0, z]);
+        let up =
+            NurbsCurve::<3>::new(knots, points.to_vec(), None).unwrap_or_else(|e| panic!("{e}"));
+        for knot in [1.1_f64, 2.3] {
+            let (below, above) = (knot.next_down(), knot.next_up());
+            for (a, b) in [
+                (below, knot),
+                (knot, above),
+                (below, above),
+                (below, 2.9),
+                (0.1, above),
+            ] {
+                let r = up
+                    .axis_sq_range(a, b, Point3::ORIGIN, Vec3::Z)
+                    .unwrap_or_else(|| panic!("range over {a} to {b}"));
+                assert!(
+                    r.lo <= 121.0 && 121.0 <= r.hi && r.hi - r.lo < 1e-9,
+                    "{r:?}"
+                );
+            }
+        }
+    }
+
+    /// The line `x = 3` over `y` in `[-4, 4]` stands `y^2` past the square of the radius 3, whose
+    /// Bernstein coefficients are `16, -16, 16`; with the weight 2 at both ends, four times that.
+    #[test]
+    fn the_gap_from_a_radius_is_its_bernstein_form() {
+        let knots =
+            crate::KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap_or_else(|e| panic!("{e}"));
+        let c = NurbsCurve::<3>::from_homogeneous(
+            knots,
+            vec![[6.0, -8.0, 2.0], [6.0, 8.0, -4.0]],
+            vec![2.0, 2.0],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let (gap, weight) = c
+            .radial_gap(0.0, 1.0, Point3::ORIGIN, Vec3::X, Vec3::Y, 3.0)
+            .unwrap_or_else(|| panic!("a gap"));
+        // Rounded outward at every step, from terms of up to 100: some 3e-12 wide, against the 2e-5
+        // and more a caller asks of it (twice the radius by its tolerance).
+        let near = |x: Ivl, want: f64| x.lo <= want && want <= x.hi && x.hi - x.lo < 1e-11;
+        assert_eq!((gap.len(), weight.len()), (3, 2));
+        for (g, want) in gap.iter().zip([64.0, -64.0, 64.0]) {
+            assert!(near(*g, want), "{gap:?}");
+        }
+        assert!(weight.iter().all(|w| near(*w, 2.0)), "{weight:?}");
     }
 }

@@ -11,14 +11,16 @@ use scx_brep::{Brep, Document, Edge, EdgeId, EdgeShape};
 use scx_curve::{Curve, Line};
 use scx_num::cert::{Basis, Owed, Recorded};
 use scx_num::extent1d::Extent1d;
-use scx_num::frame::Sense;
+use scx_num::fmath;
+use scx_num::frame::{Frame, Sense};
 use scx_num::units::{Accuracy, Length};
 use scx_num::vector3d::Vec3;
+use scx_testkit::bodies::made;
 
-use super::face_face::{Z, cyl};
-use super::whole::{INTERSECT, SUBTRACT, UNION, checked, near, volume};
+use super::face_face::{X, Z, cyl};
+use super::whole::{INTERSECT, SUBTRACT, UNION, checked, edge_from, near, volume};
 use super::{cuboid, pt};
-use crate::build::{backwards, lines_run_on, run_on};
+use crate::build::{backwards, line_gap, lines_run_on, run_on, same_sides};
 
 /// The body with `picked` edges stored the other way: the same solid.
 fn stored_backwards(body: &Brep, doc: Document, picked: fn(&Edge<'_>) -> bool) -> Brep {
@@ -302,4 +304,414 @@ fn a_joined_edge_states_no_less_than_either_piece_stands_off() {
         }
     }
     assert!(far > 0, "no joined edge kept the line that stands off");
+}
+
+/// How far the front edge's line stands off the front and the floor, planes `y = 0` and `z = 0`,
+/// at most, and its record.
+fn stands_and_told(body: &Brep) -> (f64, Option<Recorded>) {
+    let e = front_edge(body);
+    let EdgeShape::Curve { curve, interval } = e.shape() else {
+        panic!("no curve");
+    };
+    let far = [interval.min(), interval.max()]
+        .map(|t| curve.point(t))
+        .map(|p| p.y.abs().max(p.z.abs()));
+    (far[0].max(far[1]), e.accuracy().copied())
+}
+
+/// The block with its [`front_edge`] turned about the origin to a slope of `slope` along y, and
+/// recorded `r`.
+fn sloped_front(body: &Brep, slope: f64, r: Option<Recorded>, doc: Document) -> Brep {
+    let e = front_edge(body).id();
+    let mut d = body.edit();
+    let g = d.edge_mut(e).unwrap();
+    let EdgeShape::Curve {
+        curve: Curve::Line(l),
+        interval,
+    } = &g.shape
+    else {
+        panic!("a block's edge is a line");
+    };
+    let way = l.direction();
+    let lift = Vec3::Y * (slope * l.origin().x);
+    let line = Line::new(l.origin() + lift, way + Vec3::Y * (slope * way.x)).unwrap();
+    // the stored direction may be made of unit length: the same ends along x
+    let stretch = way.x / line.direction().x;
+    let at = |t: f64| t * stretch;
+    g.shape = EdgeShape::Curve {
+        curve: Curve::Line(line),
+        interval: Extent1d::new(at(interval.min()), at(interval.max())).unwrap(),
+    };
+    g.accuracy = r.map(Arc::new);
+    d.finish(&doc).unwrap().0
+}
+
+/// Row PF8466, review 1271N: the line of a short piece, off the other's by a slope of `2^-26`, is
+/// carried on 16 times its length. The far end is `2.4e-7` off, more than either piece is or
+/// states, and less than the rounding of copies of an operand with a part `2^27` mm away: the join
+/// left it out for that. With no remote part the same edge counts it as well.
+#[test]
+fn a_short_pieces_line_carried_on_counts_its_slope_whatever_the_operands_size() {
+    let doc = Document::default();
+    let slope = fmath::powi(2.0, -26);
+    let says = Recorded {
+        acc: Accuracy::new(Length::from_mm(2e-8)).unwrap(),
+        basis: Basis::Stated,
+    };
+    let far = fmath::powi(2.0, 27);
+    let away = cuboid([far, 0.0, 0.0], [far + 8.0, 8.0, 8.0], doc);
+    let short = cuboid([-1.0, 0.0, 0.0], [0.0, 10.0, 10.0], doc);
+    let long = cuboid([0.0; 3], [16.0, 10.0, 10.0], doc);
+    let mut most = 0.0_f64;
+    for remote in [false, true] {
+        let long = if remote {
+            checked(&long, &away, UNION, doc).body
+        } else {
+            long.clone()
+        };
+        let short = sloped_front(&short, slope, None, doc);
+        let long = recorded_front(&long, 0.0, Some(says), doc);
+        for (order, [a, b]) in [[&short, &long], [&long, &short]].into_iter().enumerate() {
+            let d = checked(a, b, UNION, doc);
+            let (stands, told) = stands_and_told(&d.body);
+            most = most.max(stands);
+            let told = told.unwrap().stated().unwrap().length().mm();
+            assert!(told >= stands, "{remote} {order}: {told:e} for {stands:e}");
+            assert!(told <= 2.7e-7, "{remote} {order}: {told:e}");
+        }
+    }
+    assert!(
+        most > 2.3e-7,
+        "the short piece's line was never kept: {most:e}"
+    );
+}
+
+/// Row PF8466: two pieces that state nothing, each within the resolution, whose joined line is not:
+/// the line of a short one, `0.8` of it off at its far end, is carried on past the other's, which
+/// stands `0.6` of it off. The record says how far the joined line is, no certificate, with what
+/// the pieces owe; for one that stays within the resolution it says nothing still. The record is
+/// asked for itself: a block's faces take no pcurve of so tilted a line, and its pieces stay two.
+#[test]
+fn two_unstated_pieces_joined_past_the_resolution_say_so() {
+    let doc = Document::default();
+    let zone = doc.resolution().zone();
+    let body = cuboid([-1.0, 0.0, 0.0], [1.5, 10.0, 10.0], doc);
+    let e = front_edge(&body).id();
+    let on = body
+        .faces()
+        .filter(|f| f.uses().any(|u| u.record().edge == e));
+    let faces: Vec<_> = on.map(scx_brep::Face::id).collect();
+    assert_eq!(faces.len(), 2);
+    let debt = Recorded {
+        acc: Accuracy::ZERO,
+        basis: Basis::Decided {
+            owed: Owed::TangentTrace,
+        },
+    };
+    let over = Extent1d::new(-1.0, 1.5).unwrap();
+    let draft = body.edit();
+    for kept in [None, Some(Arc::new(debt))] {
+        for (slope, off, past) in [(0.8, 0.6, true), (0.4, 0.3, false), (1e-9, 0.0, false)] {
+            let line = Line::new(pt([0.0; 3]), Vec3::new(1.0, slope * zone.mm(), 0.0)).unwrap();
+            let by = line_gap(
+                &Line::new(pt([0.0, off * zone.mm(), 0.0]), Vec3::new(1.0, 0.0, 0.0)).unwrap(),
+                Extent1d::new(0.0, 1.5).unwrap(),
+                &line,
+            );
+            let curve = (&Curve::Line(line), &over);
+            let got = draft
+                .joined_unstated(kept.clone(), curve, &faces, Length::from_mm(by), zone)
+                .unwrap();
+            if !past {
+                assert_eq!(got, kept, "{slope}");
+                continue;
+            }
+            let (r, far) = (got.unwrap(), 1.5 * slope * zone.mm());
+            let told = r.stated().unwrap().length().mm();
+            assert!(told >= far && told <= 1.01 * far, "{told:e} for {far:e}");
+            assert!(!matches!(r.basis, Basis::Certified(_)), "{r:?}");
+            assert_eq!(r.basis.owes().is_some(), kept.is_some(), "{r:?}");
+        }
+    }
+}
+
+/// Row PF8466: the distance between two lines is a bound, and zero where they are one.
+#[test]
+fn a_lines_gap_is_a_bound_and_zero_on_itself() {
+    let span = |a, b| Extent1d::new(a, b).unwrap();
+    let line = |p: [f64; 3], d: [f64; 3]| Line::new(pt(p), Vec3::from(d)).unwrap();
+    let x = line([0.0; 3], [1.0, 0.0, 0.0]);
+    assert_eq!(
+        line_gap(&line([7.3, 0.0, 0.0], [1.0, 0.0, 0.0]), span(0.1, 2.7), &x),
+        0.0
+    );
+    assert_eq!(
+        line_gap(&line([7.3, 0.0, 0.0], [-1.0, 0.0, 0.0]), span(0.1, 2.7), &x),
+        0.0
+    );
+    for off in [1e-200, 1e-16, 0.1, 1e6] {
+        let got = line_gap(&line([3.0, off, 0.0], [1.0, 0.0, 0.0]), span(-1.0, 1.0), &x);
+        // squares under the doubles are rounded up
+        assert!(
+            got >= off && got <= (off * (1.0 + 1e-12)).max(1e-140),
+            "{off}: {got}"
+        );
+    }
+}
+
+/// Reassemble two complementary pieces of a bored block. The cutter
+/// meets both pieces at the same vertex, but the two angular parameters
+/// there round independently. Only the cylinder seam splits the rims.
+#[test]
+fn a_distant_bore_gets_its_whole_rims_back() {
+    let doc = Document::default();
+    for x in [0., 630000.] {
+        let y = -0.35 * x;
+        let z = 1.1 * x;
+        for side in [-1., 1.] {
+            let drill = cyl([x + 8.9, y + 5., z - 1.], Z, [side, 0., 0.], 1., 6., doc);
+            let part = |a, b| {
+                let block = cuboid([x + a, y, z], [x + b, y + 10., z + 4.], doc);
+                checked(&block, &drill, SUBTRACT, doc).body
+            };
+            let (left, right) = (part(0., 9.75), part(9.75, 10.));
+            for (a, b) in [(&left, &right), (&right, &left)] {
+                let body = checked(a, b, UNION, doc).body;
+                assert_eq!(
+                    (
+                        body.faces().len(),
+                        body.edges().len(),
+                        body.vertices().len()
+                    ),
+                    (7, 15, 10),
+                    "{x} {side}"
+                );
+                let rims: Vec<_> = body
+                    .edges()
+                    .filter(|e| {
+                        matches!(
+                            e.shape(),
+                            EdgeShape::Curve {
+                                curve: Curve::Circle(_),
+                                ..
+                            }
+                        )
+                    })
+                    .collect();
+                assert_eq!(rims.len(), 2);
+                assert!(rims.iter().all(|e| e.start().id() == e.end().id()));
+                near(volume(&body), 400. - 4. * std::f64::consts::PI, 1e-8);
+            }
+        }
+    }
+}
+
+/// The places the rejoined bores stand at: the origin, and far out.
+const PLACES: [[f64; 3]; 2] = [[0.0; 3], [630000.0, -220500.0, 693000.0]];
+
+/// The edges on a circle at height `z`.
+fn rim(body: &Brep, z: f64) -> Vec<Edge<'_>> {
+    body.edges()
+        .filter(|e| {
+            matches!(e.shape(), EdgeShape::Curve { curve: Curve::Circle(c), .. }
+                if (c.frame().origin().z - z).abs() < 1e-3)
+        })
+        .collect()
+}
+
+/// The 10 x 10 x 4 block at `at` in two parts, cut at x = `cuts[0]` and at x = `cuts[1]`, each
+/// drilled 1 in radius at (8.9, 5), the drill's seam to `seam`.
+fn drilled(at: [f64; 3], cuts: [f64; 2], seam: [f64; 3], doc: Document) -> [Brep; 2] {
+    let [x, y, z] = at;
+    let drill = cyl([x + 8.9, y + 5.0, z - 1.0], Z, seam, 1.0, 6.0, doc);
+    [[0.0, cuts[0]], [cuts[1], 10.0]].map(|[a, b]| {
+        let block = cuboid([x + a, y, z], [x + b, y + 10.0, z + 4.0], doc);
+        checked(&block, &drill, SUBTRACT, doc).body
+    })
+}
+
+/// Row PF9599: with the drill's seam on the partition, one of the rim's two meeting points is an
+/// end of the seam as well. The other goes, and the seam's stays: a third edge ends there.
+#[test]
+fn a_rim_keeps_the_vertex_the_seam_ends_at() {
+    let doc = Document::default();
+    for at in PLACES {
+        for side in [-1.0, 1.0] {
+            let [l, r] = drilled(at, [8.9, 8.9], [0.0, side, 0.0], doc);
+            for (a, b) in [(&l, &r), (&r, &l)] {
+                let body = checked(a, b, UNION, doc).body;
+                for z in [0.0, 4.0] {
+                    let arcs = rim(&body, at[2] + z);
+                    assert_eq!(arcs.len(), 1, "{at:?} {side} {z}");
+                    let v = arcs[0].start().point();
+                    assert!((v.y - (at[1] + 5.0 + side)).abs() < 1e-6, "{at:?}: {v:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Row PF9599: the right part stands 1 higher, its bore countersunk from the left part's top. The
+/// rim there is one circle, but the plane bounds one half of it and the cone the other, and the
+/// step's edges end between them. Both vertices stay, near and far.
+#[test]
+fn a_rim_between_two_faces_keeps_its_vertices() {
+    let doc = Document::default();
+    for [x, y, z] in PLACES {
+        let drill = cyl([x + 8.9, y + 5.0, z - 1.0], Z, X, 1.0, 7.0, doc);
+        let frame = Frame::new(pt([x + 8.9, y + 5.0, z + 4.0]), Vec3::Z, Vec3::X).unwrap();
+        let sink = made::cone(
+            &frame,
+            [1.0, 2.0].map(Length::from_mm),
+            Length::from_mm(1.0),
+            &doc,
+        )
+        .unwrap()
+        .body;
+        let left = cuboid([x, y, z], [x + 8.5, y + 10.0, z + 4.0], doc);
+        let right = cuboid([x + 8.5, y, z], [x + 12.0, y + 10.0, z + 5.0], doc);
+        let left = checked(&left, &drill, SUBTRACT, doc).body;
+        let right = checked(&right, &drill, SUBTRACT, doc).body;
+        let right = checked(&right, &sink, SUBTRACT, doc).body;
+        for (a, b) in [(&left, &right), (&right, &left)] {
+            let body = checked(a, b, UNION, doc).body;
+            assert_eq!(rim(&body, z).len(), 1, "{x}");
+            let arcs = rim(&body, z + 4.0);
+            let mut ends: Vec<_> = arcs.iter().flat_map(|e| [e.start(), e.end()]).collect();
+            ends.sort_by_key(|v| v.id());
+            ends.dedup_by_key(|v| v.id());
+            let between = ends
+                .iter()
+                .filter(|v| (v.point().x - (x + 8.5)).abs() < 1e-6)
+                .count();
+            assert_eq!(between, 2, "{x}: {}", arcs.len());
+            // The arcs on one of them: the plane's and the cone's, which don't bound the same.
+            let v = ends
+                .iter()
+                .find(|v| (v.point().x - (x + 8.5)).abs() < 1e-6)
+                .unwrap()
+                .id();
+            let met: Vec<_> = arcs
+                .iter()
+                .filter(|e| [e.start().id(), e.end().id()].contains(&v))
+                .collect();
+            assert_eq!(met.len(), 2, "{x}");
+            for turned in [false, true] {
+                assert_eq!(
+                    same_sides(met[0].fins(), met[1].fins(), turned),
+                    None,
+                    "{x}"
+                );
+                assert_eq!(
+                    same_sides(met[0].fins(), met[0].fins(), turned).is_some(),
+                    !turned
+                );
+            }
+        }
+    }
+}
+
+/// Row PF9599: every arc the parts had on a rim is told to be the one edge the rim is now, so a
+/// pick saved on any of them, the body's own or the other part's, finds it. The body's own are
+/// followed by [`EntityChanges::kept`](scx_brep::changes::EntityChanges::kept).
+#[test]
+fn a_rejoined_rim_is_every_arc_it_was() {
+    let doc = Document::default();
+    for at in PLACES {
+        let [l, r] = drilled(at, [9.75, 9.75], X, doc);
+        for (a, b) in [(&l, &r), (&r, &l)] {
+            let done = checked(a, b, UNION, doc);
+            for z in [0.0, 4.0] {
+                let now = rim(&done.body, at[2] + z);
+                assert_eq!(now.len(), 1, "{at:?} {z}");
+                let from = edge_from(&done.changes, now[0].id());
+                let mut want = Vec::new();
+                for (k, part) in [(0, a), (1, b)] {
+                    want.extend(rim(part, at[2] + z).iter().map(|e| (k, e.id())));
+                }
+                assert!(want.len() >= 2);
+                for w in &want {
+                    assert!(from.contains(w), "{at:?} {z}: {w:?} not in {from:?}");
+                }
+                for (_, e) in want.iter().filter(|w| w.0 == 0) {
+                    assert_eq!(done.changes.edges.kept(*e), [now[0].id()]);
+                }
+            }
+        }
+    }
+}
+
+/// Row PF9599: a real gap between the parts, or an overlap of them. The parts are one within the
+/// resolution, so each partition's two vertices are one, and the ends of the arcs there stand
+/// apart along the rim by the gap over the sine of the partition's angle, 0.53. Far out the
+/// rounding of copies is 2.5e-9: a gap read under it is no gap, one past it keeps the vertices.
+/// Near the origin the rounding is under them all.
+#[test]
+fn a_real_gap_between_the_parts_keeps_the_rims_vertices() {
+    let doc = Document::default();
+    let (near, far) = (PLACES[0], PLACES[1]);
+    for (at, gap, whole) in [
+        (near, 5e-10, false),
+        (far, 5e-10, true),
+        (far, 4e-9, false),
+        (far, 1e-6, false),
+    ] {
+        for cuts in [[9.75, 9.75 + gap], [9.75 + gap, 9.75]] {
+            let [l, r] = drilled(at, cuts, X, doc);
+            let body = checked(&l, &r, UNION, doc).body;
+            for z in [0.0, 4.0] {
+                let want = if whole { 1 } else { 3 };
+                assert_eq!(rim(&body, at[2] + z).len(), want, "{at:?} {gap:e} {z}");
+            }
+        }
+    }
+}
+
+/// Row PF9750: the rims whose last two pieces pass a whole turn by rounding. A block 10 x 10 x 4 in
+/// a turned frame far out, cut across a bore and united again: 11000 mm out with a bore of 0.05, and
+/// 880000 mm out with one of 1. Both rims are one edge, one whole turn long, in either order.
+#[test]
+fn a_far_rim_closes_where_its_pieces_pass_a_turn_by_rounding() {
+    let doc = Document::default();
+    let (z, x) = (Vec3::new(0.36, 0.48, 0.8), Vec3::new(0.8, -0.6, 0.0));
+    let y = z.cross(x);
+    let mm = Length::from_mm;
+    for (at, r, cut) in [
+        ([10000.0, -3500.0, 11000.0], 0.05, 8.91),
+        ([800000.0, -280000.0, 880000.0], 1.0, 9.75),
+    ] {
+        let sub = |o: [f64; 3]| {
+            let p = pt(at) + x * o[0] + y * o[1] + z * o[2];
+            Frame::new(p, z, x).unwrap()
+        };
+        let drill = made::cylinder(&sub([8.9, 5.0, -1.0]), mm(r), mm(6.0), &doc)
+            .unwrap()
+            .body;
+        let part = |a: f64, b: f64| {
+            let block = made::block(&sub([a, 0.0, 0.0]), [b - a, 10.0, 4.0].map(mm), &doc)
+                .unwrap()
+                .body;
+            checked(&block, &drill, SUBTRACT, doc).body
+        };
+        let (left, right) = (part(0.0, cut), part(cut, 10.0));
+        for (a, b) in [(&left, &right), (&right, &left)] {
+            let body = checked(a, b, UNION, doc).body;
+            let rims: Vec<_> = body
+                .edges()
+                .filter_map(|e| match e.shape() {
+                    EdgeShape::Curve {
+                        curve: Curve::Circle(_),
+                        interval,
+                    } => Some(interval.length()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rims.len(), 2, "{at:?}");
+            for l in rims {
+                assert!((l - std::f64::consts::TAU).abs() <= 1e-15, "{at:?}: {l}");
+            }
+            let bore = std::f64::consts::PI * r * r * 4.0;
+            near(volume(&body), 400.0 - bore, 1e-7);
+        }
+    }
 }
