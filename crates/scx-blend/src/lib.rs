@@ -77,7 +77,8 @@
 //!
 //! Between faces (issue 610): [`blend_between`] rounds between two faces that share no edge.
 //! It takes the faces of each side ([`BetweenAsk`]) instead of an edge, fills the gap between
-//! two boss walls and gives a [`MadeBetween`] for each round, as [`blend`] gives a [`MadeFace`].
+//! two boss walls, or a boss and a flat wall, and gives a [`MadeBetween`] for each round, as
+//! [`blend`] gives a [`MadeFace`].
 
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
@@ -100,6 +101,7 @@ mod chamfer_section;
 mod cliff;
 mod closed;
 mod closed_turn;
+mod common_foot;
 mod cone_flat;
 mod cone_join;
 mod cone_wall;
@@ -190,6 +192,7 @@ mod planar_fill;
 mod pole_fault;
 mod query;
 mod rail_apart;
+mod rail_split;
 mod region_writer;
 mod retried;
 mod rib_march;
@@ -204,6 +207,7 @@ mod run_on;
 mod runout;
 mod saddle_mitre;
 mod seam_pieces;
+mod seam_through;
 mod set_aside;
 mod setback;
 mod short_box;
@@ -290,6 +294,7 @@ pub use mixed::{
 pub use one_face::OneFaceError;
 pub use open_corners::{Hole, HoleEdge, OpenBlended, OpenError, blend_open};
 pub use overflow::{NoRoomWhy, OverflowPlan, Roll, RollWhy, SeamsHeld, WallCause, plan_overflow};
+pub use past_opening::lone_piece::BesideWhy;
 pub use past_voids::Voids;
 pub use patched_corners::{
     BlendPatched, CornerPatch, CornerPatchSpec, JumpBasis, PatchedError, ReportedJump, ShortCorner,
