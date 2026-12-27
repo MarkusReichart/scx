@@ -205,3 +205,62 @@ fn hollow_core_is_not_capped_as_a_solid() {
         Err(Error::Unknown)
     ));
 }
+
+// Subtracting the integer turns first leaves a positive residual for
+// 3.1 and a negative one for 3.3, either of which can split the seam.
+#[test]
+fn top_station_rounds_onto_first_ray() -> Result<(), Error> {
+    for (h, phases) in [(3.1, &[0.1]), (3.3, &[0.3])] {
+        for pitch in [1., -1.] {
+            let grid = Screw {
+                ends: [0., h],
+                pitch,
+                phases,
+                ..GRID
+            };
+            let mut budget = Budget::unlimited();
+            let stop = Stop::new();
+            assert_eq!(
+                grid.events(h, &mut budget, &stop)?,
+                [0., 1. - phases[0], 1.]
+            );
+            let mesh = grid.preview(&Rod(grid), &mut budget, &stop)?;
+            assert!(mesh.is_closed_preview());
+            let first = mesh.vertices.iter().filter(|&&[x, y, _]| x > 0. && y == 0.);
+            assert_eq!(first.clone().count(), 5);
+            assert_eq!(first.filter(|p| p[2] == h).count(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn distinct_top_height_preserves_the_last_crossing() -> Result<(), Error> {
+    let grid = Screw {
+        ends: [-3.1, 0.],
+        pitch: 1.,
+        phases: &[0.1],
+        ..GRID
+    };
+    let delta = 3.1_f64.fract() - 0.1;
+    assert!(delta > 0.);
+    let events = grid.events(3.1, &mut Budget::unlimited(), &Stop::new())?;
+    assert_eq!(events, [0., delta, 0.9, 1.]);
+    Ok(())
+}
+
+#[test]
+fn adjacent_distinct_rows_still_refuse_when_heights_collapse() {
+    for pitch in [1., -1.] {
+        let grid = Screw {
+            ends: [0., 3.1],
+            pitch,
+            phases: &const { [0.1, 0.1_f64.next_up()] },
+            ..GRID
+        };
+        assert!(matches!(
+            grid.preview(&Rod(grid), &mut Budget::unlimited(), &Stop::new()),
+            Err(Error::Unknown)
+        ));
+    }
+}

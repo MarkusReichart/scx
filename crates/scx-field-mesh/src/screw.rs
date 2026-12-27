@@ -49,6 +49,15 @@ struct Column {
 }
 
 impl Screw<'_> {
+    // Subtracting whole turns first can move a cap crossing a fraction
+    // of an ulp to either side of the first ray. Reuse that ray only if
+    // both the turn count and sampled height round to the cap.
+    fn top_on_first(self, turns: f64, phase: f64) -> bool {
+        let delta = turns.fract() - phase;
+        let [_, top] = self.ends;
+        turns.floor() + phase == turns && top - delta * self.pitch.abs() == top
+    }
+
     // Intersections with the caps split the turn into intervals. Within
     // each one the set of interior rows stays fixed. Compute crossings
     // with the same subtraction as in column(), including the last turn.
@@ -82,6 +91,7 @@ impl Screw<'_> {
         }
         let mut events = vec![0., 1.];
         let mut last = -1.;
+        let mut top_on_first = false;
         for &p in self.phases {
             charge(budget, stop, 1)?;
             if !(p > last && (0.0..1.0).contains(&p)) {
@@ -90,7 +100,14 @@ impl Screw<'_> {
             last = p;
             events.push(1. - p);
             let f = turns.fract();
-            events.push(if f >= p { f - p } else { 1. + f - p });
+            if self.top_on_first(turns, p) {
+                if top_on_first {
+                    return Err(Error::Unknown);
+                }
+                top_on_first = true;
+            } else {
+                events.push(if f >= p { f - p } else { 1. + f - p });
+            }
         }
         charge(
             budget,
@@ -232,7 +249,12 @@ impl Sampler<'_> {
             for &p in spec.phases {
                 charge(self.budget, self.stop, 1)?;
                 let start = -(k as f64) - p;
-                let end = ((whole - k) as f64 + turns.fract()) - p;
+                let offset = whole - k;
+                let end = if matches!(offset, 0 | 1) && spec.top_on_first(turns, p) {
+                    offset as f64
+                } else {
+                    (offset as f64 + turns.fract()) - p
+                };
                 rows.push(if t <= start {
                     bottom
                 } else if t >= end {
