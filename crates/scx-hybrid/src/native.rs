@@ -410,6 +410,25 @@ impl BrepSolid {
             if support::farther(gap, p, hit, zone, rim.map_or(0., |a| a.length().mm())) {
                 continue;
             }
+            // The whole-torus gap may overlap the witness when a trim
+            // removes the nearest point. On a ring the rim was searched,
+            // so it remains to exclude closer stationary points inside.
+            if exterior
+                && let Surface::Torus(t) = face.surface()
+                && t.major().mm() > t.minor().mm()
+                && let Some(upper) =
+                    support::upper(p, hit, zone, rim.map_or(0., |a| a.length().mm()))
+                && scx_bodyq::excludes_interior_minimum(
+                    face,
+                    p,
+                    Length::from_mm(upper),
+                    budget,
+                    stop,
+                )
+                .map_err(query_error)?
+            {
+                continue;
+            }
             if foot.side == Some(UvSide::Near)
                 && rim.is_none()
                 && let Surface::Cylinder(c) = face.surface()

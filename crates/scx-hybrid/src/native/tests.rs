@@ -846,6 +846,65 @@ fn a_skew_torus_can_keep_a_closer_point_opposite_the_projected_foot() -> Result<
 }
 
 #[test]
+fn the_two_trims_of_a_ring_have_different_stationary_feet() -> Result<(), Error> {
+    use scx_bodyq::excludes_interior_minimum;
+    let text = include_str!("../../../scx-step/tests/data/b19_torus_patch_and_rest.step");
+    let exchange = scx_p21::parse(text).map_err(|_| Error::Defect)?.exchange;
+    let doc = Document::default();
+    let mut plain = PlainCx::with_budget(20_000_000);
+    let mut cx = plain.cx(&doc);
+    let mut import = scx_step::import(&exchange, &scx_step::ReadOptions::default(), &mut cx)
+        .map_err(|_| Error::Defect)?;
+    assert!(import.unbuilt.is_empty() && import.built.len() == 1);
+    let part = import.built.pop().ok_or(Error::Defect)?;
+    assert!(part.findings.is_clean());
+    scx_check::contract(&part.body, &mut cx, scx_check::Contacts::Manifold)
+        .map_err(|_| Error::Defect)?;
+    let solid = BrepSolid::metered_only(part.body)?;
+    // Together the two trims form the full ring. Only one retains
+    // the nearest point, very close to the end of a quarter arc.
+    let [x, y, z] = [
+        13.837974652296339,
+        -0.023633275289696384,
+        -0.8077706368792857,
+    ];
+    let p = Point3::new(x, y, z);
+    let want = hypot(hypot(x, y) - 12., z) - 2.;
+    let stop = Stop::new();
+    let mut work = Budget::unlimited();
+    let got = solid.query(p.to_array(), &mut work, &stop)?;
+    assert!((got - want).abs() < 1e-12);
+    let run = |n| solid.query(p.to_array(), &mut Budget::new(n), &stop);
+    assert_eq!(run(work.used()), Ok(got));
+    assert_eq!(run(work.used() - 1), Err(Error::Limit));
+
+    let mut counts = [0; 2];
+    for f in solid.body.faces() {
+        let side = face_uv(&solid.body, f.id(), p, &mut work, &stop)
+            .map_err(query_error)?
+            .side;
+        assert!(matches!(side, Some(UvSide::Inside | UvSide::Outside)));
+        let through = Length::from_mm(want + 1e-8);
+        let prove = |work: &mut Budget, stop: &Stop| {
+            excludes_interior_minimum(f, p, through, work, stop).map_err(query_error)
+        };
+        let mut proof = Budget::unlimited();
+        let excludes = prove(&mut proof, &stop)?;
+        assert_eq!(excludes, side == Some(UvSide::Outside));
+        counts[usize::from(excludes)] += 1;
+        let short = &mut Budget::new(proof.used() - 1);
+        assert_eq!(prove(short, &stop), Err(Error::Limit));
+        let cancelled = Stop::new();
+        cancelled.set();
+        assert_eq!(prove(short, &cancelled), Err(Error::Cancelled));
+    }
+    assert_eq!(counts, [1, 1]);
+    stop.set();
+    assert_eq!(run(0), Err(Error::Cancelled));
+    Ok(())
+}
+
+#[test]
 fn removed_azimuth_on_a_quarter_ball_horn_and_ring() -> Result<(), Error> {
     use scx_num::vector2d::Point2;
     use scx_planar::{Region, Segment, Sense};
