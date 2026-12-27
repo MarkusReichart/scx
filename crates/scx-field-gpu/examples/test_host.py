@@ -102,13 +102,8 @@ class CutterGrid(unittest.TestCase):
                 self.assertEqual(seen, [grid.width * grid.height, grid.count if sample else 0])
 
     def test_cancel_waits_for_only_one_slab_and_discards_residency(self):
-        host = Roughing.__new__(Roughing)
-        host.device = Mock()
-        host._grid = replace(self.grid, width=257, height=257)
-        host.work_per_point = 3
+        host = Roughing(Mock(), "// scx-work-per-point: 3", replace(self.grid, width=257, height=257))
         host._resident = True
-        host._sample = (Mock(), Mock())
-        host.columns, host.output, host.uniform = Mock(), Mock(), Mock()
         budget = Budget(host._grid.count * 3)
         queue = host.device.queue
         with self.assertRaises(CancelledError):
@@ -118,6 +113,30 @@ class CutterGrid(unittest.TestCase):
         queue.on_submitted_work_done_sync.assert_called_once()
         self.assertFalse(host._resident)
         self.assertEqual(budget.used, budget.limit)
+
+    def test_radius_request_owns_buffers_through_readback(self):
+        grid = replace(self.grid, width=257, height=257)
+        host = Roughing(Mock(), "// scx-work-per-point: 3", grid)
+        host._resident = True
+        host.staging.read_mapped.return_value = memoryview(bytes(host.size))
+        queue = host.device.queue
+        budget = Budget(0)
+        calls = []
+
+        def poll():
+            calls.append(queue.submit.call_count)
+            with self.assertRaisesRegex(RuntimeError, "already running"):
+                host.run(0, refresh=True, budget=budget)
+            return False
+
+        host.run(1, cancelled=poll)
+        self.assertEqual(calls, [0, 0, 1, 2])
+        self.assertEqual(budget.used, 0)
+        host.staging.unmap.assert_called_once()
+        # A failed callback must release the instance as well.
+        with self.assertRaises(CancelledError):
+            host.run(0, cancelled=lambda: True)
+        host.run(0, budget=budget)
 
     def test_reject_unrepresentable_inputs(self):
         for args in [dict(width=0), dict(layers=65536), dict(halo=-1), dict(pitch=0),

@@ -174,6 +174,11 @@ largest radius, even at a display edge. Call `run(radius, refresh=True)`
 to resample the same field, or create a new instance to change the grid
 or shader.
 
+Each instance shares its device buffers across calls. An overlapping
+request on that instance, including one from a cancellation callback,
+raises `RuntimeError` before charging either budget. Use a separate
+instance for concurrent requests.
+
 The grid caps the field at 2²² samples. Each submission covers at most
 65,536 samples in XYZ order, even if one layer is larger. The footprint
 caps are 2²⁸ square visits per job, 2²⁴ visits and 65,536 centres per

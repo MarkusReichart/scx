@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from struct import pack
+from threading import Lock
 
 import wgpu
 
@@ -79,6 +80,7 @@ class Roughing:
         self.work_per_point = work_per_point(shader)
         self.device = device
         self._grid = grid
+        self._active = Lock()
         self._resident = False
         suffix = Path(__file__).with_suffix(".wgsl").read_text(encoding="utf-8")
         module = device.create_shader_module(code=shader + "\n" + suffix)
@@ -104,7 +106,15 @@ class Roughing:
         self._reduce = stage("footprint")
 
     def run(self, radius, *, refresh=False, budget=None, footprint_budget=None, cancelled=None):
-        """Charge field points and optional footprint square visits separately."""
+        """Reserve the instance through readback, including cancellation callbacks."""
+        if not self._active.acquire(blocking=False):
+            raise RuntimeError("cutter preview already running on this instance")
+        try:
+            return self._run(radius, refresh, budget, footprint_budget, cancelled)
+        finally:
+            self._active.release()
+
+    def _run(self, radius, refresh, budget, footprint_budget, cancelled):
         def poll():
             if cancelled is not None and cancelled():
                 raise CancelledError()
