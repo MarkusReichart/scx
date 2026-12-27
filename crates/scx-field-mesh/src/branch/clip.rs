@@ -8,7 +8,7 @@ use scx_num::{predicates::orient2d, vector2d::Point2};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Key {
     corners: [Grid; 4],
-    zeros: u64,
+    pub(super) zeros: u64,
 }
 
 #[derive(Clone)]
@@ -128,6 +128,42 @@ fn split(poly: &[Point], i: usize) -> Result<[Vec<Point>; 2], MeshError> {
     Ok([left, right])
 }
 
+// Equal corner samples determine equal affine functions throughout a
+// tetrahedron. Only combine exact copies (including sign reversal).
+// Matching just the sign masks would also erase narrow gaps.
+struct Sides {
+    same: u64,
+    opposite: u64,
+}
+
+impl Sides {
+    fn coincident(tet: [&Point; 4], i: usize, mut rest: u64) -> Result<Self, MeshError> {
+        let mut sides = Self {
+            same: 1 << i,
+            opposite: 0,
+        };
+        while rest != 0 {
+            let j = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let mut same = true;
+            let mut opposite = true;
+            for p in tet {
+                let a = p.values.get(i).ok_or(MeshError::InvalidInput)?;
+                let b = p.values.get(j).ok_or(MeshError::InvalidInput)?;
+                same &= a == b;
+                opposite &= *a == -*b;
+            }
+            if same {
+                sides.same |= 1 << j;
+            }
+            if opposite {
+                sides.opposite |= 1 << j;
+            }
+        }
+        Ok(sides)
+    }
+}
+
 impl Build<'_, '_> {
     pub(super) fn tetrahedron(&mut self, tet: [&Point; 4], grid: Grid) -> Result<(), MeshError> {
         self.work.step()?;
@@ -162,7 +198,10 @@ impl Build<'_, '_> {
                 }
             }
             if poly.len() >= 3 {
-                self.clip(poly, bit, active ^ bit, grid, direction)?;
+                let sides = Sides::coincident(tet, i, todo)?;
+                let others = active & !(sides.same | sides.opposite);
+                todo &= others;
+                self.clip(poly, &sides, others, grid, direction)?;
             }
         }
         Ok(())
@@ -171,7 +210,7 @@ impl Build<'_, '_> {
     fn clip(
         &mut self,
         poly: Vec<Point>,
-        bit: u64,
+        sides: &Sides,
         others: u64,
         grid: Grid,
         direction: Vec3,
@@ -188,7 +227,7 @@ impl Build<'_, '_> {
             // A support which is identically zero on this patch has no
             // well-defined side here, even when no corner was negative.
             let fields = u64::MAX >> (64 - self.fields.len());
-            if fields & !(bit | negative | positive) != 0 {
+            if fields & !(sides.same | sides.opposite | negative | positive) != 0 {
                 return Err(MeshError::Field(Error::Unsupported));
             }
             if let Some(i) = (todo & negative & positive).checked_ilog2() {
@@ -204,8 +243,8 @@ impl Build<'_, '_> {
             }
             // No other plane crosses this patch. A negative vertex and any
             // number of exact zeros mean a negative relative interior.
-            let neg = evaluate(self.program, negative | bit, 0)?.certain;
-            let pos = evaluate(self.program, negative & !bit, 0)?.certain;
+            let neg = evaluate(self.program, negative | sides.same, 0)?.certain;
+            let pos = evaluate(self.program, negative | sides.opposite, 0)?.certain;
             if neg != pos {
                 self.emit(&poly, grid, direction, neg)?;
             }

@@ -60,6 +60,14 @@ bound the reverse distance. General fields are unsupported for this query.
 
 ## Boolean creases
 
+With `branch::fitted_with_budget`, three sweeps redistribute vertices along
+their patches or creases and project onto up to three active zero surfaces.
+Each move stays within 0.45 cell diagonals of the original vertex and
+preserves the local orientation relative to the original triangles. A
+singular solve or unavailable gradient skips that move. The mesh keeps its
+connectivity and unresolved cells. This does not exclude self-intersection
+or guarantee error bounds or survival under coordinate rounding.
+
 Use `branch::mesh_with_budget` when the separate scalar fields are available.
 Pass the fields in order, plus a postfix program of `branch::Op`. For example,
 `[Field(0), Field(1), Difference]` removes the negative part of field 1
@@ -70,8 +78,9 @@ Each finest cell uses six tetrahedra. Inside one tetrahedron each field
 interpolates linearly. The other fields split its zero polygon into patches.
 Only patches across which the Boolean result changes contribute triangles.
 The grid corners and vanishing fields identify shared vertices. No distance
-threshold merges nearby creases. Coincident patches or crossings that round
-onto endpoints can force a refusal.
+threshold merges nearby creases. Exact copies and negations at all four
+tetrahedron corners switch sides together when both cross. Other coincident
+patches or crossings that round onto endpoints can force a refusal.
 
 This path charges for program validation, visits, provider calls, tetrahedra,
 cuts, polygon vertices and the indexed link audit. Fields charge their own

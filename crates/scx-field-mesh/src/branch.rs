@@ -11,21 +11,11 @@ use scx_num::budget::{Budget, Stop};
 use std::collections::BTreeMap;
 
 mod clip;
+mod fit;
 use clip::{Key, Point};
 
-/// Postfix operations on negative-inside scalar fields. A binary operation
-/// consumes the last two results, left operand first in the program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Op {
-    /// Push the zero-based index in the input slice.
-    Field(usize),
-    /// Material in either operand.
-    Union,
-    /// Material in both operands.
-    Intersection,
-    /// Material in the left operand outside the right operand.
-    Difference,
-}
+pub use scx_field::branch::Op;
+use scx_field::branch::{FIELD_LIMIT, OP_LIMIT};
 
 // Boolean interval. An unknown sign has possible=true and certain=false.
 #[derive(Clone, Copy)]
@@ -102,11 +92,56 @@ pub fn mesh_with_budget(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Mesh, MeshError> {
-    let mut work = Work::Shared(budget, stop);
+    extract(
+        fields,
+        program,
+        bounds,
+        settings,
+        Work::Shared(budget, stop),
+        false,
+    )
+}
+
+/// Clip as in [`mesh_with_budget`], then fit the resulting vertices to
+/// the active zero surfaces. All patches share one position per vertex
+/// throughout three fitting sweeps. Missing gradients, ill-conditioned
+/// constraints or a triangle reversal skip the proposed move. This local
+/// adjustment does not certify residuals or rule out new contacts.
+///
+/// # Errors
+///
+/// As for [`mesh_with_budget`], including failures during additional
+/// field queries.
+pub fn fitted_with_budget(
+    fields: &[&dyn Field],
+    program: &[Op],
+    bounds: Aabb,
+    settings: Settings,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Mesh, MeshError> {
+    extract(
+        fields,
+        program,
+        bounds,
+        settings,
+        Work::Shared(budget, stop),
+        true,
+    )
+}
+
+fn extract(
+    fields: &[&dyn Field],
+    program: &[Op],
+    bounds: Aabb,
+    settings: Settings,
+    mut work: Work<'_>,
+    fit: bool,
+) -> Result<Mesh, MeshError> {
     work.poll()?;
     let span = sub(bounds.max, bounds.min);
-    if !(1..=64).contains(&fields.len())
-        || program.len() > 255
+    if !(1..=FIELD_LIMIT).contains(&fields.len())
+        || program.len() > OP_LIMIT
         || !settings.tolerance.is_finite()
         || settings.tolerance <= 0.
         || !span.iter().all(|d| d.is_finite() && *d > 0.)
@@ -149,6 +184,9 @@ pub fn mesh_with_budget(
     // The link audit is a topological test here. Uncertainty about the
     // original field must still be reported independently to the caller.
     if !build.mesh.triangles.is_empty() {
+        if fit {
+            build.fit_vertices(diagonal)?;
+        }
         let unresolved = std::mem::take(&mut build.mesh.unresolved);
         build.mesh.check_closed(&mut build.work)?;
         build.mesh.unresolved = unresolved;

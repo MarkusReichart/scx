@@ -249,7 +249,7 @@ fn validate_before_calling_unknown_providers() {
         radius: 0.6,
     };
     assert!(matches!(
-        build(&[&ball, &ball], &[F(0), F(1), Or]),
+        build(&[&ball, &Plane(0, 0., 0.)], &[F(0), F(1), Or]),
         Err(MeshError::Field(Error::Unsupported))
     ));
     let limited = Settings {
@@ -286,5 +286,130 @@ fn unresolved_subcell_sphere_is_not_silently_excluded() -> Result<(), MeshError>
     assert!(mesh.triangles.is_empty());
     assert_eq!(mesh.unresolved.len(), 1);
     assert!(!mesh.is_closed_preview());
+    Ok(())
+}
+
+#[test]
+fn fitting_reduces_radial_error_without_changing_topology() -> Result<(), MeshError> {
+    let ball = Sphere {
+        center: [-0.24, 0.02, -0.03],
+        radius: 0.49,
+    };
+    let fields: [&dyn Field; 1] = [&ball];
+    let stop = Stop::new();
+    let raw = mesh_with_budget(
+        &fields,
+        &[F(0)],
+        DOMAIN,
+        SETTINGS,
+        &mut Budget::unlimited(),
+        &stop,
+    )?;
+    let mut budget = Budget::unlimited();
+    let fit = fitted_with_budget(&fields, &[F(0)], DOMAIN, SETTINGS, &mut budget, &stop)?;
+    let residual = |m: &Mesh| {
+        m.vertices
+            .iter()
+            .map(|&v| (norm(sub(v, ball.center)) - ball.radius).abs())
+            .sum::<f64>()
+    };
+    assert!(residual(&fit) < 0.5 * residual(&raw));
+    assert_eq!(fit.triangles, raw.triangles);
+    assert_eq!(fit.unresolved, raw.unresolved);
+    assert!(matches!(
+        fitted_with_budget(
+            &fields,
+            &[F(0)],
+            DOMAIN,
+            SETTINGS,
+            &mut Budget::new(budget.used() - 1),
+            &stop
+        ),
+        Err(MeshError::Field(Error::Limit))
+    ));
+    Ok(())
+}
+
+#[test]
+fn missing_gradients_preserve_geometry_but_provider_errors_abort() -> Result<(), MeshError> {
+    struct Broken(Plane);
+    impl Field for Broken {
+        fn sample(&self, p: Vec3) -> Result<f64, Error> {
+            self.0.sample(p)
+        }
+        fn sample_with(&self, p: Vec3, b: &mut Budget, s: &Stop) -> Result<f64, Error> {
+            self.0.sample_with(p, b, s)
+        }
+        fn bounds_with(&self, d: Aabb, b: &mut Budget, s: &Stop) -> Result<Interval, Error> {
+            self.0.bounds_with(d, b, s)
+        }
+        fn gradient_with(&self, _: Vec3, b: &mut Budget, s: &Stop) -> Result<Vec3, Error> {
+            charge(b, s, 1)?;
+            Err(Error::Missing)
+        }
+    }
+    let raw = shape(false, &mut Budget::unlimited())?;
+    let fit = |first: &dyn Field| {
+        let mut fields = vec![first];
+        fields.extend(PLANES.iter().skip(1).take(5).map(|p| p as &dyn Field));
+        fitted_with_budget(
+            &fields,
+            &BLOCK,
+            DOMAIN,
+            SETTINGS,
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        )
+    };
+    let plain = fit(&Plane(0, -0.73, -1.))?;
+    assert_eq!(plain.vertices, raw.vertices);
+    assert_eq!(plain.triangles, raw.triangles);
+    assert!(matches!(
+        fit(&Broken(Plane(0, -0.73, -1.))),
+        Err(MeshError::Field(Error::Missing))
+    ));
+    Ok(())
+}
+
+#[test]
+fn duplicate_and_opposing_supports_do_not_create_internal_walls() -> Result<(), MeshError> {
+    let ball = Sphere {
+        center: [0.03, 0.07, 0.1],
+        radius: 0.61,
+    };
+    let build = |fields: &[&dyn Field], program: &[Op]| {
+        mesh_with_budget(
+            fields,
+            program,
+            DOMAIN,
+            SETTINGS,
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        )
+    };
+    let single = build(&[&ball], &[F(0)])?;
+    let pair = build(&[&ball, &ball], &[F(0), F(1), Or])?;
+    assert_eq!(single.vertices, pair.vertices);
+    assert_eq!(single.triangles, pair.triangles);
+    assert!(
+        build(&[&ball, &ball], &[F(0), F(1), Minus])?
+            .triangles
+            .is_empty()
+    );
+    let mut program = BLOCK.to_vec();
+    program.extend([F(6), F(7), Or, And]);
+    let left = Plane(0, 0.12, 1.);
+    for gap in [0., 0.00001] {
+        let right = Plane(0, 0.12 + gap, -1.);
+        let mut fields: Vec<&dyn Field> = PLANES.iter().take(6).map(|p| p as &dyn Field).collect();
+        fields.push(&left);
+        fields.push(&right);
+        let mesh = build(&fields, &program)?;
+        let (volume, area) = measures(&mesh)?;
+        let width = 1.28 - gap;
+        assert!((volume - width * 1.05 * 0.70).abs() < 1e-10);
+        let ends = if gap > 0. { 4. } else { 2. };
+        assert!((area - (ends * 1.05 * 0.70 + 2. * width * (1.05 + 0.70))).abs() < 1e-10);
+    }
     Ok(())
 }
