@@ -829,6 +829,14 @@ fn insert_knot(knots: &mut Vec<f64>, pts: &mut Vec<f64>, p: usize, u: f64) {
 }
 
 /// A chamfer's distances back from the edge along its two faces (module docs).
+///
+/// **One face on both sides.** A wall drawn as one closed curve with a sharp tip is one face, and
+/// it is on both sides of the tip's edge, so there `along` does not say which side is meant. The
+/// first size is then along the side the edge runs forward on: that of the face's use of the edge
+/// with [`Sense::Forward`](scx_num::frame::Sense), which has the face on the left of the edge
+/// seen from the face's front. The other side takes the second size, or lies at the angle's far
+/// end. To swap the two, swap the sizes. On a rim of such a wall `along` tells the wall from the
+/// cap as on any other edge (rows `PF9583`, `PF9605`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Chamfer {
@@ -840,7 +848,8 @@ pub enum Chamfer {
         first: Length,
         /// The setback along the other face.
         second: Length,
-        /// The face the first setback is along; one of each asked edge's two faces.
+        /// The face the first setback is along; one of each asked edge's two faces. Where one
+        /// face is both, see [`Chamfer`].
         along: FaceId,
     },
     /// The point whose feet are the rails `first` off `along` and `second` off the edge's
@@ -851,7 +860,8 @@ pub enum Chamfer {
         first: Length,
         /// The offset from the other face.
         second: Length,
-        /// The face the first offset is from; one of each asked edge's two faces.
+        /// The face the first offset is from; one of each asked edge's two faces. Where one
+        /// face is both, see [`Chamfer`].
         along: FaceId,
     },
     /// `distance` back along `along`, the chamfer at `angle` (radians) to that face.
@@ -860,7 +870,8 @@ pub enum Chamfer {
         distance: Length,
         /// The chamfer's angle to `along`, `0 < angle < π - a` for the wedge angle `a`.
         angle: f64,
-        /// The face the setback and angle are measured on.
+        /// The face the setback and angle are measured on. Where one face is on both sides of
+        /// the edge, see [`Chamfer`].
         along: FaceId,
     },
 }
@@ -1452,6 +1463,34 @@ pub enum SizeError {
         /// larger setback for unequal setbacks, the ball's radius for equal ones).
         fits: Length,
     },
+}
+
+impl SizeError {
+    /// The same refusal with the asked edge it names as `to` gives it: the edge of a body made for
+    /// the blend as the picked edge it is a piece of.
+    #[must_use]
+    pub(crate) fn on(mut self, to: &dyn Fn(EdgeId) -> EdgeId) -> Self {
+        if let Self::NoWedge { edge, .. }
+        | Self::AngleTooLarge { edge, .. }
+        | Self::Folds { edge, .. }
+        | Self::NotAlong { edge, .. }
+        | Self::LawLength { edge, .. }
+        | Self::LawNotOnEdge { edge, .. }
+        | Self::LawNotMapped { edge, .. }
+        | Self::LawNotPositive { edge, .. }
+        | Self::LawEndsApart { edge, .. }
+        | Self::LawBreaks { edge, .. }
+        | Self::LawChain { edge, .. }
+        | Self::ChamferThroughFace { edge, .. }
+        | Self::AngleNotHeld { edge, .. }
+        | Self::ConicNotStraight { edge, .. }
+        | Self::ConicFolds { edge, .. }
+        | Self::ConicNoRoom { edge, .. } = &mut self
+        {
+            *edge = to(*edge);
+        }
+        self
+    }
 }
 
 impl SizeError {
