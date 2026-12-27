@@ -228,7 +228,7 @@ use super::implicit::Implicit;
 use super::lens::{Around, Lenses, open_lens, seam_loops, seams, shallow};
 use super::march::Rule;
 use super::net::{Net, up};
-use super::pieces::{Candidates, boxes_apart};
+use super::pieces::{Candidates, Keep, boxes_apart, kept_plane};
 use super::spindle_arc::{Ask, Fold, Lost, NECK, Saddle, Seat, Side as ArcSide, Tip, Writer};
 use super::touch_end::{self, Contact as NodeContact, TouchEnd, touch_end};
 use super::traced::{
@@ -600,6 +600,16 @@ pub(crate) fn field_side(
     e: [&Extent2d; 2],
     zone: f64,
 ) -> Option<(usize, Implicit)> {
+    field_side_kept(s, e, zone, &mut None)
+}
+
+/// [`field_side`], each side's proved plane taken from `keep` and kept there: the same bits.
+pub(super) fn field_side_kept(
+    s: [&Surface; 2],
+    e: [&Extent2d; 2],
+    zone: f64,
+    keep: &mut Keep<'_>,
+) -> Option<(usize, Implicit)> {
     let [a, b] = s;
     let [ae, be] = e;
     let cost = |form: Option<Implicit>, other: &Surface, ext: &Extent2d| {
@@ -614,7 +624,7 @@ pub(crate) fn field_side(
     // has an analytic one: as the pin fits forms to a pair of NURBS patches alone
     // (`patches::algebraic`), and an analytic side's form is exact.
     let (fa, fb) = match (Implicit::of(a), Implicit::of(b)) {
-        (None, None) => (Implicit::planar(a, ae), Implicit::planar(b, be)),
+        (None, None) => (kept_plane(keep, 0, a, ae), kept_plane(keep, 1, b, be)),
         forms => forms,
     };
     match (cost(fa, b, be), cost(fb, a, ae)) {
@@ -644,7 +654,12 @@ pub(crate) fn field_side(
 /// Both are asked. A strip past a line that is told from the other side is kept however thin, as
 /// a curve may cross it alone, and so is a wide one however flat. Without a form nothing is left
 /// out.
-pub(super) fn off_rounding(s: [&Surface; 2], e: [&Extent2d; 2], tol: f64) -> [Extent2d; 2] {
+pub(super) fn off_rounding(
+    s: [&Surface; 2],
+    e: [&Extent2d; 2],
+    tol: f64,
+    keep: &mut Keep<'_>,
+) -> [Extent2d; 2] {
     let kept = [*e[0], *e[1]];
     let near = 0.125 * tol;
     // perf: two points a strip rule out all but the thinnest, before any form or field.
@@ -685,7 +700,7 @@ pub(super) fn off_rounding(s: [&Surface; 2], e: [&Extent2d; 2], tol: f64) -> [Ex
     if asked.iter().all(Vec::is_empty) {
         return kept;
     }
-    let Some((f, form)) = field_side(s, e, tol) else {
+    let Some((f, form)) = field_side_kept(s, e, tol, keep) else {
         return kept;
     };
     let side = 1 - f;
@@ -1153,6 +1168,16 @@ impl Rules for FieldRules<'_> {
         stop: &Stop,
     ) -> Result<bool, Halt<SsiError>> {
         Ok(self.crossing(bbox, budget, stop)?.is_some())
+    }
+
+    /// The edge is off the field side's face ([`FieldRules::zone_apart`]).
+    fn edge_apart(
+        &self,
+        edge: &Extent2d,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<bool, Halt<SsiError>> {
+        self.zone_apart(*edge, budget, stop).map_err(Halt::Rule)
     }
 
     /// The field over the square's own net about its middle ([`Implicit::field_about`]):
@@ -3667,6 +3692,7 @@ fn runs_from(
             placed.push(first);
         }
     }
+    reach_poles(out.fs, out.fe, out.bar.min(out.tol), &mut placed);
     if !closed {
         ends_at_poles(out.fs, out.fe, out.bar, &mut placed);
     }
@@ -4187,15 +4213,49 @@ fn pole_v(pole: &Pole, near: f64, period: Option<f64>, fe: &Extent2d) -> Option<
         .min_by(|a, b| (a - near).abs().total_cmp(&(b - near).abs()))
 }
 
+/// Widens the bound of each vertex whose foot is a pole of the field side to the foot's distance.
+/// There every `u` names one point, so the foot's `u` is only what the search fell on, and whether
+/// the chord is cut at the pole is read off the bound ([`ends_at_poles`], [`pole_on`]). A run along
+/// a net's side is bounded across that side alone, by nothing where the side is a ruling, though
+/// it ends `4e-13` past the apex: it kept a `u` a quarter turn off, and its image was then as far
+/// off as the ruling is long (row PF9329).
+///
+/// A foot is the pole where its `v` is, within the rounding of `v` itself: that has no part of
+/// where the surface stands in the world. A foot told from the pole, however near, keeps its bound
+/// and its own `u`, for a wider one would cut its ruling where it does not end. So does one whose
+/// distance, its rounding included, is past `tol`: `2^34` away the rounding of a place alone is
+/// `3e-5`, and no such place is shown to be at the pole.
+fn reach_poles(fs: &Surface, fe: &Extent2d, tol: f64, vs: &mut [Placed]) {
+    let poles = field_poles(fs);
+    if poles.is_empty() {
+        return;
+    }
+    let [_, pv] = periods(fs, fe, tol);
+    for v in vs {
+        let at_pole = |pole: &Pole| {
+            let off = v.q.y - pole.v;
+            let off = pv.map_or(off, |p| off - p * (off / p).round());
+            off.abs() <= up(gamma(16) * v.q.y.abs().max(pole.v.abs()).max(1.0))
+        };
+        if poles.iter().any(at_pole) {
+            let off = foot_off(fs, v.q, v.p);
+            if off <= tol {
+                v.err = v.err.max(off);
+            }
+        }
+    }
+}
+
 /// Gives the end vertices of an open chain that lie on a pole of the field side within their
 /// bounds the `u` of the nearest vertex off it, at the pole's `v` ([`pole_v`]; row PF8326). Every
 /// `u` is the pole's, and the foot search returns the one its rounding falls on: a section that
 /// ended on a ball's pole there turned `0.015` of a period over its last chord, `3e-5` off the
 /// ball. The residual covers the foot so given. An end is left as it is where the extent holds no
-/// copy of the pole, and where its foot is more than an eighth of a period off: that is
-/// [`seam_cut`]'s, which cuts the branch at the pole and names the node the proof reads. A vertex
-/// where the chain runs on through a pole keeps its foot's `u`: the branch is cut there, each side
-/// with its own.
+/// copy of the pole, where the pole is past its bound and only the rounding of its place, more than
+/// `bar` with its distance, would reach it (row PF9329), and where its foot is more than an eighth
+/// of a period off: that is [`seam_cut`]'s, which cuts the branch at the pole and names the node the
+/// proof reads. A vertex where the chain runs on through a pole keeps its foot's `u`: the branch is
+/// cut there, each side with its own.
 fn ends_at_poles(fs: &Surface, fe: &Extent2d, bar: f64, vs: &mut [Placed]) {
     let poles = field_poles(fs);
     if poles.is_empty() {
@@ -4203,9 +4263,10 @@ fn ends_at_poles(fs: &Surface, fe: &Extent2d, bar: f64, vs: &mut [Placed]) {
     }
     let on = |v: &Placed| {
         let rounding = gamma(16) * v.p.max_dimension().max(1.0);
-        poles
-            .iter()
-            .find(|pole| up((v.p - pole.point).length()) <= up(v.err + rounding))
+        poles.iter().find(|pole| {
+            let off = up((v.p - pole.point).length());
+            off <= v.err || off <= up(v.err + rounding) && up(off + rounding) <= bar
+        })
     };
     let [pu, pv] = periods(fs, fe, bar);
     let settle = |v: &mut Placed, u: f64| {
@@ -5016,7 +5077,7 @@ fn proved(
     // perf: the floor is read only for a proof past the tolerance's bar, whose answer it
     // decides; a run within that bar is kept whatever the floor.
     if d.mm() > out.bar {
-        let floor = super::march::rounding_floor(surfaces, extents, &pts);
+        let floor = super::march::rounding_floor(surfaces, extents, &pts, budget, stop)?;
         if d.mm() > floor {
             return Ok(Proof::Refused);
         }
@@ -5584,6 +5645,7 @@ fn branch(
             walls: None,
             read: None,
             displaced: false,
+            at_cut: false,
             stretch: None,
         },
     }))
@@ -7693,14 +7755,8 @@ fn floor_kept(ns: &Surface, c: &Chain, curve: &NurbsCurve<3>, t_sag: f64, floor:
 /// The distance from `p` to the segment from `a` to `b`, and the place along it (0 at `a`,
 /// 1 at `b`) of the nearest point.
 fn to_segment(p: Point3, a: Point3, b: Point3) -> (f64, f64) {
-    let ab = b - a;
-    let len2 = ab.dot(ab);
-    let s = if len2 > 0.0 {
-        ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    ((p - (a + ab * s)).length(), s)
+    let (foot, s) = scx_num::line::nearest_on_segment(p, a, b);
+    (p.distance(foot), s)
 }
 
 #[cfg(test)]

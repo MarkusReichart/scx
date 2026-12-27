@@ -56,12 +56,14 @@ mod lens;
 mod local;
 mod loops;
 mod march;
-mod spindle_arc;
-mod spindle_edge;
-pub(crate) use march::node_direction;
+mod mirror_rings;
+pub(crate) use march::node_branches;
 mod near;
 mod net;
 mod patch;
+mod spindle_arc;
+mod spindle_edge;
+pub(crate) use patch::lift;
 mod pieces;
 mod plane;
 mod region;
@@ -101,6 +103,7 @@ pub use zeros::{
     trace_zeros_on_rim,
 };
 
+use std::cmp::Ordering;
 use std::marker::PhantomData;
 
 use scx_curve::{Curve, Curve2};
@@ -443,18 +446,23 @@ pub fn intersect_within_under(
     let ask = |rule: Rule, budget: &mut Budget| {
         within_by([a, b], [ae, be], acc, (res, within), rule, budget, stop).map_err(Refusal::from)
     };
-    march_cert(proofs, budget, ask)
+    march_cert(
+        asked_under(proofs, [a, b], [ae, be], res, within),
+        budget,
+        ask,
+    )
 }
 
 /// Whether [`intersect`] answers the pair `a`, `b` in closed form wherever its general
 /// method does not: a ring torus and a cylinder on parallel axes off the torus's axis, or on
-/// square axes of the tube's radius (the `tube` module, research 80 `BL15s`, PF1723), or two
-/// ring tori of one size on parallel axes with level centres (the `ring_pair` module, PF2205). The
-/// form holds the whole curves, so such a pair is answered over any extents, a crease's
-/// coincident strip included; asked at the tolerances [`intersect`] reads (`res`, `within`).
-/// Decided from the surfaces, and from the extents only where a pair is the form's to its numbers'
-/// rounding at one crossing of its axes and not at the other (PF7390): any smaller extents are
-/// then answered so too.
+/// square axes of the tube's radius (the `tube` module, research 80 `BL15s`, PF1723), two ring
+/// tori of one size on parallel axes with level centres (the `ring_pair` module, PF2205), or two
+/// of one size that mirror each other and nearly touch, over extents whose whole crossing lies in
+/// the mirror plane (the `mirror_rings` module, PF8508). The form holds the whole curves, so such a pair is
+/// answered with a crease's coincident strip included; asked at the tolerances [`intersect`]
+/// reads (`res`, `within`). Decided from the surfaces, and from the extents only for the mirrored
+/// pair and where a pair is the form's to its numbers' rounding at one crossing of its axes and
+/// not at the other (PF7390): any smaller extents are then answered so too.
 #[must_use]
 pub fn in_closed_form(
     a: &Surface,
@@ -468,6 +476,7 @@ pub fn in_closed_form(
     let stored = tube::stored(a, b);
     tube::tangent(a, ae, b, be, (res.approx().mm(), stored), bar).is_some()
         || ring_pair::tangent(a, b, stored, bar)
+        || mirror_rings::takes(a, ae, b, be, res.zone().mm(), bar)
 }
 
 /// [`intersect`], and where that refuses two NURBS patches, the pin's boundary-curve step (row
@@ -690,7 +699,11 @@ pub fn intersect_crossing_under(
         )
         .map_err(Refusal::from)
     };
-    march_cert(proofs, budget, ask)
+    march_cert(
+        asked_under(proofs, [a, b], [ae, be], res, within),
+        budget,
+        ask,
+    )
 }
 
 /// [`intersect_crossing_under`], each surface's cells over its extent, their box tree, its
@@ -739,7 +752,29 @@ pub fn intersect_crossing_kept<'s>(
         )
         .map_err(Refusal::from)
     };
-    march_cert(proofs, &mut (budget, &mut kept.store), ask)
+    march_cert(
+        asked_under(proofs, [a, b], [ae, be], res, within),
+        &mut (budget, &mut kept.store),
+        ask,
+    )
+}
+
+/// The proofs the march is asked under: the caller's, and [`Proofs::Prove`] for two tori the
+/// mirrored form answers (the `mirror_rings` module, PF8508). Nothing is marched there and each
+/// span is proved, so there is no sampled arm to take and no debt to record.
+fn asked_under(
+    proofs: Proofs,
+    [a, b]: [&Surface; 2],
+    [ae, be]: [&Extent2d; 2],
+    res: Resolution,
+    within: Length,
+) -> Proofs {
+    let bar = within.mm().min(res.approx().mm());
+    if mirror_rings::takes(a, ae, b, be, res.zone().mm(), bar) {
+        Proofs::Prove
+    } else {
+        proofs
+    }
 }
 
 /// Where two parts of spindle tori meet (rows PF7135, PF7136): `a` and `b` are the nets the two
@@ -863,13 +898,17 @@ fn spindles_by(
     };
     let local =
         local::Local::of(a, ae, b, be, &[]).and_then(|l| Some((l, l.surface(a)?, l.surface(b)?)));
-    match local {
+    let mut found = match local {
         Some((l, (la, ra), (lb, rb))) => here(&la, &lb, &pair.framed(l.shift(), [ra, rb]))
             .map_err(|e| l.error(e))?
             .map(|t| l.traced(t))
             .transpose(),
         None => here(a, b, pair),
+    }?;
+    if let Some(t) = &mut found {
+        over_cuts(t, [a, b], [ae, be]);
     }
+    Ok(found)
 }
 
 /// The one fork of the decision site [`DecisionSite::MarchCert`] (rows PF3302, PF3784): `ask`
@@ -969,6 +1008,7 @@ fn moved(
         budget,
         stop,
     )?;
+    over_cuts(&mut t, [a, b], [ae, be]);
     let tangent = |b: &Branch| b.contact() == Contact::Tangent;
     if !t.branches.is_empty() && t.coincident.is_empty() && t.branches.iter().all(tangent) {
         let tol = coincident(res, acc[0], acc[1]);
@@ -977,6 +1017,27 @@ fn moved(
         }
     }
     Ok((t, owed))
+}
+
+/// Leaves each crossing of `t` that meets a cut of a closed net whose two rows are apart the claim
+/// of its distance from both surfaces ([`Withheld::Cut`], row PF9189): the curve runs on through the
+/// step, where the surfaces may have no point on the plane across it. Told once of the finished
+/// answer, whichever method traced the branch.
+fn over_cuts(t: &mut Traced, s: [&Surface; 2], e: [&Extent2d; 2]) {
+    for b in &mut t.branches {
+        let CurveBound::ToIntersection(d) = b.certificate.curve else {
+            continue;
+        };
+        let mut sides = s.into_iter().zip(e).zip(&b.pcurves);
+        if sides.any(|((s, e), p)| march::over_torn(s, e, p)) {
+            let c = &mut b.certificate;
+            c.curve = CurveBound::ToSurfaces(d);
+            c.away = None;
+            c.definitions = None;
+            c.walls = Some(WallSpans::from(Vec::new()));
+            c.at_cut = true;
+        }
+    }
 }
 
 /// [`intersect`], or [`intersect_sampled`] when `sampled`, in the pair's own frame.
@@ -1224,7 +1285,7 @@ fn moved_in(
                 }
                 if tangent
                     && let Some((t, owed)) =
-                        tangent::trace([a, b], [ae, be], acc, res, budget, stop)?
+                        tangent::trace([a, b], [ae, be], acc, res, rule.proofs(), budget, stop)?
                     && let Some(t) = held(t, budget)?
                 {
                     return Ok((t, Some(owed)));
@@ -1314,10 +1375,10 @@ fn by_arms(
         let rims: Option<Vec<Vec<AtRim>>> = (t.branches.iter())
             .map(|b| b.crosses(end.point, end.held))
             .collect();
-        let whole = rims.is_some_and(|rims| {
-            all_ends(t, &end, &rims, zone)
-                && march::by_each_arm(s, e, &end, &rims.concat(), zone, budget, stop)
-        });
+        let whole = match rims.filter(|rims| all_ends(t, &end, rims, zone)) {
+            Some(rims) => march::by_each_arm(s, e, &end, &rims.concat(), zone, budget, stop)?,
+            None => false,
+        };
         if !whole {
             return Err(SsiError::NodeArms { at: end.point });
         }
@@ -1410,6 +1471,11 @@ fn intersect_here(
     {
         return Ok(t);
     }
+    // Two ring tori that mirror each other (PF8508): cut in the mirror plane, however nearly they
+    // touch along it, where the extents are proved to hold no other crossing.
+    if let Some(t) = mirror_rings::closed(a, ae, b, be, res.zone().mm(), bar)? {
+        return Ok(t);
+    }
     let near = (res.approx().mm(), stored);
     let closed = || tube::closed(a, ae, b, be, near, bar);
     match tube::tangent(a, ae, b, be, near, bar) {
@@ -1453,10 +1519,11 @@ fn traced_here(
 ) -> Result<Traced, SsiError> {
     let tol = coincident(res, acc[0], acc[1]).mm();
     let [ca, cb] = if in_turn(a, ae, b, be, rule) {
-        let [cb, ca] = field::off_rounding([b, a], [be, ae], tol);
+        let mut kept = turned(keep.as_mut().map(|(st, ids)| (&mut **st, *ids)));
+        let [cb, ca] = field::off_rounding([b, a], [be, ae], tol, &mut kept);
         [ca, cb]
     } else {
-        field::off_rounding([a, b], [ae, be], tol)
+        field::off_rounding([a, b], [ae, be], tol, &mut keep)
     };
     if ca != *ae || cb != *be {
         let kept = keep.as_mut().map(|(st, ids)| (&mut **st, *ids));
@@ -1476,7 +1543,7 @@ fn traced_here(
 fn in_turn(a: &Surface, ae: &Extent2d, b: &Surface, be: &Extent2d, rule: Rule) -> bool {
     let nurbs = matches!((a, b), (Surface::Nurbs(_), Surface::Nurbs(_)));
     (rule.by_leaves() || nurbs || field::field_side([a, b], [ae, be], 0.0).is_none())
-        && key(b, be) < key(a, ae)
+        && before(b, be, a, ae)
 }
 
 /// [`intersect_here`] by the general method: the field path, shared rims, or the survey's
@@ -1536,7 +1603,7 @@ fn traced_over(
     let side = if rule.by_leaves() {
         None
     } else {
-        field::field_side([a, b], [ae, be], tol)
+        field::field_side_kept([a, b], [ae, be], tol, &mut keep)
     };
     // Against a sheet so small that it is a plane only within its points' rounding, the net side
     // is asked over the part of it that can come near the sheet (row PF7345, [`near`]): the plane's
@@ -1704,7 +1771,7 @@ fn traced_over(
                     && tacnode.is_some_and(|c| ends.iter().any(|t| t.point == c.star()));
             // Operands the field path took swapped into the march's order (`swap`) are marched
             // so and turned back.
-            let marched = if key(b, be) < key(a, ae) {
+            let marched = if before(b, be, a, ae) {
                 let [acc_a, acc_b] = acc;
                 let back: Vec<TouchEnd> = ends.iter().map(|t| t.swapped()).collect();
                 let keep = turned(keep);
@@ -1847,7 +1914,7 @@ fn leaves_marched(
     let seeds = survey.leaf_seeds(budget, stop)?;
     if seeds.is_empty() {
         return Ok(Traced {
-            owed: sampled_seeds(None, rule, false, found),
+            owed: sampled_seeds(None, rule, false, false, found),
             ..Traced::default()
         });
     }
@@ -1883,7 +1950,7 @@ fn leaves_marched(
         nodes: m.nodes,
         touches: m.grazed,
         coincident: Vec::new(),
-        owed: sampled_seeds(m.owed, rule, false, found),
+        owed: sampled_seeds(m.owed, rule, false, false, found),
         also: Vec::new(),
         beside: false,
         start_unheld: false,
@@ -2285,7 +2352,11 @@ fn settled_to(
         !past
     };
     ends.retain(&mut is_end);
+    // Whether a part beside a crossing was passed over with no proof (row PF7255), and the balls
+    // about crossings no seed was sought in.
+    let mut passed = false;
     let mut unread: Vec<(Point3, f64)> = Vec::new();
+    let mut own: Vec<loops::Proved> = Vec::new();
     let (mut plans, aside) = if search && rule.samples() {
         // The Sample arm (row PF4337): every pair is set aside and searched from its middles,
         // as the pin searches its leaf pairs (`find_interior_curves_from_node_pairs`) once its
@@ -2295,7 +2366,7 @@ fn settled_to(
         survey.plans_beside(budget, stop)?
     } else {
         let res = found.floor();
-        // The judge answers only yes or no; the budget or the stop running out in it ends
+        // The judge answers what stands there; the budget or the stop running out in it ends
         // the survey with that error (the answer never depends on the budget).
         let mut ended: Option<SsiError> = None;
         let planned = {
@@ -2306,7 +2377,7 @@ fn settled_to(
                     .iter()
                     .any(|o| touch_end::covered([a, b], o, at, size, res))
                 {
-                    return Judged::Node(loops::Held::Whole);
+                    return Judged::Node;
                 }
                 // The pin's torus/cylinder tacnode (#30927): a square about its contact is
                 // the contact's, a touch end the four half-branches arrive at ([`tacnode`]).
@@ -2319,7 +2390,7 @@ fn settled_to(
                             {
                                 ends.push(t);
                             }
-                            return Judged::Node(loops::Held::Whole);
+                            return Judged::Node;
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -2334,11 +2405,11 @@ fn settled_to(
                 for t in &mut *ends {
                     match t.takes([a, b], uv, space, at, size) {
                         Judged::Refused => {}
-                        Judged::Node(_) => {
+                        Judged::Node => {
                             t.owes = true;
-                            return Judged::Node(loops::Held::Whole);
+                            return Judged::Node;
                         }
-                        Judged::Halve => return Judged::Halve,
+                        more => return more,
                     }
                 }
                 match touch_end([a, b], [ae, be], at, size, res, budget, stop) {
@@ -2349,17 +2420,12 @@ fn settled_to(
                         {
                             ends.push(t);
                         }
-                        // A smooth node holds its reach alone (row PF7767); a corner of both
-                        // nets has its own arms, and holds the pair.
-                        let held = if touch_end::arms([a, b], &t).is_empty() {
-                            loops::Held::node(&t, pair, tol)
+                        // A crease corner of both nets has arms of its own.
+                        if touch_end::arms([a, b], &t).is_empty() {
+                            Judged::About(Box::new(t))
                         } else {
-                            loops::Held::Whole
-                        };
-                        if let loops::Held::Ball(at, r) = held {
-                            unread.push((at, r));
+                            Judged::Node
                         }
-                        Judged::Node(held)
                     }
                     // A refusal beside a corner end the survey has not met yet: that corner,
                     // found from the knots, proved and kept as the node is when the survey
@@ -2373,7 +2439,7 @@ fn settled_to(
                             {
                                 ends.push(t);
                             }
-                            Judged::Node(loops::Held::Whole)
+                            Judged::Node
                         }
                         None => Judged::Refused,
                     },
@@ -2392,7 +2458,21 @@ fn settled_to(
             Some(e) => return Err(e),
             None => {}
         }
-        (planned?, Vec::new())
+        let (plans, beside) = planned?;
+        unread = beside.unread;
+        own = beside.proved;
+        // A part passed over with no proof is owed by an ask under Sample
+        // (`Owed::InteriorStart`, `sampled_seeds`); Prove says it is undecided.
+        if let Some(p) = beside.passed {
+            if !rule.owes_passed() {
+                return Err(SsiError::Unresolved {
+                    at: p.at,
+                    size: p.size,
+                });
+            }
+            passed = true;
+        }
+        (plans, Vec::new())
     };
     // The pin's order again: its start points on the faces' own sides
     // (`find_boundary_start_points_under`) are traced before any pair is searched from its
@@ -2489,7 +2569,8 @@ fn settled_to(
     // `search` sets pairs aside under the proved seeding only, so at most one list is filled.
     let inner_pairs: Vec<PiecePair> =
         if loops::Seeding::of(rule) == loops::Seeding::Sampled && !search {
-            plans.iter().map(|p| p.pair).collect()
+            // Those beside a crossing too: a loop there surrounds no node.
+            plans.iter().chain(&about).map(|p| p.pair).collect()
         } else {
             Vec::new()
         };
@@ -2516,7 +2597,7 @@ fn settled_to(
         return Ok((
             Traced {
                 touches,
-                owed: sampled_seeds(None, rule, search, found),
+                owed: sampled_seeds(None, rule, search, passed, found),
                 ..Traced::default()
             },
             searched,
@@ -2558,6 +2639,7 @@ fn settled_to(
             swap,
             traced_by,
             from,
+            &unread,
             keep,
             budget,
             stop,
@@ -2659,7 +2741,6 @@ fn settled_to(
             held: &lacking.held,
             within: &lacking.within,
             lost: &on_arms,
-            unread: &unread,
         };
         (m, walked) = marched(&lacking.seeds, &further, Some(from), true, budget)?;
         seeds.append(&mut lacking.seeds);
@@ -2685,6 +2766,12 @@ fn settled_to(
         let Some((point, uv)) = interior::start([a, b], [ae, be], pair, tol) else {
             continue;
         };
+        // In a crossing's own ball it is on one of the four arms, which are asked for by their
+        // places (`arms_held`, `Marched::arms_at`): beside the crossing it may stand off the curve by
+        // more than the resolution, and a march from it loses the branch it was on.
+        if own.iter().any(|b| b.holds(point, uv)) {
+            continue;
+        }
         match rim_curves::on_branch(point, &m.branches, tol, budget, stop) {
             Ok(false) => {}
             // The pin's point on a curve already found.
@@ -2753,7 +2840,7 @@ fn settled_to(
     if passed_beside {
         m.owe_found_end();
     }
-    m.settle_arms(&states)?;
+    m.settle_arms(&states, rule)?;
     // A thin lens's touch inside a traced loop: the loop left the pair whose proof bounds
     // the lens's depth, so it is answered as traced (module docs of `loops`).
     let mut touches: Vec<Touch> = touches
@@ -2793,7 +2880,7 @@ fn settled_to(
     let mut traced = m.traced(touches, None);
     // Each site its own debt, beside the march's.
     let sites = [
-        sampled_seeds(None, rule, search, found),
+        sampled_seeds(None, rule, search, passed, found),
         (!sampled_nodes.is_empty()).then_some(Owed::SampledNode),
         missed.map(|_| Owed::NodeNotCrossing),
     ];
@@ -2836,16 +2923,18 @@ fn arms_held(
 type Known<'k> = dyn FnMut(Point3, [Point2; 2], &mut Budget, &Stop) -> Result<bool, rims::Cut> + 'k;
 
 /// What an answer [`settled`] marches owes: the march's own debt, and `Owed::InteriorStart`
-/// where its pairs were seeded by the sampled arm ([`loops::Seeding::Sampled`], row PF3757),
-/// the lesser kind where both are owed (one record per answer, for determinism).
+/// where its pairs were seeded by the sampled arm ([`loops::Seeding::Sampled`], row PF3757) or
+/// a part beside a crossing was `passed` over with no proof ([`loops::Passed`], row PF7255), the
+/// lesser kind where both are owed (one record per answer, for determinism).
 fn sampled_seeds(
     marched: Option<Owed>,
     rule: Rule,
     search: bool,
+    passed: bool,
     found: &Candidates<'_>,
 ) -> Option<Owed> {
-    let seeded =
-        (!search && rule.samples() && !found.pairs().is_empty()).then_some(Owed::InteriorStart);
+    let seeded = !search && rule.samples() && !found.pairs().is_empty();
+    let seeded = (seeded || passed).then_some(Owed::InteriorStart);
     match (marched, seeded) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -2900,7 +2989,7 @@ fn searched(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Option<(Traced, Owed)>, SsiError> {
-    let swap = key(b, be) < key(a, ae);
+    let swap = before(b, be, a, ae);
     let (a, ae, b, be, acc) = if swap {
         (b, be, a, ae, [acc[1], acc[0]])
     } else {
@@ -2958,6 +3047,16 @@ fn searched(
                 .map_or(Owed::InteriorStart, |o| o.min(Owed::InteriorStart));
             (t, owed)
         })),
+    }
+}
+
+/// Whether `a` over `ae` comes before `b` over `be` by [`key`]. The extents alone tell it unless
+/// they are the same, so the surfaces are read only then.
+fn before(a: &Surface, ae: &Extent2d, b: &Surface, be: &Extent2d) -> bool {
+    let bits = |e: &Extent2d| [e.x_min(), e.x_max(), e.y_min(), e.y_max()].map(f64::to_bits);
+    match bits(ae).cmp(&bits(be)) {
+        Ordering::Equal => key(a, ae) < key(b, be),
+        order => order == Ordering::Less,
     }
 }
 
