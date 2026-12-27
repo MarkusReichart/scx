@@ -806,6 +806,42 @@ fn horn_pole_needs_a_meridian_descent() -> Result<(), Error> {
     for z in [-1., 1.] {
         assert!(round_support(&horn, Point3::new(0., 0., z)));
     }
+    let origin = Point3::new(1., 4., 3.);
+    let frame = Frame::from_axes(origin, -Axis::X, Axis::Y).map_err(|_| Error::Invalid)?;
+    let horn = Surface::Torus(Torus::horn(frame, r, Sense::Reversed).map_err(|_| Error::Invalid)?);
+    assert!(!round_support(&horn, Point3::new(0., 4., 7.)));
+    assert!(round_support(&horn, Point3::new(1., 4_f64.next_down(), 3.)));
+    Ok(())
+}
+
+#[test]
+fn a_skew_torus_can_keep_a_closer_point_opposite_the_projected_foot() -> Result<(), Error> {
+    use scx_num::{extent2d::Extent2d, frame::Sense, vector2d::Point2};
+    use scx_surface::{Inversion, Surface, Torus};
+    let major = 1_099_511_627_776.; // 2^40
+    let tilt = 8. * f64::EPSILON;
+    let x = Axis::new(1., 0., tilt);
+    assert_eq!(x.length_squared(), 1.);
+    let frame = Frame::from_axes(Point3::ORIGIN, x, Axis::Z).map_err(|_| Error::Invalid)?;
+    let r = Length::from_mm(major);
+    let lower = Extent2d::from_bounds(-0.5, 0.5, 0.5, 1.).ok_or(Error::Invalid)?;
+    let p = Point3::new(major, 0., major * tilt / 4.);
+    for torus in [
+        Torus::horn(frame, r, Sense::Forward),
+        Torus::new(frame, r, Length::from_mm(major / 2.), Sense::Forward),
+    ] {
+        let t = torus.map_err(|_| Error::Invalid)?;
+        // The query has positive axial height, so the projected foot
+        // lies above the retained half. Both equators are at least
+        // one minor radius away in the xy plane. But the skew lifts
+        // the bottom of this meridian strictly closer than either rim.
+        assert!(matches!(t.invert(p, Some(&lower)), Inversion::Outside(_)));
+        let d = t.point(Point2::new(0., 0.75)).distance(p);
+        assert!(d < t.minor().mm());
+        let gap = support::torus(&t, p, &mut Budget::new(1), &Stop::new())?;
+        assert!(gap.is_finite() && gap.mig() <= d);
+        assert!(!round_support(&Surface::Torus(t), p));
+    }
     Ok(())
 }
 

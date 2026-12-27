@@ -81,9 +81,12 @@ connected set of global minima. If a tied minimum survives inside the
 trim, the set crosses the rim on its way to the removed projection.
 The snapshot checks each sphere and cone's trim curves against its poles
 in full face order. An inconclusive check disables this argument for that
-face alone. For a horn torus, the argument applies only when the query
-point has nonzero axial height relative to the pole. Projections in the
-coincidence band do not qualify.
+face alone. For a ring or horn torus this argument requires the stored
+axes to be a signed permutation of the coordinate axes. On a horn the
+query point must also have nonzero axial height relative to the pole.
+For other torus frames a competing face can still be excluded by the
+whole-torus distance bound. Projections in the coincidence band do not
+qualify for the exterior projection argument.
 
 This relies on `scx-bodyq` comparing vertices and searching the trimmed
 edges, including secondary minima on conic arcs. `scx-brep` rejects a

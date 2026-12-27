@@ -70,21 +70,15 @@ fn round_support(surface: &scx_surface::Surface, p: Point3) -> bool {
     use scx_surface::Surface;
     match surface {
         Surface::Cylinder(_) | Surface::Sphere(_) | Surface::Cone(_) => true,
-        // Away from a horn's collapsed parallel the ring argument
-        // still applies. At the pole, every meridian has tangent
-        // parallel to the axis. Nonzero axial height gives a strict
-        // descent direction there. A pole on a trim was searched as
-        // part of the rim. Keep equatorial queries on the fallback.
-        Surface::Torus(t) => {
-            t.major().mm() > t.minor().mm()
-                || (t.pole().is_some()
-                    && !scx_num::predicates::dot_sign(
-                        t.frame().origin(),
-                        p,
-                        t.frame().z().as_vec(),
-                    )
-                    .is_eq())
-        }
+        // A stored skew or stretch can move the meridian minimum
+        // across the trim. Require signed coordinate axes here and
+        // leave other frames to the whole-torus distance bound.
+        // At a horn pole every meridian tangent is axial, so nonzero
+        // height gives a descent direction. A pole on the rim was
+        // already searched. Keep equatorial queries on the fallback.
+        Surface::Torus(t) => t.frame().signed_axis_offsets(p).is_some_and(|d| {
+            t.major().mm() > t.minor().mm() || (t.pole().is_some() && d.z.mig() > 0.)
+        }),
         _ => false,
     }
 }
