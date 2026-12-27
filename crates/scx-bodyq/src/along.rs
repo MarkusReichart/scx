@@ -1118,16 +1118,24 @@ pub(crate) fn jumps<T: Num>(f: &[Field; 2], p: Vec3<T>, dp: Vec3<T>) -> Option<[
     Some([ka - kb, ka1 - kb1, ka2 - kb2])
 }
 
-/// How far [`angle_of`] moves its bracket out: the inverse functions' and the square root's
-/// rounding, a few ulps of an angle up to pi, with a wide margin.
+/// How far [`angle_of`] moves its bracket out: the inverse functions' rounding, an ulp or two
+/// of an angle up to pi, with a wide margin.
 const PAD: f64 = 1e-14;
 
 /// The angle bracket from the ranges of `D` and `S` ([`chord`]): each read through its
 /// inverse, intersected, and moved out by the inverse functions' rounding.
+///
+/// The half chords are enclosed before the inverses read them: near 1 an arcsine or arccosine
+/// turns one rounding of its argument into about 1e-8 of angle, far past [`PAD`]. The reading
+/// from the other range is the well conditioned one there, and the intersection keeps it.
 pub(crate) fn angle_of(d: Ivl, s: Ivl) -> Ivl {
-    let half = |x: f64| (0.25 * x).clamp(0.0, 1.0).sqrt();
-    let (a_lo, a_hi) = (2.0 * fmath::asin(half(d.lo)), 2.0 * fmath::asin(half(d.hi)));
-    let (b_lo, b_hi) = (2.0 * fmath::acos(half(s.hi)), 2.0 * fmath::acos(half(s.lo)));
+    let half = |q: Ivl| {
+        let root = q.sqrt();
+        [root.lo, root.hi].map(|x| (0.5 * x).clamp(0.0, 1.0))
+    };
+    let ([d_lo, d_hi], [s_lo, s_hi]) = (half(d), half(s));
+    let (a_lo, a_hi) = (2.0 * fmath::asin(d_lo), 2.0 * fmath::asin(d_hi));
+    let (b_lo, b_hi) = (2.0 * fmath::acos(s_hi), 2.0 * fmath::acos(s_lo));
     let (lo, hi) = (a_lo.max(b_lo), a_hi.min(b_hi));
     // the two readings meet unless rounding put them apart: then take both
     let (lo, hi) = if lo <= hi {
@@ -1135,7 +1143,9 @@ pub(crate) fn angle_of(d: Ivl, s: Ivl) -> Ivl {
     } else {
         (a_lo.min(b_lo), a_hi.max(b_hi))
     };
-    Ivl::new((lo - PAD).max(0.0), (hi + PAD).min(core::f64::consts::PI))
+    // the double nearest pi is below it
+    let most = core::f64::consts::PI.next_up();
+    Ivl::new((lo - PAD).max(0.0), (hi + PAD).min(most))
 }
 
 /// The thresholds `(2 sin(theta / 2))^2` and `(2 cos(theta / 2))^2` an angle `theta` sets on
@@ -1186,6 +1196,13 @@ pub(crate) enum Proof {
 /// a third of their cost on edges whose angle is the one asked all along.
 const PROBE: u8 = 1;
 
+/// The width, relative to the whole edge, below which a piece whose middle holds is split no
+/// further once the claim is undecided somewhere (row `PF8521`). Splitting on can only find a
+/// witness; beside a pole, whose normal falls off with the distance to it, the middles hold
+/// where no enclosure does, and each piece there would be split to the floor of the
+/// arithmetic.
+const SETTLED: f64 = 1.0 / 4096.0;
+
 /// Runs the claim over `pieces`, depth first and left to right: a piece whose enclosure
 /// decides is done; otherwise its middle is bracketed, and a failing bracket ends the proof
 /// with a witness, and a holding one splits the piece in two. A straddling one marks the place
@@ -1198,6 +1215,10 @@ const PROBE: u8 = 1;
 /// the point's rounding) is split down to adjacent floats, one piece per float, and the
 /// proof never ends (PF2390). Each enclosure and each bracket charges one unit to
 /// `budget`.
+///
+/// At the first piece narrower than [`SETTLED`] the edge's two ends are read, two units: one
+/// with no reading at all (a pole) is in no piece that could decide, so the claim is undecided
+/// there, and such pieces are split no further.
 ///
 /// The ranking among undecided places is by the bracket's upper end, then by parameter, so
 /// the same edge gives the same place.
@@ -1223,6 +1244,12 @@ pub(crate) fn prove(
             *open = Some((t, b));
         }
     };
+    let ends = pieces
+        .first()
+        .zip(pieces.last())
+        .map(|(&(lo, _), &(_, hi))| [lo, hi]);
+    let narrow = ends.map_or(0.0, |[lo, hi]| SETTLED * (hi - lo));
+    let mut ends_unread = ends;
     while let Some((lo, hi, probe)) = stack.pop() {
         stop.check()?;
         budget.charge(1)?;
@@ -1230,10 +1257,22 @@ pub(crate) fn prove(
             hull = Some(hull.map_or(r, |h| h.hull(r)));
             continue;
         }
+        let settled = hi - lo < narrow;
+        if settled && let Some(ends) = ends_unread.take() {
+            for t in ends {
+                budget.charge(1)?;
+                if let AtPoint::Open(b) = at_point(t)
+                    && b.hi == f64::INFINITY
+                {
+                    note(t, b, &mut open);
+                }
+            }
+        }
         let m = 0.5 * (lo + hi);
         budget.charge(1)?;
         let verdict = at_point(m);
-        let splits = !resolved(lo, hi);
+        let floor = resolved(lo, hi);
+        let splits = !(floor || settled && open.is_some());
         // The halves' probe depth, or `None` where they are not searched: a straddle starts
         // (or deepens) a probe, a hold keeps the piece's own, past the depth a probe stops.
         let below = match (&verdict, probe) {
@@ -1245,7 +1284,7 @@ pub(crate) fn prove(
         match verdict {
             AtPoint::Fails(b) => return Ok(Proof::Fails(m, b)),
             AtPoint::Open(b) => note(m, b, &mut open),
-            AtPoint::Holds if !splits && probe.is_none() => note(m, Ivl::whole(), &mut open),
+            AtPoint::Holds if floor && probe.is_none() => note(m, Ivl::whole(), &mut open),
             AtPoint::Holds => {}
         }
         if let (true, Some(depth)) = (splits, below) {
@@ -1256,7 +1295,8 @@ pub(crate) fn prove(
     Ok(match (open, hull) {
         (Some((t, b)), _) => Proof::Open(t, b),
         (None, Some(h)) => Proof::Holds(h),
-        (None, None) => Proof::Holds(Ivl::from(0.0)),
+        // no piece, nothing proved
+        (None, None) => Proof::Open(0.0, Ivl::whole()),
     })
 }
 
@@ -1839,6 +1879,32 @@ mod tests {
         let b = field.bends(foot, n, w).unwrap();
         let width = b.iter().map(|x| x.hi - x.lo).fold(0.0, f64::max);
         (b.map(Ivl::mid), width)
+    }
+
+    /// Where one inverse is steep the bracket still holds the angle: `2 asin(sqrt(x) / 2)` at
+    /// `D = x`, `S = 4 - x`, and pi less that with the two swapped. For these `x` the arcsine
+    /// is `sqrt(x)` to 1e-20, and `4 - x` is exact.
+    #[test]
+    fn an_angle_s_bracket_holds_it_beside_nothing_and_beside_a_half_turn() {
+        use core::f64::consts::PI;
+        for k in 1..400_u32 {
+            let x = f64::from(k) / 2_251_799_813_685_248.0; // 2^51
+            let (small, rest) = (x.sqrt(), 4.0 - x);
+            // ranges with the angle at one end
+            let to = angle_of(Ivl::new(0.0, rest), Ivl::new(x, 4.0));
+            assert!(to.hi >= PI - small, "{k}: {to:?}");
+            let from = angle_of(Ivl::new(x, 4.0), Ivl::new(0.0, rest));
+            assert!(from.lo <= small, "{k}: {from:?}");
+            // the angle alone
+            let (x, rest) = (Ivl::from(x), Ivl::from(rest));
+            for (b, want) in [(angle_of(rest, x), PI - small), (angle_of(x, rest), small)] {
+                assert!(b.lo <= want && want <= b.hi, "{k}: {b:?} for {want}");
+                assert!(b.hi - b.lo < 3e-14, "{k}: {b:?}");
+            }
+        }
+        let (zero, four) = (Ivl::from(0.0), Ivl::from(4.0));
+        assert!(angle_of(four, zero).hi > PI);
+        assert!(angle_of(zero, four).lo <= 0.0);
     }
 
     fn close(got: f64, want: f64) {

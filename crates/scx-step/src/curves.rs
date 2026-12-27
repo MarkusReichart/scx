@@ -1,0 +1,934 @@
+// Written for solidcorex. Apache-2.0.
+//! The curves and points a part's shape lists beside its bodies or without any: the sets of the
+//! wireframe representations (ISO 10303-42 and the AP203, AP214 and AP242 `..._WIREFRAME_...`
+//! representations) and of any other shape representation.
+//!
+//! The read lists each set with its part and its placement ([`PlacedCurves`]), and with the
+//! units it is read in ([`ImportedCurves`]). [`import`](crate::import) makes each set once
+//! ([`CurveSet`]): every curve as the bounded pieces it is, every point, with its name and
+//! colour, in the set's own frame. What of a set is not made is in [`CurveSet::left_out`].
+//!
+//! No export writes free curves: a caller that writes the bodies of an import again has to say
+//! that the sets of [`Import::curves`](crate::Import::curves) are left out.
+//!
+//! A set of construction geometry is an item of that
+//! ([`ProductTree::construction`](crate::ProductTree::construction)) and not listed here. A
+//! curve a representation lists by itself is a set of that curve; an edge or a loop listed so is
+//! not read, and the report names it.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+use scx_brep::op::Cx;
+use scx_num::budget::Budget;
+use scx_num::hash::FixedState;
+use scx_num::vector3d::Point3;
+use scx_p21::error::{Counted, EntityCause, Limit};
+use scx_p21::part42::geom::Curve as FileCurve;
+use scx_p21::part42::read::Reader;
+use scx_p21::product::{ItemKind, ProductStructure};
+use scx_p21::{Exchange, P21Error, Param};
+
+pub use crate::geom::bounded::CurvePiece;
+use crate::geom::bounded::{self, Drawn, Feet, Written};
+use crate::presentation::{Style, curve_styles};
+use crate::products::World;
+use crate::skeleton::{boolean, get, reference, refs, wrong};
+use crate::units::{Resolved, Uncertainty};
+use crate::unused::CURVES;
+use crate::{BuildError, ImportWarning};
+
+/// The most sets listed, of all parts together: parts may share a representation. Past it the
+/// rest are left out ([`ImportWarning::CurveSetsLeftOut`]).
+pub const MAX_CURVE_SETS: usize = 100_000;
+
+/// The most curves, points and pieces of curves followed in all sets together: sets may share
+/// what they hold. A spline or polyline counts once more for each 4 of its control points each
+/// time it is made, as many short curves may lie on one long one, and a long name likewise. Past
+/// it the rest are left out ([`ImportWarning::CurvesLeftOut`]).
+pub const MAX_CURVES: usize = 1_000_000;
+
+/// How deep a composite curve's segments are followed into composite curves.
+const MAX_DEPTH: usize = 16;
+
+/// What a composite curve past [`MAX_DEPTH`] is refused as needing.
+const DEEP: &str = "a curve of fewer composite curves in one another";
+
+/// How far (mm) an end of a curve may be from it where the file states no greater uncertainty.
+const NEAR: f64 = 1e-3;
+
+/// What a set of curves is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CurveSetKind {
+    /// `GEOMETRIC_CURVE_SET`: curves and points.
+    CurveSet,
+    /// `GEOMETRIC_SET`: the same, and surfaces, which are not read.
+    Set,
+    /// `EDGE_BASED_WIREFRAME_MODEL`: the edges of a wireframe.
+    Edges,
+    /// `SHELL_BASED_WIREFRAME_MODEL`: loops of edges, and lone vertices.
+    Shells,
+    /// A curve listed by itself, in no set: the set is the curve.
+    Curve,
+}
+
+/// The kinds of [`CURVES`] that are topology, or of a surface's or a drawing's parameters: they
+/// are no curves of a part by themselves.
+const NOT_LISTED: [&str; 12] = [
+    "BOUNDED_PCURVE",
+    "EDGE",
+    "EDGE_CURVE",
+    "EDGE_LOOP",
+    "OFFSET_CURVE_2D",
+    "OPEN_PATH",
+    "ORIENTED_EDGE",
+    "ORIENTED_PATH",
+    "PATH",
+    "PCURVE",
+    "SEAM_EDGE",
+    "SUBEDGE",
+];
+
+impl CurveSetKind {
+    /// The kind of the entity type `name`, if it is a set of curves or a curve.
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        match name {
+            "GEOMETRIC_CURVE_SET" => Some(Self::CurveSet),
+            "GEOMETRIC_SET" => Some(Self::Set),
+            "EDGE_BASED_WIREFRAME_MODEL" => Some(Self::Edges),
+            "SHELL_BASED_WIREFRAME_MODEL" => Some(Self::Shells),
+            _ => (CURVES.contains(&name) && !NOT_LISTED.contains(&name)).then_some(Self::Curve),
+        }
+    }
+
+    /// The kind of an item of a representation, if it is a set of curves or a curve.
+    pub(crate) fn of_item(kind: &ItemKind) -> Option<Self> {
+        match kind {
+            ItemKind::Other(name) => Self::of(name),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a representation of `ps` that is no construction geometry lists a set of curves.
+pub(crate) fn any(ps: &ProductStructure) -> bool {
+    let reps = ps.representations.iter().enumerate();
+    reps.filter(|(r, _)| ps.construction.binary_search(r).is_err())
+        .any(|(_, r)| {
+            r.items
+                .iter()
+                .any(|i| CurveSetKind::of_item(&i.kind).is_some())
+        })
+}
+
+/// A use of a set of curves in a part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedCurves {
+    /// The set (entity id): one of [`Imported::curves`](crate::Imported::curves), or skipped.
+    pub entity: u64,
+    /// The part (index into [`ProductTree::parts`](crate::ProductTree::parts)); `None` where
+    /// the file gives its representation to no part.
+    pub part: Option<usize>,
+    /// The representation that lists it here (entity id).
+    pub representation: u64,
+    /// Whether a shape the file marks an alternative of the part's lists it
+    /// ([`PartShape::alternative`](crate::products::PartShape::alternative)). A set the main shape
+    /// lists too is here twice.
+    pub alternative: bool,
+    /// The mapped items it is reached through, outermost first (entity ids).
+    pub mapped_by: Vec<u64>,
+    /// Where it is in the part's own frame;
+    /// [`ProductTree::curves_of`](crate::ProductTree::curves_of) gives it in the world.
+    pub placement: World,
+}
+
+/// A set of curves of the file: what [`CurveSet`] is made from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedCurves {
+    /// The set (entity id).
+    pub entity: u64,
+    /// Its name.
+    pub name: String,
+    /// What it is.
+    pub kind: CurveSetKind,
+    /// The representation whose units it is read in: the first that lists it, one whose units
+    /// read before the others.
+    pub representation: u64,
+    /// The units and uncertainty of that representation's context.
+    pub context: Resolved,
+    /// Whether that context is of two dimensions: a drawing in the plane, which lies at z = 0.
+    pub plane: bool,
+}
+
+/// The curves and points of a set, in millimetres in the set's own frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurveSet {
+    /// The set (entity id).
+    pub entity: u64,
+    /// Its name.
+    pub name: String,
+    /// What it is.
+    pub kind: CurveSetKind,
+    /// The colour the file gives the set, if it gives one.
+    pub style: Option<Style>,
+    /// Its curves, in the file's order, each once.
+    pub curves: Vec<FreeCurve>,
+    /// Its points, in the file's order, each once.
+    pub points: Vec<FreePoint>,
+    /// What of it was not made, each with its reason.
+    pub left_out: Vec<(u64, BuildError)>,
+}
+
+/// A curve of a set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FreeCurve {
+    /// The curve, or the edge or loop it is the curve of (entity id).
+    pub entity: u64,
+    /// Its name.
+    pub name: String,
+    /// Its colour: its own, else the set's.
+    pub style: Option<Style>,
+    /// Its pieces, in the order the curve runs: one for most curves, more for a composite curve
+    /// and for a piece of a closed spline that passes the spline's start. Whether the segments of
+    /// a composite curve meet is as the file has it: a gap is not looked for.
+    pub pieces: Arc<[CurvePiece]>,
+}
+
+/// A point of a set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FreePoint {
+    /// The point, or the vertex it is the point of (entity id).
+    pub entity: u64,
+    /// Its name.
+    pub name: String,
+    /// Its colour: its own, else the set's.
+    pub style: Option<Style>,
+    /// Where it is.
+    pub point: Point3,
+}
+
+/// Whether everything in the set `id` is of a kind that is read: a `GEOMETRIC_SET` may hold
+/// surfaces.
+pub(crate) fn is_all_read(ex: &Exchange, id: u64) -> bool {
+    let kind = ex.get(id).and_then(|e| CurveSetKind::of(e.name()));
+    kind != Some(CurveSetKind::Set)
+        || ex
+            .get(id)
+            .and_then(|e| refs(id, e.params(), 1).ok())
+            .is_some_and(|items| items.iter().all(|i| is_curve(ex, *i) || is_point(ex, *i)))
+}
+
+/// The name of the item `id`: of a complex instance, the one its `REPRESENTATION_ITEM` gives.
+pub(crate) fn name(ex: &Exchange, id: u64) -> String {
+    let e = ex.get(id);
+    let p = e.map(|e| {
+        e.record("REPRESENTATION_ITEM")
+            .unwrap_or_else(|| e.params())
+    });
+    let name = p.and_then(<[Param]>::first).and_then(Param::as_str);
+    name.unwrap_or_default().to_owned()
+}
+
+fn is_curve(ex: &Exchange, id: u64) -> bool {
+    ex.get(id).is_some_and(|e| CURVES.iter().any(|c| e.has(c)))
+}
+
+fn is_point(ex: &Exchange, id: u64) -> bool {
+    ex.get(id).is_some_and(|e| e.name() == "CARTESIAN_POINT")
+}
+
+/// The letters of a name that count as one curve.
+const LETTERS: usize = 256;
+
+/// What a curve of `points` control points counts beside itself: all of them are made anew for
+/// each curve that lies on it.
+const fn weight(points: usize) -> usize {
+    points / 4
+}
+
+/// Why something is not made: a fault of its own, or the end of all of them.
+enum Fault {
+    Of(BuildError),
+    /// [`MAX_DEPTH`] is met on the way here: the same curve may be made on another way.
+    Deep(BuildError),
+    /// [`MAX_CURVES`] is met.
+    Full,
+}
+
+impl From<BuildError> for Fault {
+    fn from(e: BuildError) -> Self {
+        Self::Of(e)
+    }
+}
+
+impl From<P21Error> for Fault {
+    fn from(e: P21Error) -> Self {
+        Self::Of(BuildError::Malformed(Box::new(e)))
+    }
+}
+
+type Made<T> = Result<T, Fault>;
+
+/// Makes the sets `sets` of `ex`, each once. One the caller's stop ends is left out whole.
+pub(crate) fn make(
+    ex: &Exchange,
+    sets: &[ImportedCurves],
+    cx: &mut Cx<'_>,
+) -> (Vec<CurveSet>, Option<ImportWarning>) {
+    if sets.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut work = Work {
+        ex,
+        styles: curve_styles(ex),
+        readers: BTreeMap::new(),
+        followed: 0,
+        budget: None,
+    };
+    let mut out = Vec::with_capacity(sets.len());
+    for set in sets {
+        match work.set(set, cx) {
+            (made, false) => out.push(made),
+            (made, true) => {
+                out.push(made);
+                return (
+                    out,
+                    Some(ImportWarning::CurvesLeftOut { limit: MAX_CURVES }),
+                );
+            }
+        }
+    }
+    (out, None)
+}
+
+/// What the curves of a context are read by: the bits of its units and of its uncertainty, and
+/// whether it is of the plane.
+type Key = ([u64; 3], bool);
+
+/// The pieces of each curve and edge made in one context's units.
+type Pieces = BTreeMap<u64, Result<Shared, BuildError>>;
+
+/// The pieces of one curve, and what of each the file writes: made once, however often it is used.
+#[derive(Clone)]
+struct Shared {
+    pieces: Arc<[CurvePiece]>,
+    written: Arc<[Written]>,
+}
+
+impl From<Vec<Drawn>> for Shared {
+    fn from(of: Vec<Drawn>) -> Self {
+        let (pieces, written): (Vec<_>, Vec<_>) =
+            of.into_iter().map(|d| (d.piece, d.written)).unzip();
+        Self {
+            pieces: pieces.into(),
+            written: written.into(),
+        }
+    }
+}
+
+impl Shared {
+    fn each(&self) -> impl DoubleEndedIterator<Item = Drawn> {
+        let written = self.written.iter().copied();
+        let of = self.pieces.iter().cloned().zip(written);
+        of.map(|(piece, written)| Drawn { piece, written })
+    }
+}
+
+/// The reader of one context.
+struct Source<'a> {
+    reader: Reader<'a>,
+    plane: bool,
+}
+
+impl Source<'_> {
+    fn point(&self, id: u64) -> Result<[f64; 3], P21Error> {
+        if self.plane {
+            self.reader.plane_point(id)
+        } else {
+            self.reader.point(id)
+        }
+    }
+
+    fn curve(&mut self, id: u64) -> Result<Arc<FileCurve>, P21Error> {
+        if self.plane {
+            self.reader.plane_curve(id)
+        } else {
+            self.reader.curve(id)
+        }
+    }
+}
+
+struct Work<'a> {
+    ex: &'a Exchange,
+    styles: BTreeMap<u64, Style>,
+    readers: BTreeMap<Key, (Source<'a>, Pieces)>,
+    followed: usize,
+    /// What the ends of all the curves are found on. `None`: each on the limit of the settings.
+    budget: Option<Budget>,
+}
+
+/// One thing a set holds.
+enum Held {
+    /// A curve.
+    Curve(u64),
+    /// An `EDGE_CURVE` or a `SUBEDGE`.
+    Edge(u64),
+    /// A `POLY_LOOP`.
+    Polygon(u64),
+    /// A point: the point or the vertex, and the point.
+    Point(u64, u64),
+    /// Something that is not read.
+    Other(u64, P21Error),
+}
+
+impl<'a> Work<'a> {
+    /// Counts `n` more things followed.
+    fn follow(&mut self, n: usize) -> Made<()> {
+        self.followed = self.followed.saturating_add(n);
+        if self.followed > MAX_CURVES {
+            return Err(Fault::Full);
+        }
+        Ok(())
+    }
+
+    /// The references of the list at `index` of `#id`.
+    fn list(&mut self, id: u64, name: &'static str, index: usize) -> Made<Vec<u64>> {
+        let e = get(self.ex, id)?;
+        let p = e.record(name).ok_or_else(|| wrong(e, id, name))?;
+        // Before it is read: one that fails at its end is gone through each time it is named.
+        let len = p.get(index).and_then(Param::as_list).map_or(0, <[_]>::len);
+        self.follow(len)?;
+        Ok(refs(id, p, index)?)
+    }
+
+    /// The set `set`, and whether [`MAX_CURVES`] ended it.
+    fn set(&mut self, set: &ImportedCurves, cx: &mut Cx<'_>) -> (CurveSet, bool) {
+        let mut out = CurveSet {
+            entity: set.entity,
+            name: set.name.clone(),
+            kind: set.kind,
+            style: self.styles.get(&set.entity).cloned(),
+            curves: Vec::new(),
+            points: Vec::new(),
+            left_out: Vec::new(),
+        };
+        if cx.stop.is_set() {
+            out.left_out.push((set.entity, BuildError::Cancelled));
+            return (out, false);
+        }
+        let (units, near) = (set.context.units, near(&set.context));
+        let key = ([units.len, units.ang, near].map(f64::to_bits), set.plane);
+        let (mut reader, mut pieces) = self.readers.remove(&key).unwrap_or_else(|| {
+            let source = Source {
+                reader: Reader::new(self.ex, units),
+                plane: set.plane,
+            };
+            (source, Pieces::new())
+        });
+        let mut full = false;
+        let mut held = Vec::new();
+        match self.held(set, &mut held) {
+            Ok(()) => {}
+            Err(Fault::Full) => full = true,
+            Err(Fault::Of(e) | Fault::Deep(e)) => out.left_out.push((set.entity, e)),
+        }
+        let mut seen = BTreeSet::new();
+        for h in held {
+            let id = match h {
+                Held::Curve(id)
+                | Held::Edge(id)
+                | Held::Polygon(id)
+                | Held::Point(id, _)
+                | Held::Other(id, _) => id,
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            let name = name(self.ex, id);
+            if let Err(Fault::Full) = self.follow(name.len() / LETTERS) {
+                full = true;
+                break;
+            }
+            let style = self.styles.get(&id).or(out.style.as_ref()).cloned();
+            let made = match h {
+                Held::Other(_, why) => Err(Fault::from(why)),
+                Held::Point(_, at) => reader.point(at).map_err(Fault::from).map(|p| {
+                    let [x, y, z] = p;
+                    out.points.push(FreePoint {
+                        entity: id,
+                        name,
+                        style,
+                        point: Point3::new(x, y, z),
+                    });
+                }),
+                _ => self
+                    .pieces(id, &mut reader, &mut pieces, near, 0, cx)
+                    .map(|of| {
+                        out.curves.push(FreeCurve {
+                            entity: id,
+                            name,
+                            style,
+                            pieces: of.pieces,
+                        });
+                    }),
+            };
+            match made {
+                Ok(()) => {}
+                Err(Fault::Of(why) | Fault::Deep(why)) => out.left_out.push((id, why)),
+                Err(Fault::Full) => {
+                    full = true;
+                    break;
+                }
+            }
+        }
+        self.readers.insert(key, (reader, pieces));
+        if cx.stop.is_set() {
+            // Not a part of a set: what was made before the stop would pass for all of it.
+            out.curves.clear();
+            out.points.clear();
+            out.left_out = vec![(set.entity, BuildError::Cancelled)];
+        }
+        (out, full)
+    }
+
+    /// Lists what `set` holds in `held`.
+    fn held(&mut self, set: &ImportedCurves, held: &mut Vec<Held>) -> Made<()> {
+        let (id, ex) = (set.entity, self.ex);
+        match set.kind {
+            CurveSetKind::CurveSet | CurveSetKind::Set => {
+                let name = match set.kind {
+                    CurveSetKind::Set => "GEOMETRIC_SET",
+                    _ => "GEOMETRIC_CURVE_SET",
+                };
+                for item in self.list(id, name, 1)? {
+                    held.push(if is_point(ex, item) {
+                        Held::Point(item, item)
+                    } else if is_curve(ex, item) {
+                        Held::Curve(item)
+                    } else {
+                        other(ex, item, "a curve or a CARTESIAN_POINT")
+                    });
+                }
+            }
+            CurveSetKind::Curve => {
+                // It is in no list that counts it.
+                self.follow(1)?;
+                held.push(Held::Curve(id));
+            }
+            CurveSetKind::Edges => {
+                for edges in self.list(id, "EDGE_BASED_WIREFRAME_MODEL", 1)? {
+                    match self.list(edges, "CONNECTED_EDGE_SET", 1) {
+                        Ok(edges) => held.extend(edges.into_iter().map(|e| edge(ex, e))),
+                        Err(Fault::Of(BuildError::Malformed(e))) => {
+                            held.push(Held::Other(edges, *e));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            CurveSetKind::Shells => {
+                for shell in self.list(id, "SHELL_BASED_WIREFRAME_MODEL", 1)? {
+                    match self.shell(shell, held) {
+                        Err(Fault::Of(BuildError::Malformed(e))) => {
+                            held.push(Held::Other(shell, *e));
+                        }
+                        done => done?,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists what a `WIRE_SHELL` or a `VERTEX_SHELL` holds.
+    fn shell(&mut self, id: u64, held: &mut Vec<Held>) -> Made<()> {
+        let ex = self.ex;
+        let e = get(ex, id)?;
+        let loops = match e.record("VERTEX_SHELL") {
+            Some(p) => vec![reference(id, p, 1)?],
+            None => self.list(id, "WIRE_SHELL", 1)?,
+        };
+        for l in loops {
+            let of = get(ex, l)?;
+            if of.has("POLY_LOOP") {
+                held.push(Held::Polygon(l));
+            } else if let Some(p) = of.record("VERTEX_LOOP") {
+                let vertex = reference(l, p, 1)?;
+                held.push(Held::Point(vertex, vertex_point(ex, vertex)?));
+            } else {
+                let edges = self.list(l, "EDGE_LOOP", 1)?;
+                held.extend(edges.into_iter().map(|e| edge(ex, e)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The pieces of the curve, edge or `POLY_LOOP` `id`, made once. One that is too deep here
+    /// is tried again elsewhere, and what that follows counts again.
+    fn pieces(
+        &mut self,
+        id: u64,
+        reader: &mut Source<'a>,
+        made: &mut Pieces,
+        near: f64,
+        depth: usize,
+        cx: &mut Cx<'_>,
+    ) -> Made<Shared> {
+        if let Some(known) = made.get(&id) {
+            return known.clone().map_err(Fault::Of);
+        }
+        let new = self
+            .new_pieces(id, reader, made, near, depth, cx)
+            .map(Shared::from);
+        match &new {
+            Ok(pieces) => {
+                made.insert(id, Ok(pieces.clone()));
+            }
+            Err(Fault::Of(why)) => {
+                made.insert(id, Err(why.clone()));
+            }
+            Err(Fault::Deep(_) | Fault::Full) => {}
+        }
+        new
+    }
+
+    fn new_pieces(
+        &mut self,
+        id: u64,
+        reader: &mut Source<'a>,
+        made: &mut Pieces,
+        near: f64,
+        depth: usize,
+        cx: &mut Cx<'_>,
+    ) -> Made<Vec<Drawn>> {
+        if cx.stop.is_set() {
+            return Err(BuildError::Cancelled.into());
+        }
+        let e = get(self.ex, id)?;
+        if let Some(name) = COMPOSITE.into_iter().find(|n| e.has(n)) {
+            if depth >= MAX_DEPTH {
+                let why = wrong(e, id, DEEP);
+                return Err(Fault::Deep(BuildError::Malformed(Box::new(why))));
+            }
+            let mut out = Vec::new();
+            for segment in self.list(id, name, 1)? {
+                let (same, parent) = parent_of(self.ex, segment)?;
+                let parent = self.pieces(parent, reader, made, near, depth + 1, cx)?;
+                self.run(&parent, same, &mut out)?;
+            }
+            return Ok(out);
+        }
+        let (mut own, mut all) = (cx.budget(), self.budget);
+        let mut feet = Feet {
+            near,
+            budget: all.as_mut().unwrap_or(&mut own),
+            stop: cx.stop,
+        };
+        let pieces = if let Some(p) = e.record("EDGE_CURVE") {
+            let curve = reference(id, p, 3)?;
+            let up = boolean(id, p, 4)?;
+            let ends = [
+                self.vertex(reader, id, p, 1)?,
+                self.vertex(reader, id, p, 2)?,
+            ];
+            let curve = reader.curve(curve)?;
+            self.follow(weight(bounded::drawn_with(&curve)))?;
+            bounded::edge(&curve, ends, up, &mut feet)
+        } else if let Some(p) = e.record("SUBEDGE") {
+            // (name, start, end, parent edge): the part of the parent between two vertices.
+            let parent = reference(id, p, 3)?;
+            let of = get(self.ex, parent)?;
+            let q = of
+                .record("EDGE_CURVE")
+                .ok_or_else(|| wrong(of, parent, "EDGE_CURVE"))?;
+            let curve = reference(parent, q, 3)?;
+            let up = boolean(parent, q, 4)?;
+            let ends = [
+                self.vertex(reader, id, p, 1)?,
+                self.vertex(reader, id, p, 2)?,
+            ];
+            let curve = reader.curve(curve)?;
+            self.follow(weight(bounded::drawn_with(&curve)))?;
+            bounded::edge(&curve, ends, up, &mut feet)
+        } else if e.has("POLY_LOOP") {
+            let mut points = self
+                .list(id, "POLY_LOOP", 1)?
+                .into_iter()
+                .map(|p| reader.point(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            points.extend(points.first().copied());
+            bounded::pieces(&FileCurve::Polyline(points), &mut feet)
+        } else {
+            let curve = reader.curve(id)?;
+            self.follow(weight(bounded::drawn_with(&curve)))?;
+            bounded::pieces(&curve, &mut feet)
+        };
+        self.budget = all;
+        pieces.map_err(|why| {
+            Fault::Of(if bounded::stopped(&why) {
+                BuildError::Cancelled
+            } else {
+                why.at(id)
+            })
+        })
+    }
+
+    /// Adds the pieces `of` a curve to `out`, run as they are or, not `up`, the other way, and counts them first.
+    fn run(&mut self, of: &Shared, up: bool, out: &mut Vec<Drawn>) -> Made<()> {
+        let pieces = &of.pieces;
+        self.follow(pieces.len())?;
+        if up {
+            out.extend(of.each());
+        } else {
+            // Turning a spline makes it anew.
+            self.follow(pieces.iter().map(|p| weight(bounded::made_of(p))).sum())?;
+            out.extend(of.each().rev().map(|d| d.turned()));
+        }
+        Ok(())
+    }
+
+    /// The point of the vertex at `index` of the edge `id`.
+    fn vertex(&self, reader: &Source<'a>, id: u64, p: &[Param], index: usize) -> Made<Point3> {
+        let at = vertex_point(self.ex, reference(id, p, index)?)?;
+        let [x, y, z] = reader.point(at)?;
+        Ok(Point3::new(x, y, z))
+    }
+}
+
+/// The composite curves of ISO 10303-42, whose segments are their second attribute.
+const COMPOSITE: [&str; 4] = [
+    "COMPOSITE_CURVE",
+    "COMPOSITE_CURVE_ON_SURFACE",
+    "BOUNDARY_CURVE",
+    "OUTER_BOUNDARY_CURVE",
+];
+
+/// Their segments: (transition, same sense, parent curve).
+const SEGMENTS: [&str; 2] = [
+    "COMPOSITE_CURVE_SEGMENT",
+    "REPARAMETRISED_COMPOSITE_CURVE_SEGMENT",
+];
+
+/// Whether the segment `id` of a composite curve runs as its parent curve, and that (entity id).
+fn parent_of(ex: &Exchange, id: u64) -> Result<(bool, u64), P21Error> {
+    let s = get(ex, id)?;
+    let p = SEGMENTS.into_iter().find_map(|n| s.record(n));
+    let p = p.ok_or_else(|| wrong(s, id, "COMPOSITE_CURVE_SEGMENT"))?;
+    Ok((boolean(id, p, 1)?, reference(id, p, 2)?))
+}
+
+/// How far (mm) an end of a curve read in `context` may be from it.
+pub(crate) fn near(context: &Resolved) -> f64 {
+    match context.uncertainty {
+        Uncertainty::Stated(u) => u.max(NEAR),
+        Uncertainty::Absent => NEAR,
+    }
+}
+
+/// Whether every composite curve that the curves `ids` are made of is there, and none is made of
+/// itself. Each is gone through once.
+///
+/// # Errors
+///
+/// The first fault, at the record that has it, within those it is reached through:
+/// [`EntityCause::Cycle`] for a curve made of itself.
+pub(crate) fn check(ex: &Exchange, ids: &[u64]) -> Result<(), P21Error> {
+    fn walk(
+        ex: &Exchange,
+        id: u64,
+        path: &mut Vec<u64>,
+        done: &mut BTreeSet<u64>,
+    ) -> Result<(), P21Error> {
+        if path.contains(&id) {
+            return Err(P21Error::entity(id, EntityCause::Cycle));
+        }
+        if done.contains(&id) {
+            return Ok(());
+        }
+        let e = get(ex, id)?;
+        if let Some(p) = COMPOSITE.into_iter().find_map(|n| e.record(n)) {
+            if path.len() >= MAX_DEPTH {
+                return Err(wrong(e, id, DEEP));
+            }
+            path.push(id);
+            for segment in refs(id, p, 1)? {
+                parent_of(ex, segment)
+                    .and_then(|(_, parent)| walk(ex, parent, path, done))
+                    .map_err(|e| e.within(id))?;
+            }
+            path.pop();
+        }
+        done.insert(id);
+        Ok(())
+    }
+    let (mut path, mut done) = (Vec::new(), BTreeSet::new());
+    ids.iter()
+        .try_for_each(|&id| walk(ex, id, &mut path, &mut done))
+}
+
+/// A curve, an edge or a `POLY_LOOP` that bounds an area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Bound {
+    /// The entity id.
+    pub entity: u64,
+    /// Whether it is run the way it is written.
+    pub up: bool,
+}
+
+/// The pieces of `bounds`, one after another, read in the units of `context`: each made as a free
+/// curve of a set is, but all on what is left of `budget`. At most [`MAX_CURVES`] in all.
+///
+/// # Errors
+///
+/// The first that is not made, with its reason.
+pub(crate) fn pieces(
+    ex: &Exchange,
+    context: &Resolved,
+    bounds: &[Bound],
+    cx: &mut Cx<'_>,
+    budget: &mut Budget,
+) -> Result<Vec<Drawn>, BuildError> {
+    let mut work = Work {
+        ex,
+        styles: BTreeMap::new(),
+        readers: BTreeMap::new(),
+        followed: 0,
+        budget: Some(*budget),
+    };
+    let made = bounding(&mut work, context, bounds, cx);
+    // What was done is done, whether they are all made or not.
+    *budget = work.budget.unwrap_or(*budget);
+    made
+}
+
+fn bounding(
+    work: &mut Work<'_>,
+    context: &Resolved,
+    bounds: &[Bound],
+    cx: &mut Cx<'_>,
+) -> Result<Vec<Drawn>, BuildError> {
+    let mut source = Source {
+        reader: Reader::new(work.ex, context.units),
+        plane: false,
+    };
+    let (near, mut made, mut out) = (near(context), Pieces::new(), Vec::new());
+    for &Bound { entity: id, up } in bounds {
+        let done = work
+            .follow(1)
+            .and_then(|()| work.pieces(id, &mut source, &mut made, near, 0, cx))
+            .and_then(|of| work.run(&of, up, &mut out));
+        match done {
+            Ok(()) => {}
+            Err(Fault::Of(why) | Fault::Deep(why)) => return Err(why),
+            Err(Fault::Full) => {
+                let limit = Limit::TooManyItems {
+                    id,
+                    what: Counted::Curves,
+                    count: work.followed,
+                    limit: MAX_CURVES,
+                };
+                return Err(P21Error::Exhausted(limit).into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The most loops that `pieces` can make, in whatever order they stand and whichever way each runs,
+/// where ends within `zone` (mm) of one another meet: how many of them close one with those before.
+/// Loops that share no piece are no more than that, those through one point too.
+///
+/// Ends a few zones apart may be told to meet, which gives no fewer loops.
+pub(crate) fn loops(pieces: &[Drawn], zone: f64) -> usize {
+    /// The first cell that is joined with `at`.
+    fn first(joined: &mut [usize], mut at: usize) -> usize {
+        while let Some(&next) = joined.get(at)
+            && next != at
+        {
+            let after = joined.get(next).copied().unwrap_or(next);
+            if let Some(cell) = joined.get_mut(at) {
+                *cell = after;
+            }
+            at = next;
+        }
+        at
+    }
+    /// Joins the cells `a` and `b`: whether they were apart.
+    fn join(joined: &mut [usize], a: usize, b: usize) -> bool {
+        let (a, b) = (first(joined, a), first(joined, b));
+        if let Some(cell) = joined.get_mut(a.max(b)) {
+            *cell = a.min(b);
+        }
+        a != b
+    }
+    // Space in cells of a few zones. An end is in one, and joins that with those less than a zone
+    // from it: the cell of any end it meets is among them.
+    let size = 4.0 * zone;
+    // Without the sign of zero.
+    let cell = |c: f64| ((c / size).floor() + 0.0).to_bits();
+    let mut cells: HashMap<[u64; 3], usize, FixedState> = HashMap::with_hasher(FixedState);
+    let mut joined = Vec::new();
+    let mut place = |p: Point3, joined: &mut Vec<usize>| {
+        let mut at = |c: [u64; 3]| {
+            let new = joined.len();
+            let at = *cells.entry(c).or_insert(new);
+            if at == new {
+                joined.push(new);
+            }
+            at
+        };
+        let own = at([p.x, p.y, p.z].map(cell));
+        let near = [p.x, p.y, p.z].map(|c| [cell(c - zone), cell(c + zone)]);
+        let [x, y, z] = near;
+        let mut others = BTreeSet::new();
+        for x in x {
+            for y in y {
+                others.extend(z.map(|z| at([x, y, z])));
+            }
+        }
+        for other in others {
+            join(joined, own, other);
+        }
+        own
+    };
+    let ends: Vec<_> = pieces
+        .iter()
+        .map(|d| d.piece.ends().map(|end| place(end, &mut joined)))
+        .collect();
+    let closes = ends.iter().filter(|[a, b]| !join(&mut joined, *a, *b));
+    closes.count()
+}
+
+/// The point (entity id) of a `VERTEX_POINT`.
+fn vertex_point(ex: &Exchange, id: u64) -> Result<u64, P21Error> {
+    let e = get(ex, id)?;
+    let p = e
+        .record("VERTEX_POINT")
+        .ok_or_else(|| wrong(e, id, "VERTEX_POINT"))?;
+    reference(id, p, 1)
+}
+
+/// An edge of a wireframe, an `ORIENTED_EDGE` as the edge it turns.
+fn edge(ex: &Exchange, id: u64) -> Held {
+    let turned = ex.get(id).and_then(|e| {
+        e.record("ORIENTED_EDGE")
+            .or_else(|| e.record("SEAM_EDGE"))
+            .and_then(|p| p.get(3)?.as_ref_id())
+    });
+    let id = turned.unwrap_or(id);
+    let is = |e: &scx_p21::Instance| e.has("EDGE_CURVE") || e.has("SUBEDGE");
+    if ex.get(id).is_some_and(is) {
+        Held::Edge(id)
+    } else {
+        other(ex, id, "an edge with a curve")
+    }
+}
+
+/// Something that is not `expected`.
+fn other(ex: &Exchange, id: u64, expected: &'static str) -> Held {
+    Held::Other(
+        id,
+        get(ex, id).map_or_else(|e| e, |e| wrong(e, id, expected)),
+    )
+}

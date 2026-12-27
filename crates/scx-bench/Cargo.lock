@@ -721,6 +721,7 @@ dependencies = [
 name = "scx-check"
 version = "0.1.0"
 dependencies = [
+ "scx-algo",
  "scx-bodyq",
  "scx-brep",
  "scx-curve",
@@ -968,15 +969,19 @@ dependencies = [
 name = "scx-step"
 version = "0.1.0"
 dependencies = [
+ "scx-algo",
+ "scx-bodyq",
  "scx-brep",
  "scx-check",
  "scx-curve",
+ "scx-make",
  "scx-mass",
  "scx-mesh",
  "scx-num",
  "scx-nurbs",
  "scx-nurbs-surface",
  "scx-p21",
+ "scx-planar",
  "scx-repair",
  "scx-ssi",
  "scx-stitch",

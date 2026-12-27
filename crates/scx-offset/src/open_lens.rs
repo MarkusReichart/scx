@@ -104,15 +104,9 @@ fn faces_at(body: &Brep, v: VertexId) -> Vec<FaceId> {
     faces
 }
 
-/// The faces of edge `e`'s fins.
-fn faces_of(body: &Brep, e: EdgeId) -> Vec<FaceId> {
-    body.edge(e)
-        .map_or_else(Vec::new, |ed| ed.fins().map(|f| f.face).collect())
-}
-
 /// Whether edge `e` lies between faces `a` and `b` (one fin each).
 fn between(body: &Brep, e: EdgeId, a: FaceId, b: FaceId) -> bool {
-    let fs = faces_of(body, e);
+    let fs = body.edge_faces(e);
     fs.len() == 2 && fs.contains(&a) && fs.contains(&b) && a != b
 }
 
@@ -121,7 +115,7 @@ fn between(body: &Brep, e: EdgeId, a: FaceId, b: FaceId) -> bool {
 /// and only they, the same open face at both. The open face's role is fixed later.
 fn by_topology(body: &Brep, e: EdgeId, open: &BTreeSet<FaceId>) -> Option<(FaceId, [FaceId; 2])> {
     let edge = body.edge(e)?;
-    let [n1, n2] = faces_of(body, e)[..] else {
+    let [n1, n2] = body.edge_faces(e)[..] else {
         return None;
     };
     if n1 == n2 || open.contains(&n1) || open.contains(&n2) {
@@ -412,7 +406,7 @@ fn misses_step(
         let meets = match answer {
             Answer::Closed(Intersection::Empty) => false,
             Answer::Closed(_) => true,
-            Answer::Traced(t) if t.owed.is_none() => {
+            Answer::Traced(t) if t.debts().next().is_none() => {
                 !(t.branches.is_empty() && t.touches.is_empty() && t.coincident.is_empty())
             }
             Answer::Traced(_) => return None,

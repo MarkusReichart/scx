@@ -167,6 +167,17 @@ fn blossom<const K: usize>(
             if !(w.lo > 0.0) {
                 return None;
             }
+            // A point argument at a knot selects one control exactly.
+            // A nontrivial interval touching that knot still needs both.
+            if x.lo == x.hi {
+                if x.lo == u1 {
+                    continue;
+                }
+                if x.lo == u0 {
+                    *d.get_mut(i)? = *d.get(i - 1)?;
+                    continue;
+                }
+            }
             let al = (x - Ivl::from(u0)) / w;
             let be = one() - al;
             let prev = *d.get(i - 1)?;
@@ -248,7 +259,7 @@ fn spans(knots: &[f64], p: usize, a: f64, b: f64) -> Option<(usize, usize)> {
 
 /// The Bernstein coefficients over `ab` of span `s` of a NURBS curve of degree `p`, its
 /// control values the `coords` of each index.
-fn span_piece<const K: usize>(
+pub(super) fn span_piece<const K: usize>(
     knots: &[f64],
     p: usize,
     s: usize,

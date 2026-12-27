@@ -987,3 +987,124 @@ fn a_midpoint_is_told_from_the_middle() {
     assert!((far / two_to(-55) + 1.0).abs() < 1e-9, "{far:e}");
     assert_eq!(off_half(least, two_to(1000)), -f64::MIN_POSITIVE);
 }
+
+/// A flat 2^-16 over the origin at a weight so small that its height is stored as zero: it passes
+/// through the origin, and is not told to be farther than 2^-17. The control points' box alone
+/// said it was (row PF8613).
+#[test]
+fn a_patch_whose_numerators_underflow_is_not_told_farther() {
+    let high = 1.0 / 65_536.0;
+    let k = || KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+    let points = Net::new(
+        2,
+        2,
+        vec![
+            [-1.0, -1.0, high],
+            [-1.0, 1.0, high],
+            [1.0, -1.0, high],
+            [1.0, 1.0, high],
+        ],
+    )
+    .unwrap();
+    let far = |w: f64| {
+        let weights = Net::new(2, 2, vec![w; 4]).unwrap();
+        let n = NurbsSurface::new(k(), k(), points.clone(), Some(weights)).unwrap();
+        let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+        all_farther_than(
+            &n,
+            Point3::new(0.0, 0.0, 0.0),
+            high / 2.0,
+            &mut budget,
+            &stop,
+        )
+        .unwrap()
+    };
+    assert!(!far(f64::from_bits(1 << 14)));
+    assert!(far(0.7));
+}
+
+/// Row `PF6060`: on a net that repeats, the line where one copy meets the next holds no foot back. A
+/// rod of radius 10 as a net over its whole turn, with its period: Newton from one side of that
+/// line finds the foot of a point beside it on the other, either way over, from a start on the line
+/// at either end, and from one a turn or two off. With no period the same net ends there, and
+/// so does the search.
+#[test]
+fn a_foot_over_the_line_a_net_repeats_at_is_found() {
+    use scx_num::frame::{Frame, Sense};
+    use scx_num::units::Length;
+    use scx_nurbs_surface::ParamAxis;
+
+    let turn = 10.0 * core::f64::consts::TAU;
+    let rod = crate::Cylinder::new(Frame::WORLD, Length::from_mm(10.0), Sense::Forward).unwrap();
+    let open = rod
+        .to_nurbs(&Extent2d::from_bounds(0.0, 0.0, turn, 20.0).unwrap())
+        .unwrap();
+    let round = open.clone().with_period(ParamAxis::U).unwrap();
+    let from = |n: &NurbsSurface<3>, p: Point3, u: f64| {
+        let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+        local_foot(n, p, Point2::new(u, 9.0), &mut budget, &stop)
+            .unwrap()
+            .unwrap()
+    };
+    // the points 0.3 rad either side of the line, 2 off the rod, and starts on the other side
+    for (angle, starts) in [
+        (
+            0.3_f64,
+            [turn - 2.0, turn, 0.0, 2.0 - turn, 3.0 * turn - 2.0],
+        ),
+        (-0.3, [2.0, 0.0, turn, turn + 2.0, 2.0 - 2.0 * turn]),
+    ] {
+        let p = Point3::new(12.0 * fmath::cos(angle), 12.0 * fmath::sin(angle), 10.0);
+        for u in starts {
+            let (uv, d) = from(&round, p, u);
+            assert!(
+                (d - 2.0).abs() < 1e-9 && uv.x >= 0.0 && uv.x <= turn,
+                "{angle} from {u}: {uv:?} at {d}"
+            );
+        }
+        let (uv, d) = from(&open, p, starts[0]);
+        assert!(d > 2.1 && (uv.x == 0.0 || uv.x == turn), "{uv:?} at {d}");
+    }
+}
+
+/// Row `PF6060`: a foot on the line a net repeats at is given at the end it was looked for from, on the
+/// wall and off it: which side of the line rounding puts it on throws it to neither end.
+#[test]
+fn a_foot_on_the_line_a_net_repeats_at_keeps_its_end() {
+    use scx_num::frame::{Frame, Sense};
+    use scx_num::units::Length;
+    use scx_nurbs_surface::ParamAxis;
+
+    for (r, tilt) in [(10.0, 0.0), (0.7, 0.3), (33.3, 1.1), (4.1, 2.0)] {
+        let axis = Vec3::new(fmath::sin(tilt), 0.3, fmath::cos(tilt));
+        let frame = Frame::new(Point3::new(17.0, -3.1, 0.7), axis, Vec3::Y).unwrap();
+        let rod = crate::Cylinder::new(frame, Length::from_mm(r), Sense::Forward).unwrap();
+        let turn = r * core::f64::consts::TAU;
+        let round = rod
+            .to_nurbs(&Extent2d::from_bounds(0.0, 0.0, turn, 20.0).unwrap())
+            .unwrap()
+            .with_period(ParamAxis::U)
+            .unwrap();
+        for v in [1.7, 9.3, 14.9] {
+            for off in [0.8, 1.0, 1.3] {
+                let p = frame.origin() + frame.x().as_vec() * (r * off) + frame.z().as_vec() * v;
+                for (from, end) in [
+                    (0.01 * r, 0.0),
+                    (0.0, 0.0),
+                    (turn, turn),
+                    (turn - 0.01 * r, turn),
+                ] {
+                    let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+                    let start = Point2::new(from, v + 0.1);
+                    let (uv, d) = local_foot(&round, p, start, &mut budget, &stop)
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        (uv.x - end).abs() < 1e-6 * r && (d - r * (off - 1.0).abs()).abs() < 1e-9,
+                        "r {r} v {v} off {off} from {from}: {uv:?} at {d}"
+                    );
+                }
+            }
+        }
+    }
+}

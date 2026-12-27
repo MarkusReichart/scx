@@ -81,3 +81,13 @@ gate(#{ h: 25.0, r: 4.5, edges: "rim" });
 // row PF7317: the wall seam at the end of the crease
 gate(#{ kind: "cylinder", h: 40.0, r: 2.27 });
 gate(#{ kind: "cylinder", h: 40.0, r: 3.0 });
+// row PF7321: the wall seam beside the crossing of the two bands
+gate(#{ h: 23.0, r: 2.0, seam: 225.0 });
+// row PF7255: the two bands cross on the cut's face, on the border of both
+gate(#{ h: 22.0, r: 0.95 });
+gate(#{ h: 22.0, r: 1.0 });
+gate(#{ h: 22.0, r: 1.05 });
+gate(#{ h: 23.0, r: 2.3 });
+gate(#{ h: 23.0, r: 3.0 });
+gate(#{ h: 23.0, r: 4.0 });
+gate(#{ h: 24.0, t: 0.1, r: 1.0 });

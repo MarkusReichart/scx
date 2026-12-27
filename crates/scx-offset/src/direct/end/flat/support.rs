@@ -126,7 +126,7 @@ pub(in crate::direct::end) fn length([x, y, z]: V) -> Ivl {
 }
 
 /// A plane as stored: a point on it and its outward normal.
-pub(super) type Side = (Point3, Vec3);
+pub(in crate::direct::end) type Side = (Point3, Vec3);
 
 /// How far `x` stands over the plane `to`.
 pub(super) fn over(x: Point3, (q, m): Side) -> Ivl {
@@ -134,7 +134,7 @@ pub(super) fn over(x: Point3, (q, m): Side) -> Ivl {
 }
 
 /// The wall of a round bar.
-pub(super) struct Wall {
+pub(in crate::direct::end) struct Wall {
     o: Point3,
     x: V,
     y: V,
@@ -143,7 +143,7 @@ pub(super) struct Wall {
 }
 
 impl Wall {
-    pub(super) fn new(at: &Frame, r: f64) -> Self {
+    pub(in crate::direct::end) fn new(at: &Frame, r: f64) -> Self {
         Self {
             o: at.origin(),
             x: stored(at.x().as_vec()),
@@ -211,7 +211,7 @@ impl Wall {
 
     /// How far the end `cap` reaches past the plane `side`, and how far its rim reaches past
     /// its centre in that direction.
-    pub(super) fn height(&self, cap: Side, (p, n): Side) -> [Ivl; 2] {
+    pub(in crate::direct::end) fn height(&self, cap: Side, (p, n): Side) -> [Ivl; 2] {
         let n = stored(n);
         let [centre, rim] = self.top(cap, n);
         let h = add(add(centre, dot(between(p, self.o), n)), rim);
@@ -252,7 +252,7 @@ impl Wall {
 
     /// Whether nothing of the bar at `cap` lies past both planes, by more than `clear`. A
     /// point past both has `(y - p).n u + (y - q).m v >= 0` for any weights `u, v >= 0`.
-    pub(super) fn apart(
+    pub(in crate::direct::end) fn apart(
         &self,
         cap: Side,
         (p, n): Side,
@@ -298,7 +298,12 @@ impl Wall {
     /// `n`, from one end of the bar to the other: the area of its flat, and its volume. It
     /// lies in the rectangle of its deepest chord and its depth at every station. None where no
     /// bound is known.
-    pub(super) fn segment(&self, left: Ivl, n: Vec3, caps: [Side; 2]) -> Option<[f64; 2]> {
+    pub(in crate::direct::end) fn segment(
+        &self,
+        left: Ivl,
+        n: Vec3,
+        caps: [Side; 2],
+    ) -> Option<[f64; 2]> {
         let n = stored(n);
         let tilt = length(cross(self.z, n)).div_ulp(mul(length(self.z), length(n)));
         let depth = Ivl::new(left.lo.max(0.), left.hi).div_ulp(tilt);

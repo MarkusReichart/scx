@@ -19,6 +19,7 @@
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
 mod apex;
+mod bend_holes;
 mod blends;
 mod breakthrough;
 mod by_shell;
@@ -30,10 +31,12 @@ mod convex_round;
 pub mod direct;
 mod draft;
 mod drop;
+mod edges_meet;
 mod error;
 mod extinct;
 mod faces;
 mod features;
+mod gone;
 mod holes;
 mod join;
 mod landing;
@@ -62,6 +65,7 @@ mod revolved;
 mod room;
 mod round;
 mod round_end;
+mod round_left;
 mod rounded_seam;
 mod run_out;
 mod sampled;
@@ -69,6 +73,8 @@ mod seams;
 mod sharpen;
 mod sheets;
 mod shell;
+mod shells_meet;
+mod skins;
 mod smooth;
 mod spline_rim;
 mod spline_seams;
@@ -79,17 +85,20 @@ mod surface;
 mod sweep;
 mod terms;
 mod thick_section;
+mod thick_tip;
 mod thicken;
 mod thin;
 mod thread_separator;
+mod tip;
 pub mod under;
 mod unsplit;
 mod used_up;
 
 pub use draft::draft_faces;
 pub use error::{
-    BlendWhy, JoinWhy, NetWhy, OffsetDefect, OffsetError, OffsetFacesError, OffsetSurfaceError,
-    OffsetUnsupported, Part, SheetWhy, ShellWhy, TopologyCause, WallContact, WallLimit,
+    BlendWhy, HoleWhy, JoinWhy, KindWhy, NetWhy, OffsetDefect, OffsetError, OffsetFacesError,
+    OffsetSurfaceError, OffsetUnsupported, Part, SheetWhy, ShellWhy, TopologyCause, WallContact,
+    WallLimit,
 };
 pub use faces::{FaceOffset, offset_surfaces};
 /// The offset gate's reading of a recorded contact (t2 1221zzQD), for the rig's recorded

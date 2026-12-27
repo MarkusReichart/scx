@@ -49,19 +49,26 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use scx_bodyq::{Tangency, closest_to_point, tangent_all_along};
-use scx_brep::op::{Cx, Done};
+use scx_bodyq::{BodyqError, Tangency, closest_to_point, tangent_all_along};
+use scx_brep::op::{Cx, Done, NotHonoured, Warning, WarningKind};
 use scx_brep::{Brep, EdgeId, EdgeShape, Entity, FaceId, Origin, Origins};
-use scx_curve::Curve;
-use scx_local::{DeleteRefusal, Deleted, LocalError, delete_faces};
+use scx_curve::{Curve, CurveError};
+use scx_local::{
+    DeleteRefusal, Deleted, LocalDefect, LocalError, delete_faces, delete_picks_alone,
+};
+use scx_num::budget::Exhausted;
 use scx_num::cert::Owed;
 use scx_num::consts::PARALLEL_ANGLE_RAD;
+use scx_num::error::ErrorKind;
 use scx_num::units::Length;
 use scx_num::vector3d::Point3;
-use scx_surface::Surface;
 use scx_surface::blend::Section;
+use scx_surface::{Surface, SurfaceError};
 
-use crate::{BlendAsk, BlendOptions, Size, TurnChoice, blend_step};
+use crate::{
+    BlendAsk, BlendOptions, EdgeExtension, InsertError, Size, SurfaceExtension, TurnChoice,
+    blend_step, ends_by_choice, ends_shown, ends_that_follow, flat_ends, with_flat_ends,
+};
 
 /// `body` less `faces`, the gap closed ([`scx_local::delete_faces`]), and where that is refused
 /// because a deleted round ends in a later round's corner patch, the later round taken off,
@@ -75,15 +82,19 @@ use crate::{BlendAsk, BlendOptions, Size, TurnChoice, blend_step};
 ///
 /// [`scx_local::delete_faces`]'s refusal where no later round's corner patch lies beside the
 /// faces; [`DeleteRefusal::LaterRoundCorner`] where one does and the later round cannot be
-/// taken off and put back; [`LocalError::Stopped`] when the stop flag was set.
+/// taken off and put back; [`LocalError::Stopped`] when the stop flag was set; a spent budget or a
+/// fault met while the later round's ends were read.
 pub fn delete_faces_past_later_round(
     body: &Brep,
     faces: &[FaceId],
     cx: &mut Cx<'_>,
 ) -> Result<Done<Deleted>, LocalError> {
+    // a round's flat end goes with it (row PF9454)
+    let faces = &with_flat_ends(body, faces, cx)?;
     let refused = match delete_faces(body, faces, cx) {
         Ok(done) => return Ok(done),
-        Err(LocalError::Stopped) => return Err(LocalError::Stopped),
+        // a stop or a spent budget has refused nothing that a later round could stand behind
+        Err(e) if e.spent() => return Err(e),
         Err(e) => e,
     };
     let del: BTreeSet<FaceId> = faces.iter().copied().collect();
@@ -234,14 +245,15 @@ fn edge_middle(body: &Brep, e: EdgeId) -> Option<Point3> {
 
 /// How the faces across edge `e` meet ([`tangent_all_along`] within the parallel angle, the
 /// pin's `blend::joins` at its `TANGENT`): `Some(true)` smooth, `Some(false)` a crease, `None`
-/// undecided or unread.
+/// undecided. A stop or a spent budget is an error, no undecided join: which edges are smooth
+/// decides the round's rails and its nearest edge.
 fn join(body: &Brep, e: EdgeId, cx: &Cx<'_>) -> Result<Option<bool>, LocalError> {
-    match tangent_all_along(body, e, PARALLEL_ANGLE_RAD, &mut cx.budget(), cx.stop) {
-        Ok(Tangency::Tangent { .. }) => Ok(Some(true)),
-        Ok(Tangency::NotTangent { .. }) => Ok(Some(false)),
-        Err(_) if cx.stop.check().is_err() => Err(LocalError::Stopped),
-        Ok(_) | Err(_) => Ok(None),
-    }
+    let read = tangent_all_along(body, e, PARALLEL_ANGLE_RAD, &mut cx.budget(), cx.stop);
+    Ok(match answered(read.map(Some), cx)? {
+        Some(Tangency::Tangent { .. }) => Some(true),
+        Some(Tangency::NotTangent { .. }) => Some(false),
+        _ => None,
+    })
 }
 
 /// Face `g` of the body after `done` followed back to the faces of the body before it it came
@@ -266,12 +278,48 @@ fn back(done: &Done<Deleted>, g: FaceId) -> Option<BTreeSet<FaceId>> {
     Some(faces)
 }
 
-/// The distance from `p` to edge `e` of `body`; `None` where it is not read.
-fn distance_to_edge(body: &Brep, e: EdgeId, p: Point3, cx: &Cx<'_>) -> Option<f64> {
-    closest_to_point(body, &[], &[e], p, &mut cx.budget(), cx.stop)
-        .ok()
-        .flatten()
-        .map(|n| n.distance.mm())
+/// The distance from `p` to edge `e` of `body`; `None` where it is not read. A stop or a spent
+/// budget is an error: an edge not read out is not passed over for one farther off.
+fn distance_to_edge(
+    body: &Brep,
+    e: EdgeId,
+    p: Point3,
+    cx: &Cx<'_>,
+) -> Result<Option<f64>, LocalError> {
+    let near = closest_to_point(body, &[], &[e], p, &mut cx.budget(), cx.stop);
+    Ok(answered(near, cx)?.map(|n| n.distance.mm()))
+}
+
+/// A query's answer, `None` where it has none; one that was stopped or ran out
+/// has not answered, and is the operation's error.
+fn answered<T>(read: Result<Option<T>, BodyqError>, cx: &Cx<'_>) -> Result<Option<T>, LocalError> {
+    match read {
+        Ok(read) => Ok(read),
+        Err(e) => match e.kind() {
+            ErrorKind::Cancelled => Err(LocalError::Stopped),
+            ErrorKind::Exhausted => Err(CurveError::Exhausted(Exhausted {
+                limit: cx.budget().limit(),
+            })
+            .into()),
+            _ => Ok(None),
+        },
+    }
+}
+
+/// What a failure to read the choice of the later round's ends, or to put the round back, is to
+/// the deletion: a stop, a spent
+/// budget and a fault are passed up as what they are; a refusal leaves the later round where it is
+/// (`None`).
+fn passed_up<T>(e: &InsertError, cx: &Cx<'_>) -> Result<Option<T>, LocalError> {
+    let why = match e.kind() {
+        ErrorKind::Cancelled => return Err(LocalError::Stopped),
+        ErrorKind::Exhausted => LocalDefect::Surface(SurfaceError::Exhausted(Exhausted {
+            limit: cx.settings.budget,
+        })),
+        ErrorKind::Defect => LocalDefect::LaterRound(e.name()),
+        ErrorKind::Refused | ErrorKind::Unsupported => return Ok(None),
+    };
+    Err(why.into())
 }
 
 /// The later round off, the faces `del` off, the later round back on (module docs; the pin's
@@ -312,10 +360,31 @@ fn through_later_round(
     }
 
     // 1. The later round off.
-    let whole: Vec<FaceId> = later.iter().copied().collect();
-    let unrounded = match delete_faces(body, &whole, cx) {
+    let mut whole: Vec<FaceId> = later.iter().copied().collect();
+    // its flat ends with it, and it goes back with the choice they show (row PF9454)
+    let mut flats: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
+    for (&f, on) in &rails {
+        let mut each = on.iter().copied();
+        let (Some(a), Some(b), None) = (each.next(), each.next(), each.next()) else {
+            continue;
+        };
+        match flat_ends(body, f, [a, b], &mut cx.budget(), cx.stop) {
+            Ok(ends) => {
+                for end in ends {
+                    flats.entry(f).or_default().push(end.face);
+                    if !whole.contains(&end.face) {
+                        whole.push(end.face);
+                    }
+                }
+            }
+            Err(BodyqError::Cancelled) => return Err(LocalError::Stopped),
+            Err(e @ BodyqError::Exhausted { .. }) => return Err(LocalDefect::Query(e).into()),
+            Err(_) => return Ok(None),
+        }
+    }
+    let unrounded = match delete_picks_alone(body, &whole, cx) {
         Ok(d) => d,
-        Err(LocalError::Stopped) => return Err(LocalError::Stopped),
+        Err(e) if e.spent() => return Err(e),
         // (the pin then undoes the round by the body before it: PF4891)
         Err(_) => return Ok(None),
     };
@@ -331,9 +400,9 @@ fn through_later_round(
     if picked.len() != del.len() {
         return Ok(None);
     }
-    let sharp = match delete_faces(&unrounded.body, &picked, cx) {
+    let sharp = match delete_picks_alone(&unrounded.body, &picked, cx) {
         Ok(d) => d,
-        Err(LocalError::Stopped) => return Err(LocalError::Stopped),
+        Err(e) if e.spent() => return Err(e),
         // (the pin then undoes a later neighbouring feature: PF4891)
         Err(_) => return Ok(None),
     };
@@ -350,6 +419,7 @@ fn through_later_round(
         .faces()
         .filter_map(|f| to_input(f.id()).map(|o| (f.id(), o)))
         .collect();
+    let before = unrounded.body.clone();
     let sharp_done = unrounded.then(sharp);
     let sb = &sharp_done.body;
     // 3. The later round's edges on the sharp body.
@@ -358,6 +428,8 @@ fn through_later_round(
         joins.insert(e, join(sb, e, cx)?);
     }
     let mut edges: Vec<EdgeId> = Vec::new();
+    // each edge with the later round's face it was found for
+    let mut of: Vec<(EdgeId, FaceId)> = Vec::new();
     for &(f, p) in &marks {
         let on = rails.get(&f).cloned().unwrap_or_default();
         let between_rails = |e: EdgeId| -> bool {
@@ -374,7 +446,7 @@ fn through_later_round(
                 && froms.iter().all(|o| o.iter().any(|g| on.contains(g)))
                 && froms.first() != froms.get(1)
         };
-        let nearest = |only_rails: bool| -> Option<(EdgeId, f64)> {
+        let nearest = |only_rails: bool| -> Result<Option<(EdgeId, f64)>, LocalError> {
             let mut best: Option<(EdgeId, f64)> = None;
             for (&e, &j) in &joins {
                 let crease = match j {
@@ -385,18 +457,20 @@ fn through_later_round(
                 if (only_rails && !between_rails(e)) || (!only_rails && !crease) {
                     continue;
                 }
-                if let Some(d) = distance_to_edge(sb, e, p, cx)
+                if let Some(d) = distance_to_edge(sb, e, p, cx)?
                     && best.is_none_or(|(_, b)| d < b)
                 {
                     best = Some((e, d));
                 }
             }
-            best
+            Ok(best)
         };
-        let Some((e, d)) = nearest(true)
-            .filter(|&(_, d)| d <= 2.0 * radius)
-            .or_else(|| nearest(false))
-        else {
+        let railed = nearest(true)?.filter(|&(_, d)| d <= 2.0 * radius);
+        let found = match railed {
+            Some(found) => Some(found),
+            None => nearest(false)?,
+        };
+        let Some((e, d)) = found else {
             return Ok(None);
         };
         // A round's middle lies within its radius of its sharp edge unless the faces meet at
@@ -406,6 +480,7 @@ fn through_later_round(
         }
         if !edges.contains(&e) {
             edges.push(e);
+            of.push((e, f));
         }
     }
     // 4. The later round back on, mitred as SolidCraft's `fillet`.
@@ -414,15 +489,70 @@ fn through_later_round(
         size: Size::Radius(Length::from_mm(radius)),
         section: Section::Circle,
     };
+    // each of its faces with the choice its own ends show (row PF9455)
+    let mut listed: Vec<EdgeExtension> = Vec::new();
+    let mut parted: Vec<(EdgeId, NotHonoured)> = Vec::new();
+    let mut shown: BTreeSet<EdgeId> = BTreeSet::new();
+    for &(e, f) in of.iter().filter(|(e, _)| before.edge(*e).is_some()) {
+        let one = BlendAsk {
+            edges: vec![e],
+            ..ask.clone()
+        };
+        let own = flats.get(&f).map_or(&[][..], Vec::as_slice);
+        let ends = match ends_shown((body, f, own), &[], (&before, &one), cx) {
+            Ok(ends) => ends,
+            Err(e) => return passed_up(&e, cx),
+        };
+        if let Some(ends) = ends {
+            let kept = match ends.on(sb, &one, cx) {
+                Ok(kept) => kept,
+                Err(e) => return passed_up(&e, cx),
+            };
+            shown.insert(e);
+            listed.extend(kept.listed);
+            let why = |vertex| NotHonoured::EndChoiceNotTold { vertex };
+            parted.extend(kept.untold.into_iter().map(|(e, v)| (e, why(v))));
+        }
+    }
     let opts = BlendOptions {
         turn: TurnChoice::Mitre,
         voids: crate::Voids::Keep,
+        surface_extension: SurfaceExtension::Follow,
+        edge_extensions: listed,
         ..BlendOptions::default()
     };
+    // Ends the choice decides that the later round did not show: not there until the selection
+    // went, or made by the one choice where the other end shows the other. They follow the face as
+    // before, and the result says so on the round.
+    let mut untold: BTreeSet<EdgeId> = BTreeSet::new();
+    for &e in ask.edges.iter().filter(|e| !shown.contains(e)) {
+        match ends_by_choice(sb, e, &mut cx.budget(), cx.stop) {
+            Ok(false) => {}
+            Ok(true) => {
+                untold.insert(e);
+            }
+            Err(e) => return passed_up(&e, cx),
+        }
+    }
     let rounded = match blend_step(sb, &[ask], &opts, cx) {
-        Ok(b) => b.done.kind::<Deleted>(),
-        Err(_) if cx.stop.check().is_err() => return Err(LocalError::Stopped),
-        Err(_) => return Ok(None),
+        Ok(b) => {
+            let said = match ends_that_follow(sb, &b, &untold, &mut cx.budget(), cx.stop) {
+                Ok(said) => said,
+                Err(e) => return passed_up(&e, cx),
+            };
+            let mut done = b.done;
+            done.report
+                .warnings
+                .extend(said.into_iter().chain(parted).filter_map(|(e, why)| {
+                    let (_, f) = of.iter().find(|(x, _)| *x == e)?;
+                    Some(Warning {
+                        entity: Entity::Face(*f),
+                        kind: WarningKind::PickNotHonoured { why },
+                    })
+                }));
+            done.kind::<Deleted>()
+        }
+        Err(e) => return passed_up(&e, cx),
     };
     let mut done = sharp_done.then(rounded);
     // 5. The round put back is the later round done again: at each mark, the nearest face lies
@@ -431,10 +561,8 @@ fn through_later_round(
     let all: Vec<FaceId> = done.body.faces().map(scx_brep::Face::id).collect();
     let mut remade: BTreeMap<FaceId, FaceId> = BTreeMap::new();
     for &(f, p) in &marks {
-        let Some(near) = closest_to_point(&done.body, &all, &[], p, &mut cx.budget(), cx.stop)
-            .ok()
-            .flatten()
-        else {
+        let near = closest_to_point(&done.body, &all, &[], p, &mut cx.budget(), cx.stop);
+        let Some(near) = answered(near, cx)? else {
             return Ok(None);
         };
         let Entity::Face(g) = near.member else {
@@ -460,4 +588,56 @@ fn through_later_round(
         }
     }
     Ok(Some(done))
+}
+
+#[cfg(test)]
+mod tests {
+    use scx_brep::Document;
+    use scx_brep::op::PlainCx;
+    use scx_num::frame::Frame;
+
+    use super::*;
+    use crate::{PlanError, TraceError, Unread};
+
+    /// What stops a read of the later round's ends reaches the caller as what it is.
+    #[test]
+    fn a_stop_a_spent_budget_and_a_fault_are_told_apart() {
+        let doc = Document::default();
+        let mut plain = PlainCx::new();
+        let cx = plain.cx(&doc);
+        let kind = |e: InsertError| passed_up::<()>(&e, &cx).map_err(|e| e.kind());
+        assert_eq!(kind(InsertError::Stopped), Err(ErrorKind::Cancelled));
+        let spent = InsertError::Exhausted(Exhausted { limit: 1 });
+        assert_eq!(kind(spent), Err(ErrorKind::Exhausted));
+        let fault = InsertError::Plan(PlanError::Read {
+            edge: EdgeId::from_raw(0),
+            cause: TraceError::Foot(Unread::Surface(SurfaceError::Defect { reason: "test" })),
+        });
+        assert_eq!(kind(fault), Err(ErrorKind::Defect));
+        assert_eq!(kind(InsertError::OtherDocument), Ok(None));
+    }
+
+    /// The distance to an edge that the budget or a stop left unread is an error, so a farther
+    /// edge is not taken as the round's.
+    #[test]
+    fn an_edge_not_read_out_is_not_passed_over() {
+        let doc = Document::default();
+        let mut plain = PlainCx::new();
+        let side = Length::from_mm(10.0);
+        let body = scx_make::block(&Frame::WORLD, [side; 3], &mut plain.cx(&doc))
+            .unwrap()
+            .body;
+        let edge = body.edges().next().unwrap().id();
+        let p = Point3::new(1.0, 2.0, 30.0);
+        assert!(matches!(
+            distance_to_edge(&body, edge, p, &plain.cx(&doc)),
+            Ok(Some(_))
+        ));
+        let mut none = PlainCx::with_budget(0);
+        let e = distance_to_edge(&body, edge, p, &none.cx(&doc)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Exhausted, "{e:?}");
+        let cx = &plain.cx(&doc);
+        let stopped = answered::<()>(Err(BodyqError::Cancelled), cx);
+        assert_eq!(stopped, Err(LocalError::Stopped));
+    }
 }

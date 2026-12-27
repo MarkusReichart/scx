@@ -50,8 +50,7 @@ use scx_surface::Surface;
 use crate::error::{OffsetDefect, OffsetError};
 use crate::join::Offset;
 use crate::regions::{outward, transplant};
-use crate::round::fins;
-use crate::shell::{Shelled, solid_boolean as boolean};
+use crate::shell::{Outer, Shelled, solid_boolean as boolean};
 
 /// The angle below which two faces are tangent (no convexity).
 const SMOOTH: f64 = 1e-4;
@@ -365,12 +364,9 @@ const fn unmade() -> OffsetError {
     OffsetError::Defect(OffsetDefect::Geometry)
 }
 
-/// A maker's refusal of a side's solid: the stop is passed on, anything else is [`unmade`].
-const fn made_err(e: &MakeError) -> OffsetError {
-    match e {
-        MakeError::Stopped(_) => OffsetError::Stopped,
-        _ => unmade(),
-    }
+/// A maker's refusal of a side's solid: the stop and a spent budget are passed on, anything else is [`unmade`].
+fn made_err(e: &MakeError) -> OffsetError {
+    OffsetError::of_spent(e.kind()).unwrap_or_else(unmade)
 }
 
 /// A Boolean's refusal of the terms: the stop and the budget are passed on, any other is
@@ -683,10 +679,11 @@ fn union_of(
 pub(crate) fn by_terms(
     body: &Brep,
     opened: &BTreeSet<FaceId>,
+    outer: Outer<'_>,
     t: f64,
     cx: &mut Cx<'_>,
 ) -> Result<Option<Done<Shelled>>, OffsetError> {
-    sampled(body, opened, t, Samples::of, cx)
+    sampled(body, opened, outer, t, Samples::of, cx)
 }
 
 /// `body` read as the union of the kept terms of its faces' sides (module docs) with `opened`
@@ -777,6 +774,7 @@ struct Reading {
 fn sampled(
     body: &Brep,
     opened: &BTreeSet<FaceId>,
+    outer: Outer<'_>,
     t: f64,
     samples: fn(&Brep) -> Samples,
     cx: &mut Cx<'_>,
@@ -812,7 +810,7 @@ fn sampled(
     let Some(Some(cavity)) = unproved(union_of(&moved, &bx, big, &mut report, cx))? else {
         return Ok(None);
     };
-    let difference = boolean(body, &cavity, BooleanOp::Subtract, cx).map_err(boolean_err);
+    let difference = boolean(outer.body, &cavity, BooleanOp::Subtract, cx).map_err(boolean_err);
     let Some(made) = unproved(difference)? else {
         return Ok(None);
     };
@@ -1013,7 +1011,7 @@ fn read(
         if matches!(edge.shape(), EdgeShape::Collapsed) && on_sphere(body, edge.fins()) {
             continue;
         }
-        let Some([fa, fb]) = fins(body, e) else {
+        let Some([fa, fb]) = body.edge_face_pair(e) else {
             return Ok(None);
         };
         let (Some(&a), Some(&b)) = (of_face.get(&fa), of_face.get(&fb)) else {
@@ -1205,6 +1203,7 @@ mod tests {
         let doc = Document::default();
         let mut p = PlainCx::new();
         let mut cx = p.cx(&doc);
+        let shut = BTreeSet::new();
         let w = 1.0;
         for (r, left) in [
             (1.1, 0.1),
@@ -1215,7 +1214,7 @@ mod tests {
             (0.4, 0.0),
         ] {
             let body = domed(r, &mut cx);
-            let made = by_terms(&body, &BTreeSet::new(), -w, &mut cx)
+            let made = by_terms(&body, &shut, Outer::own(&body, &shut), -w, &mut cx)
                 .unwrap()
                 .unwrap_or_else(|| panic!("dome {r}: no reading"));
             let ball = 4.0 / 3.0 * PI * left * left * left;
@@ -1234,9 +1233,10 @@ mod tests {
         let doc = Document::default();
         let mut p = PlainCx::new();
         let mut cx = p.cx(&doc);
+        let shut = BTreeSet::new();
         let body = domed(3.0, &mut cx);
         for w in [5.0, 10.0] {
-            let made = by_terms(&body, &BTreeSet::new(), -w, &mut cx).unwrap();
+            let made = by_terms(&body, &shut, Outer::own(&body, &shut), -w, &mut cx).unwrap();
             assert!(made.is_none(), "wall {w}");
         }
     }
@@ -1250,6 +1250,7 @@ mod tests {
         let doc = Document::default();
         let mut p = PlainCx::new();
         let mut cx = p.cx(&doc);
+        let shut = BTreeSet::new();
         for gap in [1e-2, 1e-3] {
             let base = domed(3.0, &mut cx);
             let hole = cylinder(&at(3.0, 3.0, 1.5), mm(0.02), mm(20.0), &mut cx);
@@ -1259,20 +1260,30 @@ mod tests {
             };
             let through = cylinder(&at(3.0, 3.0, -1.0), mm(0.02), mm(20.0), &mut cx);
             let covered = cut(&base, &through.unwrap().body, &mut cx);
-            let made = by_terms(&covered, &BTreeSet::new(), -0.1, &mut cx).unwrap();
+            let made =
+                by_terms(&covered, &shut, Outer::own(&covered, &shut), -0.1, &mut cx).unwrap();
             assert!(made.is_some(), "the hole right through reads");
             let body = cut(&base, &hole.unwrap().body, &mut cx);
             let body = cut(&body, &ball.unwrap().body, &mut cx);
             assert!(Samples::of(&body).0.len() > 12);
-            let made = by_terms(&body, &BTreeSet::new(), -0.1, &mut cx).unwrap();
+            let made = by_terms(&body, &shut, Outer::own(&body, &shut), -0.1, &mut cx).unwrap();
             assert!(made.is_none(), "gap {gap}");
             let none = |_: &Brep| Samples(Vec::new());
-            let made = sampled(&covered, &BTreeSet::new(), -0.1, none, &mut cx).unwrap();
+            let made = sampled(
+                &covered,
+                &shut,
+                Outer::own(&covered, &shut),
+                -0.1,
+                none,
+                &mut cx,
+            )
+            .unwrap();
             assert!(
                 made.is_some(),
                 "the hole right through reads without points"
             );
-            let made = sampled(&body, &BTreeSet::new(), -0.1, none, &mut cx).unwrap();
+            let made =
+                sampled(&body, &shut, Outer::own(&body, &shut), -0.1, none, &mut cx).unwrap();
             assert!(made.is_none(), "gap {gap} without points");
         }
     }

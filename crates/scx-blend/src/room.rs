@@ -112,6 +112,7 @@ use scx_check::{CheckError, Finding, Undecided, Why};
 use scx_curve::{Curve, CurveError, Inversion};
 use scx_num::budget::{Budget, Exhausted, Stop};
 use scx_num::cert::{DecisionSite, Owed};
+use scx_num::domain::ParamDomain;
 use scx_num::units::{Accuracy, Length, coincident};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
@@ -119,7 +120,7 @@ use scx_ssi::general::March;
 use scx_surface::Surface;
 use scx_surface::blend::{Section, Size};
 
-use crate::{InsertError, MadeBlend, MadeFace, MadeFill};
+use crate::{InsertError, MadeBlend, MadeCorner, MadeFace};
 
 /// The new face that breaks through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +134,7 @@ pub enum Breaker {
     },
     /// A face of a setback corner's fill.
     Fill {
-        /// The corner's vertex (as [`MadeFill::vertex`]).
+        /// The corner's vertex (as [`MadeCorner::vertex`]).
         vertex: VertexId,
     },
 }
@@ -527,6 +528,7 @@ fn supports(face: Face<'_>, m: &MadeFace) -> BTreeSet<FaceId> {
     let on: &[scx_surface::blend::Support] = match m.blend() {
         MadeBlend::Rolled(b) => b.supports(),
         MadeBlend::OnEdge(e) => core::slice::from_ref(e.support()),
+        MadeBlend::Filled { .. } => &[],
     };
     face.loops()
         .flat_map(scx_brep::Loop::uses)
@@ -564,8 +566,10 @@ fn vertices(face: Face<'_>) -> BTreeSet<VertexId> {
 /// and further than the zone from every edge the blend bounds the face by, puts the loop
 /// outside (row `PF7372`: a mouth touching the contact line may have any of its points there,
 /// its first vertex too, which says nothing of its side). A middle is asked of a curve the face
-/// uses once alone; a pole has no place in the chart. A loop whose place the enclosures do
-/// not decide is taken to be inside.
+/// uses once alone; a pole has no place in the chart. A point is asked in the wall's domain
+/// where that moves it by no more than `zone` ([`held`]): a mouth that starts on the wall's seam,
+/// `-2e-14` where the net begins at 0, was outside every region of it (row `PF9237`). A loop
+/// whose place the enclosures do not decide is taken to be inside.
 ///
 /// # Errors
 ///
@@ -615,6 +619,7 @@ fn swallowed(
             };
             let ats = (i == 0).then_some(start).into_iter().chain(middle);
             for at in ats {
+                let at = held(face.surface(), at, zone);
                 let side = by_blend
                     .contains_uv(at)
                     .or_else(|| with_others.contains_uv(at));
@@ -627,6 +632,25 @@ fn swallowed(
         }
     }
     Ok(false)
+}
+
+/// `at`, a point of a face's own loop, held in the bounded ends of its surface's domain where
+/// that is proved to move it by no more than `zone` in space: a loop along a net's side may stand
+/// past it by a rounding, where every point reads as outside. A point further past, or whose move
+/// has no enclosure, is on the surface's continuation and stays.
+// perf: PF9223: one jet's enclosure over a box of a rounding's width, only for a point past the domain
+fn held(surface: &Surface, at: Point2, zone: f64) -> Point2 {
+    let domain = surface.domain();
+    let hold = |d: &ParamDomain, x: f64| match d {
+        ParamDomain::Bounded(e) => x.clamp(e.min(), e.max()),
+        _ => x,
+    };
+    let to = Point2::new(hold(&domain.u, at.x), hold(&domain.v, at.y));
+    if to != at && surface.displacement(at, to).is_some_and(|d| d <= zone) {
+        to
+    } else {
+        at
+    }
 }
 
 /// Whether `p` lies within `zone` of an edge between one of `loops` and a face of `new`.
@@ -660,7 +684,7 @@ fn beside(
 }
 
 /// The room check of one pass (module docs) on its blended body `out`, whose new faces are
-/// `made` and `fills`', with `changes` from the pass's body to `out`.
+/// `made` and the fills of `corners`, with `changes` from the pass's body to `out`.
 ///
 /// # Errors
 ///
@@ -669,14 +693,14 @@ pub(crate) fn room(
     out: &Brep,
     changes: &Changes,
     made: &[MadeFace],
-    fills: &[MadeFill],
+    corners: &[MadeCorner],
     budget: &mut Budget,
     cx: &mut Cx<'_>,
 ) -> Result<(), InsertError> {
     let made_ids: BTreeSet<FaceId> = made
         .iter()
         .map(MadeFace::face)
-        .chain(fills.iter().flat_map(|f| f.faces().iter().copied()))
+        .chain(crate::made_corner::fill_faces(corners))
         .collect();
     let beside: BTreeSet<FaceId> = made_ids
         .iter()
@@ -693,7 +717,7 @@ pub(crate) fn room(
             });
         }
     }
-    breaks(out, changes, made, fills, budget, cx)
+    breaks(out, changes, made, corners, budget, cx)
 }
 
 /// The crossing half of [`room`]: whether a new face of `out` breaks through a wall. Asked
@@ -708,12 +732,12 @@ pub(crate) fn breaks(
     out: &Brep,
     changes: &Changes,
     made: &[MadeFace],
-    fills: &[MadeFill],
+    corners: &[MadeCorner],
     budget: &mut Budget,
     cx: &mut Cx<'_>,
 ) -> Result<(), InsertError> {
     let stop = cx.stop;
-    let new = new_faces(made, fills);
+    let new = new_faces(made, corners);
     let made_ids: BTreeSet<FaceId> = new.iter().map(|&(id, _)| id).collect();
     let mut pairs = BTreeSet::new();
     // (new face, neighbour) pairs asked under row BL28, in debug builds only: everything of
@@ -899,8 +923,8 @@ pub(crate) fn breaks(
     Err(refusal(out, (face, by), at, depth, opens))
 }
 
-/// The faces a blend made, each with what it is the face of.
-pub(crate) fn new_faces(made: &[MadeFace], fills: &[MadeFill]) -> Vec<(FaceId, Breaker)> {
+/// The faces a blend made, its rounds' and its fills', each with what it is the face of.
+pub(crate) fn new_faces(made: &[MadeFace], corners: &[MadeCorner]) -> Vec<(FaceId, Breaker)> {
     let rounds = made.iter().map(|m| {
         let by = Breaker::Round {
             edge: m.edge(),
@@ -908,7 +932,7 @@ pub(crate) fn new_faces(made: &[MadeFace], fills: &[MadeFill]) -> Vec<(FaceId, B
         };
         (m.face(), by)
     });
-    let filled = fills.iter().flat_map(|f| {
+    let filled = corners.iter().filter(|c| c.is_filled()).flat_map(|f| {
         let by = Breaker::Fill { vertex: f.vertex() };
         f.faces().iter().map(move |&id| (id, by))
     });
@@ -1283,6 +1307,29 @@ mod tests {
     use scx_testkit::bodies::made;
     use std::sync::Arc;
 
+    /// Row PF9223: a net 51 long, all but 1 of it over its first 1e-9 of `u`. 6e-15 past its slow
+    /// end is 6e-15 in space and is held; past its fast end it is 3e-4, and stays; as does a
+    /// point well past the slow end.
+    #[test]
+    fn a_point_is_held_in_the_domain_only_where_that_moves_it_by_nothing() {
+        use scx_nurbs::KnotVector;
+        use scx_nurbs_surface::NurbsSurface;
+        let u = KnotVector::new(1, vec![0.0, 0.0, 1e-9, 1.0, 1.0]).unwrap();
+        let v = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let rows = [0.0, 50.0, 51.0].map(|x| [[x, 0.0, 0.0], [x, 10.0, 0.0]]);
+        let points = scx_nurbs_surface::Net::new(3, 2, rows.concat()).unwrap();
+        let net = Surface::Nurbs(Arc::new(NurbsSurface::new(u, v, points, None).unwrap()));
+        let at = |u: f64| held(&net, Point2::new(u, 0.5), 1e-6).x;
+        let slow = 1.0 + 6e-15;
+        assert!(slow > 1.0 && at(slow) == 1.0);
+        assert_eq!(at(-6e-15), -6e-15);
+        assert_eq!(at(1.01), 1.01);
+        assert_eq!(at(0.5), 0.5);
+        // both ways at once: neither coordinate is moved alone
+        let both = Point2::new(-6e-15, slow);
+        assert_eq!(held(&net, both, 1e-6), both);
+    }
+
     /// A 10 mm block with its least corner at `at`.
     fn block(at: f64) -> Brep {
         let frame = Frame::new(Point3::new(at, at, at), Vec3::Z, Vec3::X).unwrap();
@@ -1405,7 +1452,7 @@ mod tests {
             let opts = crate::BlendOptions::default();
             let done = crate::blend_with(&part, &[ask], &opts, &mut plain.cx(&doc)).unwrap();
             let out = &done.done.body;
-            let new = new_faces(&done.made, &done.fills);
+            let new = new_faces(&done.made, &done.corners);
             let ids = new.iter().map(|&(id, _)| id).collect();
             let pairs = grown_pairs(out, &new, &ids);
             let end = flat_at(out, 1, 18.5).id();
@@ -1426,7 +1473,14 @@ mod tests {
                 let mut cx = plain.cx(&doc);
                 let mark = cx.scratch.owed_mark();
                 let changes = &done.done.changes;
-                let said = breaks(out, changes, &done.made, &done.fills, &mut budget, &mut cx);
+                let said = breaks(
+                    out,
+                    changes,
+                    &done.made,
+                    &done.corners,
+                    &mut budget,
+                    &mut cx,
+                );
                 let notes = cx.scratch.take_owed(mark);
                 let walls = notes
                     .iter()

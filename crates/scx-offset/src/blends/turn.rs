@@ -2,13 +2,17 @@
 //! Prepare one selection and require every carried blend on the new supports.
 use super::{
     AskSize, BlendWhy, Brep, Carried, Cx, Done, EdgeShape, FaceId, Length, Moves, OffsetError,
-    Picks, Section, Surface, found, rebuild, unsupported,
+    Picks, Section, Surface, flat_end, found, rebuild, unsupported,
 };
+use crate::read_nets::OwnSurfaces;
+use scx_blend::MixedPatch;
 use scx_curve::Curve;
 use scx_local::Offsetting;
 
+mod end_bevel;
 pub(super) mod mixed;
 mod stop;
+pub(crate) use stop::a_round_stops;
 
 /// A fixed selection during a drag. The original body stays borrowed by
 /// the caller, so this cannot be reused with a different set of faces.
@@ -19,7 +23,81 @@ pub(crate) struct Turn {
     corner: Option<mixed::Corner>,
 }
 
+/// The blends that follow a move of `faces`, taken off. A net round beside them that is not
+/// among those is refused by name: as an ordinary face it would stay where it is. With geometry
+/// promotion off no net is read as a round, and that plain cut is the answer (row `PF8350`).
 pub(crate) fn prepare_turn(
+    body: &Brep,
+    faces: &[FaceId],
+    chamfers: &[FaceId],
+    cx: &mut Cx<'_>,
+) -> Result<Option<Turn>, OffsetError> {
+    let mut budget = cx.budget();
+    let turn = cx.metered(&mut budget, |cx| take_off(body, faces, chamfers, cx))?;
+    let carried = turn.as_ref().map_or(&[][..], |t| &t.carried);
+    if cx.promotes() {
+        cx.metered(&mut budget, |cx| all_read(body, faces, carried, cx))?;
+    }
+    Ok(turn)
+}
+
+/// Refuse a net beside one of `faces` that is no blend of `carried` and runs on smoothly both
+/// into that face and into another, the two not smooth with each other
+/// ([`BlendWhy::Unread`]). Where they are, the net and the other are pieces of one wall that
+/// the moved face all but touches: a flat just inside a bar.
+///
+/// Two faces with no shared edge are never read as smooth, so the middle one of three smooth
+/// strips of one wall is refused too, though it is no round.
+///
+/// perf: the tangency proofs of each net beside a moved face that is not carried.
+pub(super) fn all_read(
+    body: &Brep,
+    faces: &[FaceId],
+    carried: &[Carried],
+    cx: &mut Cx<'_>,
+) -> Result<(), OffsetError> {
+    use std::collections::BTreeSet;
+    let beside = |id: FaceId| -> BTreeSet<FaceId> {
+        body.face(id)
+            .into_iter()
+            .flat_map(|f| f.uses().flat_map(|u| u.edge().fins()))
+            .map(|n| n.face)
+            .filter(|&n| n != id)
+            .collect()
+    };
+    let near: BTreeSet<_> = faces.iter().flat_map(|&id| beside(id)).collect();
+    let mut budget = cx.budget();
+    let mut smooth = |a, b| {
+        cx.metered(&mut budget, |cx| {
+            scx_local::blend::smooth_between(body, a, b, cx)
+        })
+        .map_err(OffsetError::Local)
+    };
+    for net in near {
+        if faces.contains(&net)
+            || carried.iter().any(|c| c.face == net)
+            || !body
+                .face(net)
+                .is_some_and(|f| matches!(f.surface(), Surface::Nurbs(_)))
+        {
+            continue;
+        }
+        let peers = beside(net);
+        for &moved in peers.iter().filter(|p| faces.contains(p)) {
+            if !smooth(net, moved)? {
+                continue;
+            }
+            for &other in peers.iter().filter(|&&p| p != moved) {
+                if smooth(net, other)? && !smooth(moved, other)? {
+                    return Err(unsupported(net, BlendWhy::Unread));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn take_off(
     body: &Brep,
     faces: &[FaceId],
     chamfers: &[FaceId],
@@ -36,6 +114,7 @@ pub(crate) fn prepare_turn(
     let mut carried = cx.metered(&mut budget, |cx| {
         found(
             body,
+            &OwnSurfaces::new(),
             &asks,
             Moves::Turned,
             (picks, &std::collections::BTreeSet::new()),
@@ -65,33 +144,67 @@ pub(crate) fn prepare_turn(
     if let Picks::Corner { patch, .. } = picks {
         return Err(unsupported(patch, BlendWhy::Chain));
     }
-    let (outer, _) = stop::layers(body, &carried);
-    let mut gone = swept_ends(body, outer);
-    stop::include(body, outer, faces, &mut gone)?;
+    stop::collect_ends(body, faces, &mut carried);
+    let stop::Layers {
+        outer,
+        middle,
+        inner,
+    } = stop::layers(body, &carried)?;
+    // The end triangles of nested bevels stay until their own layer.
+    // Refuse an explicitly picked triangle before any layer is removed.
+    let between = with_ends(body, &middle, faces, cx)?;
+    let inside = with_ends(body, &inner, faces, cx)?;
+    if let Some(&end) = between.iter().find(|id| inside.contains(id)) {
+        return Err(unsupported(end, BlendWhy::Supports));
+    }
+    let mut gone = swept_ends(body, &outer);
+    stop::include(body, &outer, faces, &mut gone)?;
+    flat_end::include(body, &outer, faces, &mut gone, cx)?;
+    // The upright round of two that meet runs up to the cap and the rim round ends on it: the
+    // flat's own move would swap which of them passes the other, and is not built (row PF7933).
+    let swaps = |b: &Brep, rounds: &[Carried], gone: &[FaceId]| {
+        meeting_rounds(b, rounds, gone)
+            .filter(|&(_, _, flat, over)| !over && faces.contains(&flat))
+            .map_or(Ok(()), |(_, side, ..)| {
+                Err(unsupported(side, BlendWhy::Chain))
+            })
+    };
+    swaps(body, &outer, &gone)?;
     let mut remove = |b: &Brep, ids: &[FaceId]| {
         crate::direct::stage(
             cx,
             &mut budget,
-            |cx| scx_local::delete_faces(b, ids, cx).map_err(OffsetError::Local),
+            |cx| scx_local::delete_picks_alone(b, ids, cx).map_err(OffsetError::Local),
             |d| Some(&d.report),
         )
     };
-    let mut sharp = if let Some((rim, side, flat, over)) = meeting_rounds(body, outer, &gone) {
-        // The upright round runs up to the cap and the rim round ends on it: the flat's own
-        // move would swap which of them passes the other, and is not built (row PF7933).
-        if !over && faces.contains(&flat) {
-            return Err(unsupported(side, BlendWhy::Chain));
-        }
-        let first = remove(body, &[rim])?;
-        let kept = first.changes.faces.kept(side);
-        let [next] = kept.as_slice() else {
-            return Err(unsupported(side, BlendWhy::Supports));
-        };
-        let second = remove(&first.body, &[*next])?;
-        first.then(second)
+    let mut sharp = peel(body, &outer, &gone, &mut remove)?;
+    // Under a chamfer they are the next layer, and read once it is off.
+    if middle.is_empty() {
+        swaps(&sharp.body, &inner, &inside)?;
     } else {
-        remove(body, &gone)?
-    };
+        swaps(&sharp.body, &middle, &between)?;
+        if inner.len() == 2 {
+            let bare = remove(&sharp.body, &between)?;
+            swaps(&bare.body, &inner, &inside)?;
+        }
+    }
+    // A square end can hide a round on a split tangent rail. With
+    // a bevel under another blend the rail is still split after
+    // the first removal. Read it on the stock below that bevel.
+    if let [bevel] = inner.as_ref()
+        && middle.is_empty()
+        && inside.len() > 1
+    {
+        let mut layer = vec![bevel.clone()];
+        let bare = remove(&sharp.body, &inside)?;
+        cx.metered(&mut budget, |cx| {
+            stop::uncover(&sharp.body, &bare.body, &mut layer, &asks, cx)
+        })?;
+        if layer.len() == 2 {
+            carried.push(layer.remove(0));
+        }
+    }
     if gone.len() > 1 {
         cx.metered(&mut budget, |cx| {
             stop::uncover(body, &sharp.body, &mut carried, &asks, cx)
@@ -103,6 +216,65 @@ pub(crate) fn prepare_turn(
         sharp,
         corner: None,
     }))
+}
+
+// The faces that come off with a layer: its own, the triangles its bevels end on, and its rounds'
+// flat ends.
+fn with_ends(
+    body: &Brep,
+    layer: &[Carried],
+    picks: &[FaceId],
+    cx: &Cx<'_>,
+) -> Result<Vec<FaceId>, OffsetError> {
+    let mut ids = layer.iter().map(|c| c.face).collect();
+    stop::include(body, layer, picks, &mut ids)?;
+    flat_end::include(body, layer, picks, &mut ids, cx)?;
+    Ok(ids)
+}
+
+// One layer of rounds taken off: `gone` together, or two that meet one after the other.
+fn peel(
+    body: &Brep,
+    layer: &[Carried],
+    gone: &[FaceId],
+    mut remove: impl FnMut(&Brep, &[FaceId]) -> Result<Done<scx_local::Deleted>, OffsetError>,
+) -> Result<Done<scx_local::Deleted>, OffsetError> {
+    let Some((rim, side, ..)) = meeting_rounds(body, layer, gone) else {
+        return remove(body, gone);
+    };
+    let first = remove(body, &[rim])?;
+    let kept = first.changes.faces.kept(side);
+    let [next] = kept.as_slice() else {
+        return Err(unsupported(side, BlendWhy::Supports));
+    };
+    let second = remove(&first.body, &[*next])?;
+    Ok(first.then(second))
+}
+
+// One layer taken off, `step` done on what is under it, and the layer put back.
+fn strip<K>(
+    stock: &Brep,
+    layer: &[Carried],
+    gone: &[FaceId],
+    cx: &mut Cx<'_>,
+    step: impl FnOnce(&Brep, &mut Cx<'_>) -> Result<Option<Done<K>>, OffsetError>,
+) -> Result<Done<K>, OffsetError> {
+    let mark = cx.scratch.owed_mark();
+    let off = peel(stock, layer, gone, |b, ids| {
+        scx_local::delete_picks_alone(b, ids, cx).map_err(OffsetError::Local)
+    })?;
+    let laid = (&[][..], Offsetting::Faces, MixedPatch::Current);
+    let mut done = rebuild(
+        stock,
+        &OwnSurfaces::new(),
+        layer,
+        off.kind(),
+        laid,
+        cx,
+        step,
+    )?;
+    done.settle(cx.scratch, mark);
+    Ok(done)
 }
 
 // A rim round running into a round along the flat of a cylinder.
@@ -310,7 +482,7 @@ fn move_turn(
         body,
         carried,
         sharp.kind(),
-        patch.as_slice(),
+        (patch.as_slice(), MixedPatch::Current),
         cx,
         |b, cx| step(b, cx).map(Some),
     )?;
@@ -327,22 +499,41 @@ fn apply_turn<K>(
     body: &Brep,
     carried: &[Carried],
     sharp: Done<K>,
-    bridges: &[FaceId],
+    (bridges, mixed_patch): (&[FaceId], MixedPatch),
     cx: &mut Cx<'_>,
     step: impl FnOnce(&Brep, &mut Cx<'_>) -> Result<Option<Done<K>>, OffsetError>,
 ) -> Result<Done<K>, OffsetError> {
-    let (outer, inner) = stop::layers(body, carried);
+    let stop::Layers {
+        outer,
+        middle,
+        inner,
+    } = stop::layers(body, carried)?;
+    let laid = (bridges, Offsetting::Faces, mixed_patch);
     let mut out = rebuild(
         body,
-        outer,
+        &OwnSurfaces::new(),
+        &outer,
         sharp,
-        (bridges, Offsetting::Faces),
+        laid,
         cx,
         |stock, cx| {
             if inner.is_empty() {
                 return step(stock, cx);
             }
-            super::follow(stock, inner, Offsetting::Faces, cx, step).map(Some)
+            // Recognize stops on the original body, just as restore does.
+            // Removing an outer blend can change the shape of a neighbour.
+            // perf: each layer is a removal of its own. Where the walls are nets its cut can take
+            // minutes in scx-boolean's edge and face contacts: seen on a block with four blends
+            // in a chain, an edit that was refused at once while the bevel's size was misread.
+            let inside = with_ends(body, &inner, &[], cx)?;
+            if middle.is_empty() {
+                return strip(stock, &inner, &inside, cx, step).map(Some);
+            }
+            let between = with_ends(body, &middle, &[], cx)?;
+            strip(stock, &middle, &between, cx, |base, cx| {
+                strip(base, &inner, &inside, cx, step).map(Some)
+            })
+            .map(Some)
         },
     )?;
     for c in carried {
@@ -384,8 +575,8 @@ fn bevel(body: &Brep, id: FaceId, picks: &[FaceId]) -> Option<Carried> {
         .filter_map(|u| {
             let e = u.edge();
             let EdgeShape::Curve {
-                curve: Curve::Line(_),
-                ..
+                curve: Curve::Line(line),
+                interval,
             } = e.shape()
             else {
                 return None;
@@ -394,12 +585,14 @@ fn bevel(body: &Brep, id: FaceId, picks: &[FaceId]) -> Option<Carried> {
             let Surface::Plane(p) = body.face(other)?.surface() else {
                 return None;
             };
-            let a = e.start().point();
+            // The stored vertex can be off the exact line by its
+            // recorded accuracy, especially at a tangential contact.
+            // Read both direction and setback on the straight rail.
             Some((
                 other,
                 p.frame(),
-                a,
-                (e.end().point() - a).normalized()?.as_vec(),
+                line.point(interval.mid()),
+                line.direction().normalized()?.as_vec(),
             ))
         })
         .collect();
@@ -496,19 +689,42 @@ fn upright(body: &Brep, faces: &[FaceId]) -> Option<(FaceId, [FaceId; 2])> {
     Some((wall, [*caps.first()?, *caps.last()?]))
 }
 
+/// [`heal`] of a user's pick: the bare ends of a bevel across a round's
+/// end arc go with it and are said ([`end_bevel`]). A step inside another
+/// operation asks [`heal`] itself, which takes and says nothing more.
+pub(crate) fn heal_picked(
+    body: &Brep,
+    faces: &[FaceId],
+    cx: &mut Cx<'_>,
+) -> Result<Done<scx_local::Deleted>, OffsetError> {
+    let mut picks = faces.to_vec();
+    let ends = end_bevel::include(body, &mut picks, cx.stop)?;
+    match heal(body, &picks, cx) {
+        Ok(done) => Ok(ends.say(done)),
+        Err(OffsetError::Local(error)) => Err(OffsetError::Local(ends.name(body, error))),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn heal(
     body: &Brep,
     faces: &[FaceId],
     cx: &mut Cx<'_>,
 ) -> Result<Done<scx_local::Deleted>, OffsetError> {
     let Some((wall, caps)) = upright(body, faces) else {
-        return scx_local::delete_faces(body, faces, cx).map_err(OffsetError::Local);
+        let faces = scx_blend::with_flat_ends(body, faces, cx).map_err(OffsetError::Local)?;
+        return scx_local::delete_picks_alone(body, &faces, cx).map_err(OffsetError::Local);
     };
     let lost = || unsupported(wall, BlendWhy::Supports);
     let mut budget = cx.budget();
     let mut turn = cx
-        .metered(&mut budget, |cx| prepare_turn(body, &caps, &[], cx))?
+        .metered(&mut budget, |cx| take_off(body, &caps, &[], cx))?
         .ok_or_else(lost)?;
+    // The rims must be off already. Where a blend stands on one of them
+    // only that blend is, and the heal below would meet the round itself.
+    if !stop::layers(body, &turn.carried)?.inner.is_empty() {
+        return Err(unsupported(wall, BlendWhy::Chain));
+    }
     let mut patches = Vec::new();
     for &cap in &caps {
         let mut ends = turn
@@ -535,11 +751,21 @@ pub(crate) fn heal(
     let deleted = crate::direct::stage(
         cx,
         &mut budget,
-        |cx| scx_local::delete_faces(&turn.sharp.body, &[*pick], cx).map_err(OffsetError::Local),
+        |cx| {
+            scx_local::delete_picks_alone(&turn.sharp.body, &[*pick], cx)
+                .map_err(OffsetError::Local)
+        },
         |d| Some(&d.report),
     )?;
     let sharp = turn.sharp.then(deleted);
     cx.metered(&mut budget, |cx| {
-        apply_turn(body, &turn.carried, sharp, &patches, cx, |_, _| Ok(None))
+        apply_turn(
+            body,
+            &turn.carried,
+            sharp,
+            (&patches, MixedPatch::Current),
+            cx,
+            |_, _| Ok(None),
+        )
     })
 }

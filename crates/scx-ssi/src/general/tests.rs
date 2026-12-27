@@ -409,7 +409,7 @@ fn the_answer_is_the_same_bits_every_run_and_under_any_budget_that_suffices() {
 }
 
 /// The kept cells give the bits, the work and the cut of the cells worked out again (row
-/// PF3428): each marched pair, also moved far off (into a local frame), asked with one store
+/// PF3428), and so do the kept planes: each marched pair, also moved far off (into a local frame), asked with one store
 /// in both orders, against [`intersect`] each time.
 #[test]
 fn kept_cells_give_the_same_answer_work_and_cut() {
@@ -427,9 +427,9 @@ fn kept_cells_give_the_same_answer_work_and_cut() {
             .flat_map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
             .collect::<Vec<_>>()
     };
-    for pair in marched_pairs()
-        .into_iter()
-        .flat_map(|p| [p.clone(), moved(p)])
+    // The two pipes, neither side flat, then the sphere and its flat net.
+    for (flat, pair) in (marched_pairs().into_iter().enumerate())
+        .flat_map(|(flat, p)| [(flat, p.clone()), (flat, moved(p))])
     {
         let [(a, ae), (b, be)] = &pair;
         let mut kept = super::KeptCells::new();
@@ -475,6 +475,8 @@ fn kept_cells_give_the_same_answer_work_and_cut() {
         }
         // One entry a surface: each is asked over one extent, in one frame.
         assert_eq!(kept.len(), 2);
+        // Likewise whether each is flat (row PF7284), asked once for every order and cut.
+        assert_eq!(kept.store.planes(), (2, flat));
     }
 }
 
@@ -515,6 +517,7 @@ fn kept_crossing_asks_give_the_same_answer_work_mark_and_cut() {
                         zone(),
                         false,
                         proofs,
+                        super::SideReach::Half,
                         &mut plain,
                         &Stop::new(),
                     )
@@ -532,6 +535,7 @@ fn kept_crossing_asks_give_the_same_answer_work_mark_and_cut() {
                         zone(),
                         false,
                         proofs,
+                        super::SideReach::Half,
                         &mut kept,
                         &mut used,
                         &Stop::new(),
@@ -558,6 +562,7 @@ fn kept_crossing_asks_give_the_same_answer_work_mark_and_cut() {
                         zone(),
                         false,
                         proofs,
+                        super::SideReach::Half,
                         &mut b0,
                         &Stop::new(),
                     );
@@ -573,6 +578,7 @@ fn kept_crossing_asks_give_the_same_answer_work_mark_and_cut() {
                         zone(),
                         false,
                         proofs,
+                        super::SideReach::Half,
                         &mut kept,
                         &mut b1,
                         &Stop::new(),
@@ -826,7 +832,7 @@ fn every_cause_has_a_kind_a_name_and_a_line() {
             SsiError::Uncertified { at },
             ErrorKind::Unsupported,
             "ssi_uncertified",
-            "a span through (1, 2, 3) could not be certified",
+            "a stretch of the crossing through (1, 2, 3) could not be traced",
         ),
         (
             SsiError::Refuted { at, gap: mm(0.5) },
@@ -906,6 +912,8 @@ fn a_certificate_becomes_records_with_the_callers_keys() {
         walls: None,
         read: None,
         displaced: false,
+        at_cut: false,
+        stretch: None,
     };
     let curve = c.curve.cert(reads);
     assert_eq!(
@@ -975,6 +983,7 @@ mod algebraic;
 mod apart;
 mod band_astride;
 mod beside_rim;
+mod border_node;
 mod bowed_side;
 mod corner_clip;
 mod corner_graze;
@@ -989,12 +998,14 @@ mod knot_line_graze;
 mod knot_saddle;
 mod leave_found;
 mod node_join;
+mod over_cut;
 mod own_crossing;
 mod plane;
 mod pole_floor;
 mod pole_limit;
 mod region;
 mod restated;
+mod rim_along;
 mod rim_and_crossing;
 mod rim_contact;
 mod rim_contact_start;
@@ -1010,6 +1021,9 @@ mod rim_saddle;
 mod rim_seed;
 mod rim_sliver;
 mod rim_start;
+mod rim_stray;
+mod rim_tacnode;
+mod rim_to_apex;
 mod rim_touch;
 mod rims;
 mod saddles;
@@ -1026,7 +1040,10 @@ mod tangent;
 mod through_share;
 mod tiny_windows;
 mod tube_top;
+mod walk_end_span;
+mod window_arm;
 mod window_exit;
+mod window_node;
 
 /// A procedural operand is refused at once by name, either side, with nothing spent.
 #[test]

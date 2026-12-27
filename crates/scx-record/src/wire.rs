@@ -153,7 +153,19 @@ use crate::tag::{SlotKind, Tag};
 ///   chamfer held from the edge on a link whose faces turn tangent at an end has the size tag 8,
 ///   `chords_narrowing`, its two distances followed by which ends those are (row PF5703:
 ///   `Blend::narrows`); no earlier version's chamfer narrowed, so its tag 7 names none.
-pub const FORMAT_VERSION: u16 = 34;
+/// - 35: a removed feature names the proof its volume lacks (`Removed::owed`, row PF7597): after
+///   its figures, whether there is one and its `owed` kind. The fifth version whose body layout
+///   differs. An earlier body does not say, and an amount in it may be short or its area sampled:
+///   its features read with their figures and `legacy_removed`, but one taken whole by a round, which
+///   is exact.
+/// - 36: a net may state which of its sides are points (the `pole_points` head, row PF7215): for each
+///   side nothing, the point, or that it is one to rounding in a net first saved earlier. Earlier versions
+///   wrote none, so their layout is the same; their nets keep every number, and such sides are read as
+///   the kernel of that time read them, as an estimate.
+/// - 37: adds the blend size tag 11, `angled` (row PF9077: a chamfer's distance and angle held at
+///   every station, `Size::Angled`): the distance, the angle and which support they are held at.
+///   Earlier versions wrote none, so their layout is the same.
+pub const FORMAT_VERSION: u16 = 37;
 
 /// Versions below [`FORMAT_VERSION`] this reader does not know, none of them ever written: 29 (set
 /// aside for row PF1992, whose format is 34) and 32 (row PF7730) stay unused, and 30 is reserved for

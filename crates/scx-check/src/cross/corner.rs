@@ -478,7 +478,11 @@
 //! the ball keeps within `r sqrt(1 + g^2)` of `V`, so a piece of a trim past that bounds none of
 //! them, though on a steep face it may lie over `V'`. A face's other edges lie past the ball, but
 //! the strip beside one may reach into it: there the ball's bound takes its `t (1 + s)` too,
-//! or, past the allowance, the ball stops short of the strip ([`Rims::beside_far`]). A face
+//! or, past the allowance, the ball stops short of the strip ([`Rims::beside_far`]). None of it
+//! counts where the whole edge lies farther than `r + t` from `V'` in the plane: `x` is within
+//! `t` of the projection of `F(q)`, so past `r`. That needs no slope and no height, and decides
+//! the far edges of a pole face, whose height is read over the whole reach by its largest
+//! curvature and may be bounded by hundreds of mm (row `PF8728`). A face
 //! read by its pole factor has no convex domain, and `p` is bounded there by its height:
 //! within `2 (t + H)` of `F`, `H` the most the face rises from the plane in its reach.
 //!
@@ -1382,25 +1386,37 @@ const GROWTH_SAMPLES: usize = 8;
 /// a ball past it is only left open, never decided.
 const MOST_GROWTH: f64 = 1024.0;
 
-/// How far [`graph_domain`] grows the face's cells, in cells of [`near_cells`]'s finest size
-/// (each `cell` wide in `u` and `v`; counted in the longer of the two sides), chosen once from
-/// the geometry before anything is proved
+/// What [`domain_growth`] divides the distance to `K`'s boundary by. A choice of method, as the
+/// growth is: `covers` and [`one_to_one`] prove the domain either way.
+#[derive(Clone, Copy, Debug)]
+enum Stretch {
+    /// `J`'s least singular value, on both axes: room to spare along the faster one, which a
+    /// curved face's images take up.
+    Least,
+    /// Each axis's own: how far apart the images of two lines of constant `u` a unit apart lie,
+    /// `|det J| / |P_v|`, and of constant `v`, `|det J| / |P_u|`. Read only where [`Least`] proves
+    /// no graph. A round 14.4 mm a unit along its run and 1.8 across it was grown past the end
+    /// of the run eight times as far as `K` asked, where the polynomial of its short last span
+    /// turns back (row `PF7563`).
+    ///
+    /// [`Least`]: Stretch::Least
+    Each,
+}
+
+/// How far [`graph_domain`] grows the face's cells in `u` and in `v`, `cell` the sides of
+/// [`near_cells`]'s finest cell, chosen once from the geometry before anything is proved
 /// (row `PF2923`): the polygon's boundary must map off `K`, and `K`, a convex hull, reaches
 /// past the image of a face whose trim or domain end bends away from it (1207's V15: the
 /// strip's end `v = 1` bends off the face, and `K` holds a lens up to 0.14 wide past it).
 /// For each point `q` read along the sides of the cells' hull `U0` ([`GROWTH_SAMPLES`] a
-/// side) whose image `P(q)` lies in `K`, the distance from `P(q)` to `K`'s boundary over
-/// `sigma` is about how far in uv `q` must move for its image to leave `K`. `sigma` is the
-/// least singular value of `P`'s Jacobian at one point, the middle of `U0`'s box: an
-/// estimate of how much `P` stretches near there, not a bound on its stretch over `U`
-/// (review chart-review-5 N3). Being the least singular value, it bounds the stretch along
-/// `u` and along `v` alike from below, so one uv distance moves `q` far enough along either
-/// axis (rows `PF3031`, `PF3033`: on a face whose cells are far longer one way, a torus round
-/// beside a notch at 1e-7 by 1e-4 in uv or a fill patch's corner 15 times longer in `u`, the
-/// distance counted in the shorter side and grown in cells of each side grew `U` past where
-/// the face's continuation is a graph, or past [`MOST_GROWTH`], and the corner's ball was
-/// left open). The growth is the largest such distance, in cells of the longer side, plus
-/// [`LEAST_GROWTH`] so the boundary clears `K` (the least growth alone where the Jacobian
+/// side) whose image `P(q)` lies in `K`, the distance from `P(q)` to `K`'s boundary, over how
+/// far `P` stretches a unit of uv ([`Stretch`]), `J` the Jacobian of `P` at one point, the
+/// middle of `U0`'s box: an estimate of how much `P` stretches near there, not a bound on its
+/// stretch over `U` (review chart-review-5 N3). The growth is the largest such distance, a uv
+/// length on each axis (rows `PF3031`, `PF3033`: counted in cells of each side it grew `U` past
+/// where the face's continuation is a graph, or past [`MOST_GROWTH`], on a face whose cells are
+/// far longer one way), plus [`LEAST_GROWTH`] cells of each axis so the boundary clears `K` (the
+/// least growth alone where the Jacobian
 /// is not read or is singular; a point whose `P` is not read adds nothing). A choice of
 /// method, not a bound: too little leaves the boundary's image on `K` and `covers` fails;
 /// too much reaches where the surface is not proved one to one (the G2 corner's fill, row
@@ -1411,28 +1427,35 @@ const MOST_GROWTH: f64 = 1024.0;
 /// for a `U` many periods or many charts wide, read piece by piece before its proof fails.
 /// perf: one point enclosure per point read and one first-order enclosure.
 fn domain_growth(
+    by: Stretch,
     s: &Surface,
     u0: &[Point2],
     k: &[Point2],
     cell: (f64, f64),
     v: Point3,
     [e1, e2]: [Vec3; 2],
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
+    let least = (LEAST_GROWTH * cell.0, LEAST_GROWTH * cell.1);
     let Some(j) = span(u0)
         .and_then(|b| Extent2d::from_bounds(b.mid().x, b.mid().y, b.mid().x, b.mid().y))
         .and_then(|m| s.jet1_over(m))
     else {
-        return Some(LEAST_GROWTH);
+        return Some(least);
     };
     let (su, sv) = (j.su.map(Ivl::mid), j.sv.map(Ivl::mid));
     let (a, b, c, d) = (su.dot(e1), sv.dot(e1), su.dot(e2), sv.dot(e2));
-    // The least singular value of [[a, b], [c, d]]: |det| over the larger one.
-    let frob = a * a + b * b + c * c + d * d;
     let det = (a * d - b * c).abs();
-    let larger = (0.5 * (frob + ((frob * frob - 4.0 * det * det).max(0.0)).sqrt())).sqrt();
-    let sigma = det / larger;
-    if !(sigma.is_finite() && sigma > 0.0) {
-        return Some(LEAST_GROWTH);
+    let (hu, hv) = match by {
+        Stretch::Least => {
+            // The least singular value of [[a, b], [c, d]]: |det| over the larger one.
+            let frob = a * a + b * b + c * c + d * d;
+            let larger = (0.5 * (frob + ((frob * frob - 4.0 * det * det).max(0.0)).sqrt())).sqrt();
+            (det / larger, det / larger)
+        }
+        Stretch::Each => (det / fmath::hypot(b, d), det / fmath::hypot(a, c)),
+    };
+    if !(hu.is_finite() && hu > 0.0 && hv.is_finite() && hv > 0.0) {
+        return Some(least);
     }
     let mut most = 0.0_f64;
     let along = u0.iter().enumerate().flat_map(|(i, &p)| {
@@ -1461,12 +1484,12 @@ fn domain_growth(
             .fold(f64::INFINITY, f64::min);
         most = most.max(to_edge);
     }
-    let growth = most / sigma / cell.0.max(cell.1);
-    if !growth.is_finite() {
-        return Some(LEAST_GROWTH);
+    let (gu, gv) = (most / hu, most / hv);
+    let cells = gu.max(gv) / cell.0.max(cell.1);
+    if !cells.is_finite() {
+        return Some(least);
     }
-    let growth = growth + LEAST_GROWTH;
-    (growth <= MOST_GROWTH).then_some(growth)
+    (cells + LEAST_GROWTH <= MOST_GROWTH).then_some((gu + least.0, gv + least.1))
 }
 
 /// The plane's coordinates `P(u) = ((S(u) - v) . e1, (S(u) - v) . e2)` of surface `s` over
@@ -1782,7 +1805,7 @@ fn graph_domain(
     bx: Extent2d,
     cells: &[(Extent2d, Option<Extent3d>)],
     foot: Point2,
-    growth: impl FnOnce(&[Point2], (f64, f64)) -> Option<f64>,
+    growth: impl FnOnce(&[Point2], (f64, f64)) -> Option<(f64, f64)>,
     covers: impl Fn(&[Point2]) -> bool,
 ) -> Option<Vec<Point2>> {
     let finest = 1.0 / f64::from(1_u32 << NEAR_CELL_HALVINGS);
@@ -1796,14 +1819,11 @@ fn graph_domain(
             .flat_map(|&(c, _)| corners_of(c))
             .chain(std::iter::once(foot)),
     );
-    let growth = growth(&u0, cell)?;
-    // The distance [`domain_growth`] chose, one uv length on both axes, and the least growth
-    // in each axis's own cells (rows `PF3031`, `PF3033`).
+    // A uv length on each axis ([`domain_growth`]).
     // perf: on long cells the domain now holds where it did not, so more balls are proved
     // and their holes cut; rig booleans/4431 +1.61% (92.95e9 -> 94.45e9 instructions),
     // docs/research/88 "check-undecided-1 slice 1".
-    let along = (growth - LEAST_GROWTH).max(0.0) * cell.0.max(cell.1);
-    let (gu, gv) = (along + LEAST_GROWTH * cell.0, along + LEAST_GROWTH * cell.1);
+    let (gu, gv) = growth(&u0, cell)?;
     let grow = |c: Extent2d| {
         Extent2d::from_bounds(
             c.x_min() - gu,
@@ -2298,14 +2318,83 @@ fn far_end(faces: [Face<'_>; 2], vertex: VertexId, v: Point3) -> Option<f64> {
 /// A choice of method: the ball is any radius that leaves each edge before it ends.
 const FAR_SHARE: f64 = 0.9;
 
+/// A crossing pair's bands, corner balls and holes can all ask how the same
+/// NURBS edge leaves the same ball. Keep the last answer per oriented end.
+/// The pair belongs to one immutable body. The edge, vertex, end, centre and
+/// radius therefore fix both the run (even through a pass-through vertex)
+/// and every input of `leaving`. Neither calculation uses the proof budget.
+#[derive(Default)]
+pub(super) struct KeptCorners {
+    ends: std::collections::BTreeMap<(EdgeId, VertexId, bool), Departure>,
+    graphs: std::collections::BTreeMap<(scx_brep::FaceId, VertexId), KeptGraph>,
+}
+
+struct Departure {
+    ball: [u64; 4],
+    directions: Vec<Vec3<Ivl>>,
+}
+
+/// A band can ask for the same chart as the corner it leads to.
+/// Keep only a successful graph, for the same net, trim and exact box,
+/// foot, reach, centre, allowance and projection frame. No decision
+/// about a pair, the gap or a ball is reused.
+struct KeptGraph {
+    net: std::sync::Arc<scx_nurbs_surface::NurbsSurface<3>>,
+    inputs: [u64; 20],
+    graph: Graph,
+}
+
+impl KeptCorners {
+    fn directions(
+        &mut self,
+        edge: Edge<'_>,
+        vertex: VertexId,
+        start: bool,
+        v: Point3,
+        r: f64,
+    ) -> Option<Vec<Vec3<Ivl>>> {
+        let EdgeShape::Curve { curve, .. } = edge.shape() else {
+            return None;
+        };
+        let read = || leaving(curve, run(edge, vertex, start, v, r)?, start, v, r);
+        if !matches!(curve, Curve::Nurbs(_)) {
+            return read();
+        }
+        let key = (edge.id(), vertex, start);
+        let ball = [v.x, v.y, v.z, r].map(f64::to_bits);
+        let ends = &mut self.ends;
+        if let Some(d) = ends.get(&key)
+            && d.ball == ball
+        {
+            return Some(d.directions.clone());
+        }
+        let directions = read()?;
+        ends.insert(
+            key,
+            Departure {
+                ball,
+                directions: directions.clone(),
+            },
+        );
+        Some(directions)
+    }
+}
+
 /// Face `f`'s passage through `vertex` (at `v`), or `None` where it is not one plain pass
 /// (module doc).
-fn passage(f: Face<'_>, vertex: VertexId, v: Point3, r: f64) -> Option<Passage> {
-    passage_of(pass_uses(f, vertex)?, vertex, v, r)
+fn passage(
+    corner_reads: &mut KeptCorners,
+    f: Face<'_>,
+    vertex: VertexId,
+    v: Point3,
+    r: f64,
+) -> Option<Passage> {
+    passage_of(corner_reads, pass_uses(f, vertex)?, vertex, v, r)
 }
 
 /// The passage of one pass `(w, u)` (its out use and in use, [`passes`]) through `vertex`.
 fn passage_of(
+    corner_reads: &mut KeptCorners,
     (w, u): (scx_brep::Use<'_>, scx_brep::Use<'_>),
     vertex: VertexId,
     v: Point3,
@@ -2330,7 +2419,7 @@ fn passage_of(
         } else {
             interval.max()
         };
-        let d = leaving(curve, run(e, vertex, at_start, v, r)?, at_start, v, r)?;
+        let d = corner_reads.directions(e, vertex, at_start, v, r)?;
         let at = curve.point(tv);
         if let (Some(slot), Some(x)) = (edges.get_mut(k), ends.get_mut(k)) {
             *slot = (d, (at - v).length());
@@ -3266,7 +3355,7 @@ impl<'a> Rims<'a> {
                     off.max(split_lower(m.v, curve, lo, hi, want, CAP_DEPTH))
                 }
             };
-            if off > want {
+            if off > want || self.off_the_plane_disc(x, r + allowance(x, self.zone), m) {
                 continue;
             }
             let t = trim_bound(x, [None], self.zone)?;
@@ -3283,6 +3372,49 @@ impl<'a> Rims<'a> {
             }
         }
         (r > m.inner).then_some((r, widest))
+    }
+
+    /// Whether every point of use `x`'s edge is proved to lie farther than `want` from the
+    /// vertex in the plane (module doc, "A face ends at its trims"): with `want` the ball's radius
+    /// and the most the trim lies from the edge, no point of the strip between them lies over the
+    /// ball, however high the face may rise.
+    // perf: up to `CAP_DEPTH` halvings of an edge the bound in space leaves.
+    fn off_the_plane_disc(&self, x: scx_brep::Use<'a>, want: f64, m: &Reach<'_>) -> bool {
+        let clear = |b: Option<Extent2d>| {
+            b.is_some_and(|b| {
+                let (px, py) = (
+                    Ivl::new(b.x_min(), b.x_max()),
+                    Ivl::new(b.y_min(), b.y_max()),
+                );
+                let near = (px.mig() * px.mig() + py.mig() * py.mig()).sqrt();
+                near * (1.0 - 4.0 * f64::EPSILON) > want
+            })
+        };
+        let (curve, over) = match x.edge().shape() {
+            EdgeShape::Collapsed => {
+                let held = Extent3d::from_point(x.edge().start().point());
+                return clear(held.and_then(|b| plane_box(b, m.v, self.axes)));
+            }
+            EdgeShape::Curve { curve, interval } => (curve, (interval.min(), interval.max())),
+        };
+        let mut todo = vec![(over, CAP_DEPTH)];
+        while let Some(((lo, hi), depth)) = todo.pop() {
+            let p = curve.enclose_over(lo, hi);
+            let held = Extent3d::from_bounds(p.x.lo, p.y.lo, p.z.lo, p.x.hi, p.y.hi, p.z.hi);
+            if clear(held.and_then(|b| plane_box(b, m.v, self.axes))) {
+                continue;
+            }
+            let mid = 0.5 * (lo + hi);
+            // A half whose own middle is within `want` is never proved past it.
+            let q = curve.point(mid) - m.v;
+            let [qx, qy] = self.axes.map(|e| q.dot(e));
+            if depth == 0 || !(lo < mid && mid < hi) || fmath::hypot(qx, qy) <= want {
+                return false;
+            }
+            todo.push(((lo, mid), depth - 1));
+            todo.push(((mid, hi), depth - 1));
+        }
+        true
     }
 }
 
@@ -3515,6 +3647,7 @@ pub(super) fn runs_on(
 /// parameters (a blend's placed net, row `PF1653`).
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn local(
+    corner_reads: &mut KeptCorners,
     body: &Brep,
     [a, b]: [Face<'_>; 2],
     [sa, sb]: [&Surface; 2],
@@ -3701,22 +3834,23 @@ pub(super) fn local(
     if r.is_nan() || r <= room {
         return Local::Open;
     }
-    let main = |ways: &[(scx_brep::Use<'_>, scx_brep::Use<'_>)], i: usize| {
-        ways.get(i).and_then(|&p| passage_of(p, vertex, v, r))
+    let mut main = |ways: &[(scx_brep::Use<'_>, scx_brep::Use<'_>)], i: usize| {
+        ways.get(i)
+            .and_then(|&p| passage_of(corner_reads, p, vertex, v, r))
     };
     let (Some(pa), Some(pb)) = (main(&ways_a, ia), main(&ways_b, ib)) else {
         return Local::Open;
     };
     // Each face's other passes, each with its gap piece (module doc, "A face passing twice").
-    let others = |ways: &[(scx_brep::Use<'_>, scx_brep::Use<'_>)],
-                  js: &[Option<Jump>],
-                  i: usize|
+    let mut others = |ways: &[(scx_brep::Use<'_>, scx_brep::Use<'_>)],
+                      js: &[Option<Jump>],
+                      i: usize|
      -> Option<Vec<(Passage, Option<Jump>)>> {
         ways.iter()
             .zip(js)
             .enumerate()
             .filter(|&(k, _)| k != i)
-            .map(|(_, (&p, &j))| Some((passage_of(p, vertex, v, r)?, j)))
+            .map(|(_, (&p, &j))| Some((passage_of(corner_reads, p, vertex, v, r)?, j)))
             .collect()
     };
     let (Some(xa), Some(xb)) = (others(&ways_a, &jas, ia), others(&ways_b, &jbs, ib)) else {
@@ -3832,7 +3966,9 @@ pub(super) fn local(
             return Local::Open;
         }
         // `K` read coarse first, then fine where no graph is proved over the coarse one.
-        // perf: a ball proved over the coarse `K` reads its face's trim to 5 halvings, not 7.
+        // perf: a ball proved over the coarse `K` reads its face's trim to 5 halvings, not 7. The
+        // domain grown by each axis's own stretch (row `PF7563`) is read only for a face left with
+        // no graph over either.
         let read_cells =
             [NEAR_FIRST_HALVINGS, NEAR_CELL_HALVINGS].map(|h| (h, std::cell::OnceCell::new()));
         let cells_k = |tier: usize| {
@@ -3859,22 +3995,75 @@ pub(super) fn local(
         };
         // The box's graph is read once for both `K`s (review chart-review-5 N2).
         let boxed = std::cell::OnceCell::new();
-        let graph = |tier: usize| {
+        let graph = |tier: usize, by: Stretch| {
             let covers_k = |u: &[Point2]| {
                 cells_k(tier).is_some_and(|(_, hull)| covers(s, u, hull, v, [e1, e2]))
             };
             let near = || {
                 let (cells, hull) = cells_k(tier)?;
-                let growth = |u0: &[Point2], cell| domain_growth(s, u0, hull, cell, v, [e1, e2]);
+                let growth =
+                    |u0: &[Point2], cell| domain_growth(by, s, u0, hull, cell, v, [e1, e2]);
                 graph_domain(wide, cells, foot, growth, covers_k)
             };
             graph_over(s, wide, foot, [e1, e2, n], &boxed, covers_k, near)
+        };
+        let read = || {
+            graph(0, Stretch::Least)
+                .or_else(|| graph(1, Stretch::Least))
+                .or_else(|| graph(0, Stretch::Each))
+                .or_else(|| graph(1, Stretch::Each))
+        };
+        let found = match (s, [a, b].get(k), charts.get(k)) {
+            (Surface::Nurbs(net), Some(face), Some(None)) => {
+                let key = (face.id(), vertex);
+                let inputs = [
+                    wide.x_min(),
+                    wide.y_min(),
+                    wide.x_max(),
+                    wide.y_max(),
+                    foot.x,
+                    foot.y,
+                    past,
+                    allowed,
+                    v.x,
+                    v.y,
+                    v.z,
+                    e1.x,
+                    e1.y,
+                    e1.z,
+                    e2.x,
+                    e2.y,
+                    e2.z,
+                    n.x,
+                    n.y,
+                    n.z,
+                ]
+                .map(f64::to_bits);
+                if let Some(g) = corner_reads.graphs.get(&key)
+                    && std::sync::Arc::ptr_eq(&g.net, net)
+                    && g.inputs == inputs
+                {
+                    Some(g.graph)
+                } else {
+                    read().inspect(|&graph| {
+                        corner_reads.graphs.insert(
+                            key,
+                            KeptGraph {
+                                net: net.clone(),
+                                inputs,
+                                graph,
+                            },
+                        );
+                    })
+                }
+            }
+            _ => read(),
         };
         let Some(Graph {
             h,
             up,
             grad: (gx, gy),
-        }) = graph(0).or_else(|| graph(1))
+        }) = found
         else {
             return Local::Open;
         };
@@ -5919,7 +6108,7 @@ fn vanishing_reach(f: Face<'_>, vertex: VertexId, allowed: f64) -> Option<f64> {
     if !vanishes_at(f, vertex) {
         return None;
     }
-    let r = (2.0 * rho.mm() * allowed).sqrt();
+    let r = (2.0 * bs.scale()? * rho.mm() * allowed).sqrt();
     (r.is_finite() && r > 0.0).then_some(r)
 }
 
@@ -5977,8 +6166,13 @@ pub(super) fn vanishing_run(
     let Surface::Nurbs(net) = s else {
         return out;
     };
-    let supports = bs.base().blend().supports();
-    let [s0, s1] = [supports[0].surface(), supports[1].surface()];
+    // the supports where the face stands (row PF8767)
+    let [Some(s0), Some(s1)] = bs.base().blend().supports().each_ref().map(|s| {
+        let placed = s.surface().transformed(bs.place());
+        placed.ok().map(|(s, _)| s)
+    }) else {
+        return out;
+    };
     let theirs: Vec<VertexId> = g
         .loops()
         .flat_map(|l| l.uses().map(|u| u.start().id()).collect::<Vec<_>>())
@@ -6006,7 +6200,7 @@ pub(super) fn vanishing_run(
             };
             let run = Run {
                 net,
-                sups: [s0, s1],
+                sups: [&s0, &s1],
                 allowed,
                 dir,
                 stop,
@@ -6701,6 +6895,7 @@ fn edge_lower(v: Point3, curve: &Curve, bx: &[Ivl; 3]) -> f64 {
 /// `None` where the face does not pass the vertex plainly, a speed is not finite or the
 /// foot lies too far.
 pub(super) fn hole(
+    corner_reads: &mut KeptCorners,
     f: Face<'_>,
     s: &Surface,
     uv: Extent2d,
@@ -6710,7 +6905,7 @@ pub(super) fn hole(
     toward: &[Extent2d],
     kept: &mut KeptSpeeds,
 ) -> Option<Extent2d> {
-    let p = passage(f, vertex, at, r)?;
+    let p = passage(corner_reads, f, vertex, at, r)?;
     // Where the face's seam runs into the vertex, the hole runs on past the box's end across
     // it ([`across_seam`]); [`seam_copies`] carries it to the other end.
     // The runs are read beside the foot ([`runs_about`], row `PF2838`).
@@ -7658,6 +7853,43 @@ mod tests {
     }
     use super::*;
 
+    #[test]
+    fn a_kept_departure_is_for_one_edge_end_and_one_ball() {
+        let doc = scx_brep::Document::default();
+        let Ok(body) = scx_record::read_text(
+            include_str!("../../tests/data/loft_tangent_tip.scx.txt"),
+            &doc,
+            scx_record::Limits::default(),
+        ) else {
+            panic!("the loft is read")
+        };
+        let mut kept = KeptCorners::default();
+        let mut checked = 0;
+        for e in body.edges() {
+            let EdgeShape::Curve {
+                curve: curve @ Curve::Nurbs(_),
+                ..
+            } = e.shape()
+            else {
+                continue;
+            };
+            for (start, end) in [(true, e.start()), (false, e.end())] {
+                let id = end.id();
+                let at = end.point();
+                for r in [0.1, 0.1, 0.5, 0.5, 0.1, 100.0] {
+                    let fresh = run(e, id, start, at, r)
+                        .and_then(|over| leaving(curve, over, start, at, r));
+                    assert_eq!(kept.directions(e, id, start, at, r), fresh);
+                    if fresh.is_some() {
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+        assert!(kept.ends.len() > 1);
+    }
+
     /// Row PF2913: a hole's copy a period across a seam holds the hole's points moved
     /// exactly. The hole's low side plus the period rounds up by an ulp (checked by the exact
     /// sum's error term), so a copy moved without rounding outward would lose the moved side.
@@ -8288,23 +8520,25 @@ mod tests {
         let k = corners_of(about).to_vec();
         let u0 = corners_of(cell).to_vec();
         let step = 1.28 / f64::from(1_u32 << NEAR_CELL_HALVINGS);
-        let growth = domain_growth(&plane, &u0, &k, (step, step), v, frame);
+        let growth = domain_growth(Stretch::Least, &plane, &u0, &k, (step, step), v, frame);
+        let far = 1.0 + 2.0 * step;
         assert!(
-            growth.is_some_and(|g| (g - 102.0).abs() < 1e-6),
+            growth.is_some_and(|(u, v)| (u - far).abs() < 1e-8 && (v - far).abs() < 1e-8),
             "{growth:?}"
         );
         let covers_k = |u: &[Point2]| covers(&plane, u, &k, v, frame);
         let cells = [(cell, plane.box_over(cell))];
         let foot = Point2::new(0.0, 0.0);
-        assert!(graph_domain(bx, &cells, foot, |_, _| Some(LEAST_GROWTH), covers_k).is_none());
-        let chosen = |u: &[Point2], c| domain_growth(&plane, u, &k, c, v, frame);
+        let least = |_: &[Point2], c: (f64, f64)| Some((LEAST_GROWTH * c.0, LEAST_GROWTH * c.1));
+        assert!(graph_domain(bx, &cells, foot, least, covers_k).is_none());
+        let chosen = |u: &[Point2], c| domain_growth(Stretch::Least, &plane, u, &k, c, v, frame);
         assert!(graph_domain(bx, &cells, foot, chosen, covers_k).is_some());
     }
 
     /// Rows `PF3031`, `PF3033`: on cells 20 times shorter in `v` than in `u`, the growth is
-    /// counted in the longer side (the same 102 cells as on square cells of that side), not
-    /// in the shorter one, where it would ask past [`MOST_GROWTH`] (2002 cells) and leave the
-    /// ball open; the domain grown by it leaves `K`, and grows `v` by the same uv distance.
+    /// measured against [`MOST_GROWTH`] in the longer side, not in the shorter one, where it
+    /// would ask past it (2002 cells) and leave the ball open; the domain grown by it leaves
+    /// `K`, and grows `v` by the same uv distance.
     #[test]
     fn a_domain_growth_on_long_cells_is_counted_in_the_longer_side() {
         use scx_num::frame::Frame;
@@ -8327,16 +8561,64 @@ mod tests {
         let k = corners_of(about).to_vec();
         let u0 = corners_of(cell).to_vec();
         let step = 1.28 / f64::from(1_u32 << NEAR_CELL_HALVINGS);
-        let growth = domain_growth(&plane, &u0, &k, (step, step / 20.0), v, frame);
+        let growth = domain_growth(
+            Stretch::Least,
+            &plane,
+            &u0,
+            &k,
+            (step, step / 20.0),
+            v,
+            frame,
+        );
+        let far = (1.0 + 2.0 * step, 1.0 + 0.1 * step);
         assert!(
-            growth.is_some_and(|g| (g - 102.0).abs() < 1e-6),
+            growth.is_some_and(|(u, v)| (u - far.0).abs() < 1e-8 && (v - far.1).abs() < 1e-8),
             "{growth:?}"
         );
         let covers_k = |u: &[Point2]| covers(&plane, u, &k, v, frame);
         let cells = [(cell, plane.box_over(cell))];
         let foot = Point2::new(0.0, 0.0);
-        let chosen = |u: &[Point2], c| domain_growth(&plane, u, &k, c, v, frame);
+        let chosen = |u: &[Point2], c| domain_growth(Stretch::Least, &plane, u, &k, c, v, frame);
         assert!(graph_domain(bx, &cells, foot, chosen, covers_k).is_some());
+    }
+
+    /// Row `PF7563`: a net's `x = 30 u - 10 u^2` runs on past its end `u = 1` and turns back at
+    /// 1.5. `K` reaches 0.5 past the net's corner both ways, 0.05 of `u` and 0.5 of `v`: grown by
+    /// what each axis asks, the face is a graph over `K`; grown by 0.5 along `u` as well it is
+    /// none, its image folded there.
+    #[test]
+    fn a_domain_grows_along_each_axis_by_its_own_stretch() {
+        use scx_nurbs::KnotVector;
+        use scx_nurbs_surface::{Net, NurbsSurface};
+        let knots = |d: usize| KnotVector::new(d, [vec![0.0; d + 1], vec![1.0; d + 1]].concat());
+        let points = [0.0, 15.0, 20.0].map(|x| [[x, 0.0, 0.0], [x, 1.0, 0.0]]);
+        let points = Net::new(3, 2, points.concat()).unwrap();
+        let net = NurbsSurface::new(knots(2).unwrap(), knots(1).unwrap(), points, None).unwrap();
+        let s = Surface::Nurbs(std::sync::Arc::new(net));
+        let axes = [Vec3::X, Vec3::Y];
+        let foot = Point2::new(1.0, 1.0);
+        let v = s.point(foot);
+        let cell = Extent2d::from_bounds(0.95, 0.6, 1.0, 1.0).unwrap();
+        let bx = Extent2d::from_bounds(-0.28, -0.28, 1.0, 1.0).unwrap();
+        let k = corners_of(Extent2d::from_bounds(-0.5, -0.5, 0.5, 0.5).unwrap());
+        let covers_k = |u: &[Point2]| covers(&s, u, &k, v, axes);
+        let cells = [(cell, s.box_over(cell))];
+        let read = |by: Stretch| {
+            let growth = |u0: &[Point2], c| domain_growth(by, &s, u0, &k, c, v, axes);
+            let domain = || graph_domain(bx, &cells, foot, growth, covers_k);
+            let boxed = std::cell::OnceCell::new();
+            graph_over(
+                &s,
+                cell,
+                foot,
+                [axes[0], axes[1], Vec3::Z],
+                &boxed,
+                covers_k,
+                domain,
+            )
+        };
+        assert!(read(Stretch::Each).is_some());
+        assert!(read(Stretch::Least).is_none());
     }
 
     /// Row `PF2944` (review chart-review-5 N1): a growth past [`MOST_GROWTH`] cells is not
@@ -8364,12 +8646,23 @@ mod tests {
         let k = corners_of(about).to_vec();
         let u0 = corners_of(cell).to_vec();
         let step = 0.064 / f64::from(1_u32 << NEAR_CELL_HALVINGS);
-        assert!(domain_growth(&plane, &u0, &k, (2.0 * step, 2.0 * step), v, frame).is_some());
-        assert!(domain_growth(&plane, &u0, &k, (step, step), v, frame).is_none());
+        assert!(
+            domain_growth(
+                Stretch::Least,
+                &plane,
+                &u0,
+                &k,
+                (2.0 * step, 2.0 * step),
+                v,
+                frame
+            )
+            .is_some()
+        );
+        assert!(domain_growth(Stretch::Least, &plane, &u0, &k, (step, step), v, frame).is_none());
         let covers_k = |u: &[Point2]| covers(&plane, u, &k, v, frame);
         let cells = [(cell, plane.box_over(cell))];
         let foot = Point2::new(0.0, 0.0);
-        let chosen = |u: &[Point2], c| domain_growth(&plane, u, &k, c, v, frame);
+        let chosen = |u: &[Point2], c| domain_growth(Stretch::Least, &plane, u, &k, c, v, frame);
         assert!(graph_domain(bx, &cells, foot, chosen, covers_k).is_none());
     }
 
@@ -8529,6 +8822,7 @@ mod tests {
                 panic!("both quads have edges")
             };
             local(
+                &mut KeptCorners::default(),
                 &body,
                 [a, b],
                 [a.surface(), b.surface()],
@@ -8593,6 +8887,7 @@ mod tests {
         };
         let ask = |least: f64| {
             let l = local(
+                &mut KeptCorners::default(),
                 &body,
                 [q0, q],
                 [q0.surface(), q.surface()],
@@ -8644,6 +8939,7 @@ mod tests {
             panic!("both quads have edges")
         };
         let Local::Ball { at, r, .. } = local(
+            &mut KeptCorners::default(),
             &body,
             [q0, q],
             [q0.surface(), q.surface()],
@@ -8663,6 +8959,7 @@ mod tests {
             panic!("a quad has a box")
         };
         let Some(h) = hole(
+            &mut KeptCorners::default(),
             q0,
             q0.surface(),
             uv,
@@ -8719,6 +9016,7 @@ mod tests {
             panic!("both quads have edges")
         };
         let Local::Ball { at, r, .. } = local(
+            &mut KeptCorners::default(),
             &body,
             [q0, q],
             [q0.surface(), q.surface()],
@@ -8749,7 +9047,17 @@ mod tests {
             into(f.y, uv.y_min(), uv.y_max()),
         );
         let s = q0.surface();
-        let Some(h) = hole(q0, s, uv, middle, at, r, &[], &mut KeptSpeeds::default()) else {
+        let Some(h) = hole(
+            &mut KeptCorners::default(),
+            q0,
+            s,
+            uv,
+            middle,
+            at,
+            r,
+            &[],
+            &mut KeptSpeeds::default(),
+        ) else {
             panic!("the quad has a hole")
         };
         let cells = spent(q0, s, uv, middle, at, r, h);
@@ -8848,6 +9156,7 @@ mod tests {
             panic!("both quads have edges")
         };
         let Local::Ball { at, r, .. } = local(
+            &mut KeptCorners::default(),
             &body,
             [q0, q],
             [q0.surface(), q.surface()],
@@ -8888,6 +9197,7 @@ mod tests {
         };
         let (Some(plain), Some(grown)) = (
             hole(
+                &mut KeptCorners::default(),
                 q0,
                 q0.surface(),
                 uv,
@@ -8898,6 +9208,7 @@ mod tests {
                 &mut KeptSpeeds::default(),
             ),
             hole(
+                &mut KeptCorners::default(),
                 q0,
                 q0.surface(),
                 uv,
@@ -9043,6 +9354,7 @@ mod tests {
                 };
                 for v in e.ends() {
                     let l = local(
+                        &mut KeptCorners::default(),
                         &body,
                         [a, b],
                         [a.surface(), b.surface()],
@@ -9150,6 +9462,7 @@ mod tests {
             panic!("both quads have edges")
         };
         let Local::Ball { at, r, .. } = local(
+            &mut KeptCorners::default(),
             &body,
             [q0, q],
             [q0.surface(), q.surface()],
@@ -9191,6 +9504,7 @@ mod tests {
         // The run's far corner at 0.999 r from the vertex.
         let run = run_to((0.999 * 0.999 - 1e-6_f64).sqrt() * r);
         let Some(square) = hole(
+            &mut KeptCorners::default(),
             q0,
             q0.surface(),
             uv,
@@ -9524,6 +9838,7 @@ mod tests {
                 panic!("walls have edges")
             };
             match local(
+                &mut KeptCorners::default(),
                 &body,
                 [*a, *b],
                 [a.surface(), b.surface()],
@@ -9577,7 +9892,7 @@ mod tests {
             let far = far_end([*a, *b], v.id(), at).unwrap_or(0.0);
             assert!((far - 2.0).abs() < 1e-9, "{far}");
             for f in [*a, *b] {
-                let Some(p) = passage(f, v.id(), at, 0.5) else {
+                let Some(p) = passage(&mut KeptCorners::default(), f, v.id(), at, 0.5) else {
                     panic!("no passage of {:?} at {:?}", f.id(), v.id())
                 };
                 // the seam is no boundary of the wall's points: both slots are the ring
@@ -9597,6 +9912,7 @@ mod tests {
                 panic!("faces have edges")
             };
             match local(
+                &mut KeptCorners::default(),
                 &body,
                 [*a, *b],
                 [a.surface(), b.surface()],
@@ -11109,6 +11425,7 @@ mod tests {
         };
         let ask = |allowed: f64| {
             local(
+                &mut KeptCorners::default(),
                 &body,
                 [a, b],
                 [a.surface(), b.surface()],
