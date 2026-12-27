@@ -1,12 +1,16 @@
 // Written for solidcorex. Apache-2.0.
 //! Queries on finished SCX geometry. Point samples use the kernel's floating
 //! point inversions. Cell bounds use only conservative geometric enclosures.
+mod cell;
 mod index;
 mod primitive;
+mod projection;
 mod report;
+pub use projection::{Projection, ProjectionGradient};
 mod support;
 use crate::kernel_error;
 use crate::{NativeSolid, finite, point};
+pub use cell::CellReport;
 use primitive::Primitive;
 use report::Estimate;
 pub use report::{DistanceLimit, DistanceReport};
@@ -56,6 +60,8 @@ pub struct BrepSolid {
     index: Option<index::FaceIndex>,
     // Indexed in full snapshot order, even when the initial search prunes faces.
     round_domains: Vec<bool>,
+    // Stored only for reflected spherical strips that we could enclose.
+    pole_bands: std::collections::BTreeMap<FaceId, (Extent3d, f64)>,
     legacy_limit: Option<u64>,
     // Point queries rely on the domain used to enclose each trimmed face.
     report_domains: bool,
@@ -166,9 +172,10 @@ fn within_latitudes(face: Face<'_>) -> bool {
         scx_surface::Surface::Cone(c) => face
             .uses()
             .all(|u| u.geom().stays(V, c.pole().v, c.slope() > 0.)),
-        scx_surface::Surface::Sphere(_) => face
-            .uses()
-            .all(|u| u.geom().stays(V, 0., true) && u.geom().stays(V, 1., false)),
+        scx_surface::Surface::Sphere(_) => face.uses().all(|u| {
+            u.geom().overrun(V, 0., true, 0.).is_some()
+                && u.geom().overrun(V, 1., false, 0.).is_some()
+        }),
         _ => true,
     }
 }
@@ -279,11 +286,24 @@ impl BrepSolid {
         } else {
             None
         };
-        let round_domains = body.faces().map(within_latitudes).collect();
+        let round_domains: Vec<_> = body.faces().map(within_latitudes).collect();
+        let pole_bands = body
+            .faces()
+            .zip(&round_domains)
+            .filter(|(face, within)| {
+                !**within && matches!(face.surface(), scx_surface::Surface::Sphere(_))
+            })
+            .filter_map(|(face, _)| {
+                let band = support::pole_band(face)?;
+                let rim = face.rim_accuracy().map_or(0., |a| a.length().mm());
+                Some((face.id(), (band, rim)))
+            })
+            .collect();
         Ok(Self {
             index: boxes.as_deref().and_then(index::FaceIndex::new),
             boxes,
             round_domains,
+            pole_bands,
             primitive: if report_domains {
                 Primitive::recognize(&body)
             } else {
@@ -485,6 +505,17 @@ impl BrepSolid {
                 {
                     continue;
                 }
+                // The rim search has visited and charged every use.
+                // The ordinary meridian argument applies on the nominal
+                // patch up to the pole. Its cut and the reflected part
+                // must both be strictly farther than the witness.
+                if exterior
+                    && (0.0..=1.).contains(&foot.uv.y)
+                    && let Some((strip, rim)) = self.pole_bands.get(&id)
+                    && support::farther(Ivl::from(strip.separation_lower(p)), p, hit, zone, *rim)
+                {
+                    continue;
+                }
             }
             if matches!(face.surface(), Surface::Sphere(_) | Surface::Nurbs(_)) {
                 for _ in face.uses() {
@@ -647,7 +678,16 @@ impl BrepSolid {
         if let Some(face) = unresolved {
             return Ok(Estimate::Undecided(DistanceLimit::Nearest { face }));
         }
-        let d = hit.distance.mm();
+        self.classified(point, hit.distance.mm(), budget, stop)
+    }
+
+    fn classified(
+        &self,
+        point: Point3,
+        d: f64,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Estimate, Error> {
         match self.classify_at(point, budget, stop)? {
             PointClass::On(_) if d == 0.0 => Ok(Estimate::Value(0.0)),
             PointClass::On(member) => Ok(Estimate::Undecided(DistanceLimit::Sign {
@@ -683,12 +723,26 @@ impl NativeSolid for BrepSolid {
         self.legacy_query(|budget, stop| self.normal_with(p, budget, stop))
     }
 
+    /// Recognised primitives use their analytic gradient. Other bodies run
+    /// [`BrepSolid::projection_at`], which can visit every face even with a
+    /// spatial index. This work draws on the caller's budget. A projection
+    /// without a usable direction returns [`Error::Unknown`]. Both paths
+    /// refuse unproved trim domains as [`BrepSolid::projection_at`] does.
     fn normal_with(&self, p: Vec3, budget: &mut Budget, stop: &Stop) -> Result<Vec3, Error> {
         point(p)?;
         stop.check().map_err(|_| Error::Cancelled)?;
-        let shape = self.primitive.as_ref().ok_or(Error::Unsupported)?;
-        self.query(p, budget, stop)?;
-        shape.gradient(p)
+        if let Some(shape) = &self.primitive {
+            self.require_report_domains(p.into(), budget, stop)?;
+            self.query(p, budget, stop)?;
+            return shape.gradient(p);
+        }
+        match self.projection_at(p.into(), budget, stop)? {
+            Answer::Value(Projection {
+                gradient: ProjectionGradient::Direction(g),
+                ..
+            }) => Ok(g),
+            _ => Err(Error::Unknown),
+        }
     }
 
     fn distance_range_with(
