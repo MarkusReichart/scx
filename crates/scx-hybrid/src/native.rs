@@ -389,7 +389,12 @@ impl BrepSolid {
                 Ok(plane) => support::plane(plane, p),
                 Err(BodyqError::Refused(BodyqRefusal::WrongSurface { .. })) => {
                     match cylinder_face(&self.body, id) {
-                        Ok(cylinder) => support::cylinder(cylinder, p),
+                        Ok(cylinder) => {
+                            let scx_surface::Surface::Cylinder(wall) = face.surface() else {
+                                return Err(Error::Defect);
+                            };
+                            support::cylinder(cylinder, wall.frame(), p)
+                        }
                         Err(BodyqError::Refused(BodyqRefusal::WrongSurface { .. })) => {
                             return Ok(Some(id));
                         }

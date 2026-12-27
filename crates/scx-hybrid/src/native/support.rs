@@ -1,7 +1,7 @@
 // Written for solidcorex. Apache-2.0.
 //! Lower bounds against whole supporting surfaces, independent of trims.
 use scx_bodyq::{CylinderFace, Nearest, OutwardPlane};
-use scx_num::{interval::Ivl, vector3d::Point3};
+use scx_num::{frame::Frame, interval::Ivl, vector3d::Point3};
 use scx_nurbs_surface::NurbsSurface;
 
 type WeightedNet<'a> = (&'a [[f64; 3]], &'a [f64]);
@@ -73,7 +73,7 @@ pub(super) fn control_hull(
 // The same supporting half-space test for an entire plane. Use both
 // stored parametric directions directly. A rounded normal need not be
 // exactly perpendicular to either one. This includes a tie on the rim.
-pub(super) fn plane_beyond(frame: &scx_num::frame::Frame, p: Point3, w: Point3) -> bool {
+pub(super) fn plane_beyond(frame: &Frame, p: Point3, w: Point3) -> bool {
     use scx_num::predicates::{angle_dot_sign, dot_sign};
     p != w
         && dot_sign(w, p, frame.x().as_vec()).is_eq()
@@ -109,9 +109,40 @@ pub(super) fn plane(c: OutwardPlane, p: Point3) -> Ivl {
         .div_ulp(norm(normal))
 }
 
+// A stored frame A can differ slightly from an orthogonal matrix.
+// The Gershgorin discs of AᵀA enclose every squared stretch, including
+// the effect of non-orthogonal columns. Preserve signed permutations.
+fn squared_stretch(f: &Frame) -> Ivl {
+    if f.signed_axis_offsets(f.origin()).is_some() {
+        return Ivl::from(1.);
+    }
+    let [x, y, z] = [f.x(), f.y(), f.z()].map(|a| a.as_vec().to_array().map(Ivl::from));
+    let dot = |[a, b, c]: [Ivl; 3], [u, v, w]: [Ivl; 3]| {
+        a.mul_ulp(u).add_ulp(b.mul_ulp(v)).add_ulp(c.mul_ulp(w))
+    };
+    let disc = |r, s, t| {
+        let radius = Ivl::from(dot(r, s).mag())
+            .add_ulp(Ivl::from(dot(r, t).mag()))
+            .hi;
+        dot(r, r).add_ulp(Ivl::new(-radius, radius))
+    };
+    disc(x, y, z).hull(disc(y, x, z)).hull(disc(z, x, y))
+}
+
+// For a sphere these are the radii of A(r u), |u| = 1. A cylinder's
+// distance to its axis is min_h |A(r u, h)|, |u| = 1 in two dimensions.
+// Every height gives the same lower bound and h = 0 gives the upper.
+fn radii(f: &Frame, radius: f64) -> Ivl {
+    let squared = squared_stretch(f);
+    if squared == Ivl::from(1.) {
+        Ivl::from(radius)
+    } else {
+        Ivl::from(radius).mul_ulp(squared.sqrt_ulp())
+    }
+}
+
 // For any nonzero axis a, rho = |(p - origin) x a| / |a|.
-// Every point on the trimmed wall is at least |rho - radius| away.
-pub(super) fn cylinder(c: CylinderFace, p: Point3) -> Ivl {
+fn axis_distance(c: CylinderFace, p: Point3) -> Ivl {
     let [x, y, z] = offset(p, c.axis_point);
     let axis = c.axis.to_point().to_array().map(Ivl::from);
     let [u, v, w] = axis;
@@ -120,15 +151,19 @@ pub(super) fn cylinder(c: CylinderFace, p: Point3) -> Ivl {
         z.mul_ulp(u).sub_ulp(x.mul_ulp(w)),
         x.mul_ulp(v).sub_ulp(y.mul_ulp(u)),
     ];
-    let radial = norm(cross).div_ulp(norm(axis));
-    radial.sub_ulp(Ivl::from(c.radius.mm()))
+    norm(cross).div_ulp(norm(axis))
+}
+
+pub(super) fn cylinder(c: CylinderFace, frame: &Frame, p: Point3) -> Ivl {
+    axis_distance(c, p).sub_ulp(radii(frame, c.radius.mm()))
 }
 
 // The entire supporting sphere is a superset of any trim. Preserve
-// exact coordinate-axis distances, including the centre and both poles.
+// exact coordinate-axis distances, including the centre and both poles,
+// only where the radius is exact in world coordinates.
 pub(super) fn sphere(s: &scx_surface::Sphere, p: Point3) -> Ivl {
     let c = s.frame().origin();
-    let r = s.radius().mm();
+    let r = radii(s.frame(), s.radius().mm());
     let mut nonzero = p
         .to_array()
         .into_iter()
@@ -137,11 +172,41 @@ pub(super) fn sphere(s: &scx_surface::Sphere, p: Point3) -> Ivl {
     let (x, y) = nonzero.next().unwrap_or((0., 0.));
     if nonzero.next().is_none() {
         let d = Ivl::difference(x.max(y), x.min(y));
-        if d.lo == d.hi {
-            return Ivl::difference(d.lo, r);
+        if d.lo == d.hi && r.lo == r.hi {
+            return Ivl::difference(d.lo, r.lo);
         }
     }
-    norm(offset(p, c)).sub_ulp(Ivl::from(r))
+    norm(offset(p, c)).sub_ulp(r)
+}
+
+// Write the support as r B u with |u| = 1. For a cylinder first
+// project off the free axis, so B is the projected pair of columns.
+// As in radii(), the eigenvalues of G = BᵀB stay in [a, b] for both
+// shapes. Let x be the query offset, projected the same way.
+//
+// At an interior minimum Bᵀx = r(G - λI)u. The tangent second
+// derivative gives λ <= b. A distinct tie v needs λ >= a: the
+// squared distance change is r² (v-u)ᵀ(G-λI)(v-u), plus any squared
+// axial displacement. Hence sqrt(a) |x| <= |Bᵀx| <= r (b-a).
+// Outside this band a smooth interior minimum cannot have a tie.
+fn isolated(frame: &Frame, radius: f64, rho: Ivl, zone: f64) -> bool {
+    let g = squared_stretch(frame);
+    if !g.is_finite() || !g.is_positive() || !rho.is_finite() {
+        return false;
+    }
+    let band = Ivl::difference(g.hi, g.lo)
+        .mul_ulp(Ivl::from(radius))
+        .div_ulp(g.sqrt_ulp());
+    band.is_finite() && rho.lo > zone.max(band.hi)
+}
+
+pub(super) fn cylinder_isolated(c: CylinderFace, frame: &Frame, p: Point3, zone: f64) -> bool {
+    isolated(frame, c.radius.mm(), axis_distance(c, p), zone)
+}
+
+pub(super) fn sphere_isolated(s: &scx_surface::Sphere, p: Point3, zone: f64) -> bool {
+    let f = s.frame();
+    isolated(f, s.radius().mm(), norm(offset(p, f.origin())), zone)
 }
 
 // A great-circle arc can itself attain the minimum over the complete
@@ -154,6 +219,11 @@ pub(super) fn radial_edge(
     budget: &mut scx_num::budget::Budget,
     stop: &scx_num::budget::Stop,
 ) -> Result<bool, scx_field::Error> {
+    // The circle checks prove their own frame. Its nominal radius
+    // need not be a radius of a sphere with a different stored frame.
+    if s.frame().signed_axis_offsets(s.frame().origin()).is_none() {
+        return Ok(false);
+    }
     for use_ in face.uses() {
         scx_field::charge(budget, stop, 1)?;
         let edge = use_.edge();

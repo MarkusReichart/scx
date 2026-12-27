@@ -300,6 +300,7 @@ fn tilted_wall_is_never_snapped_to_an_axis() -> Result<(), Error> {
 mod indexed;
 mod projection;
 mod pruned;
+mod round_frame;
 mod seat;
 mod work;
 
