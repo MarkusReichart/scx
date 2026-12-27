@@ -176083,3 +176083,30 @@ scx-local `replace/seam_end.rs`, on PF9303 slice 2.
 - Still refused by name, by both: the pocket of a slope that leaves the riser at one corner only, and an end without a second lean that starts exactly at the corner.
 - Tests: scx-offset `ends_run_on.rs`, scx-local `runs_on/tests.rs`. sampled: none. retries: none. slow-downs: every direct move of flat faces into the stock reads the corners of the faces moved, and every edit reads them once more for the warning.
 - Measured on 13,824 pushes into a notch, against main: 124 refusals are bodies now, and nothing else changes. All 124 have a lip. In 14 of them it is 4.7e-10 mm³, which both volume tests accept (the one for an end that stops flush, and the one for an end that runs on). By volume 740 of the pushes leave a lip, and 716 of them say so.
+
+## PF9974 as built (2026-12-27, #708, for #698)
+
+- A cylinder's seam is a line of its own surface's making. Where it dips into a crossing cylinder by less than the resolution it was read as touching it,
+  though the section's two branches may cross it a millimetre apart, and the imprint's loops did not close.
+- **One reading, before anything is traced** (`own_crossing::seam_past`): every generator passes the other axis at one height along the axes' common normal, and the section turns back
+  at the generator that just touches the other wall. The seam cuts the section twice, or clears it, where it stands off that generator by more than the resolution; else it is a touch, as before.
+  Which cylinder is thicker, and the operands' order, do not enter. `contact.rs` keeps both crossings or drops the touch, `faceface.rs` drops the stretch between.
+- **Beside a neck** (two branches passing close by each other) or a node (two walls whose crests meet): the node is on the seam where the seam's line, or its crossings, are within the reach of it. A crossing
+  counts as off it only where its enclosure is, measured from the middle of the dip too, where the other wall's seam may pass. `Cuts` says as well whether the neck is open (wider than the reach, and no corner). Only then is the
+  tracer told that the branches part there (`RimCrossing::Through::parted`), and it does not ask again how they bend (`TouchEnd::is_between`). At a closed neck the node stays an end.
+- **A corner** (`CORNER` in `touch_end.rs`): a neck whose bend is under `2 FIT / THETA_MAX^2`, 69.4 resolutions, is one node. A step of the march on a bend r is `THETA_MAX r` long and the trace may lie `FIT` of the resolution off
+  on either side, so under that radius a step's direction is known to less than the step turns. This is derived for the branches' shape only (the findings seen went up to a bend of 6e-4 mm). The survey's
+  solves that end undecided at such necks (seen up to 5e-4) are only measured to be covered.
+- **Roundings.** For axes apart the height of a crest is known as the tracer knows it (`height_rounding`); where that moves branches of unlike radii by more than the reach the seam stays a touch. Walls of stored-equal radii
+  whose heights differ by less than their rounding are read as meeting, and a seam's crossings follow from how far across it stands, which far out is known far better than a height.
+- **Tables**, main against this. Seven operations a row, Prove in both orders and one sampled union, volumes against an integral: radii apart by 1e-9 to 1e-2, seams round the wall, slanted to 3 degrees, axes apart, turned,
+  1e5 out, as nets. In 1,026 rows and 168 chosen after the rule was set, 1,046 cells main refuses are right, 261 it flags are right, 5,270 right ones stay right, no volume is wrong and none
+  is lost to a refusal or a finding. 298 rows of necks of bend 1e-5 to 1.2e-3: none lost. 1,056 rows of equal bars with seams 5e-6 to 1e-2 beside the node: 2,330 cells gained; four rows @@BARS@@
+- **A lost proof** (PF10298): in three bodies the Full check leaves one pair of faces undecided that main proves: the unions of 20 in 25 at axes 5.000011 and 5.00002 apart, and 25 less 12 at 12.99999995.
+  Their volumes are right, not only main's: each is within 1e-9 mm3 of the two cylinders' volumes and the integral of their common part.
+- Necks under the corner bound answer as on main, refused for the most part: 20 in 25 at 4.99999999, 24.9 at 0.099999995, 24.99 at 0.009999995, 24.9999999995 on one centre at 1e5; and necks of unlike walls whose place is about a metre out, where a height's
+  rounding moves the branches by more than the resolution.
+- The pin builds the issue's shapes at any seam tried; at radius 25.00001 it fails at some seams (docs/12 `crossed-cylinders-seam-by-the-node-refused`).
+- Tests: scx-boolean `crossed_cylinders.rs`, the author's and six of ours. sampled: none new (`Owed::NodeNotCrossing` has the case written in). retries: none. splits: none.
+  slow-downs: a few products and a root pair for each tangent hit or stretch of a cylinder's seam, and again for each of its crossings; not measured.
+- Left, as before: cylinders held as nets are mostly refused. Differences of equal cylinders whose halves meet in two points are built with two `Pinched` warnings, and the check says `VertexNotManifold` at both.
