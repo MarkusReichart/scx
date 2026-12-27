@@ -70,10 +70,12 @@ rule handles division by a negative literal. Multiplication by a variable and ot
 of unknown monotonicity stay intact. Splitting preserves arithmetic order within each branch.
 It may expose overflow in a branch that previously lost a comparison.
 
-The program represents signs only. A box in a Boolean operand splits into six planes, while
-a box used in arithmetic keeps its distance formula. Reverse comparisons can reuse a field
-by taking its difference from an everywhere-negative field. Neither a unique normal nor a
-regular surface is guaranteed, and the original graph remains the source for distance queries.
+The program represents signs only. A bare box at the root or directly under a Boolean
+operation splits into six planes. A rigid placement of a box stays one field, so its facets
+are unavailable as separate supports. A box in arithmetic keeps its distance formula.
+Reverse comparisons can reuse a field by taking its difference from an everywhere-negative
+field. Neither a unique normal nor a regular surface is guaranteed, and the original graph
+remains the source for distance queries.
 
 The pass charges the caller's budget for graph validation, each appended or visited node,
 support keys and postfix instructions. It polls the caller's stop flag and limits the program to

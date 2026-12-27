@@ -191,3 +191,30 @@ fn deep_input_uses_a_bounded_explicit_stack() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[test]
+fn a_rigidly_placed_box_stays_one_support_beside_a_bare_box() -> Result<(), Error> {
+    let mut graph = Graph {
+        nodes: vec![
+            Node::Box {
+                center: [0.; 3],
+                half: [1., 2., 3.],
+            },
+            Node::Rigid {
+                child: 0,
+                rotation: [[0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]],
+                translation: [0.5, 2., 0.],
+            },
+        ],
+        root: 1,
+    };
+    let placed = compile(&graph)?;
+    assert_eq!(placed.program, [Op::Field(0)]);
+    assert_eq!(placed.fields, std::slice::from_ref(&graph));
+    graph.nodes.push(Node::Union(0, 1));
+    graph.root = 2;
+    let union = compile(&graph)?;
+    assert_eq!(union.fields.len(), 7);
+    assert_eq!(union.fields.last(), placed.fields.first());
+    Ok(())
+}

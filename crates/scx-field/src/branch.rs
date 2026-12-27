@@ -39,9 +39,10 @@ pub struct Supports {
 ///
 /// For finite evaluations the result has the same interior, exterior and
 /// zeros as the input in real arithmetic. In particular, difference uses
-/// negation on **values**: negating a zero leaves a zero. A box at a Boolean
-/// operand becomes six half spaces, but a box in arithmetic retains its
-/// distance formula. Neither magnitudes nor gradients are promised to match.
+/// negation on **values**: negating a zero leaves a zero. A bare box at
+/// the root or directly under a Boolean operation becomes six half spaces.
+/// A rigid placement of a box stays one field. A box in arithmetic retains
+/// its distance formula. Neither magnitudes nor gradients are promised to match.
 ///
 /// Evaluate **all** supports and propagate errors before combining signs.
 /// A lifted arithmetic operation can fail on a branch that would not win
