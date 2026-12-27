@@ -12,6 +12,7 @@
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
 mod adaptive;
+pub mod branch;
 pub mod sheet;
 pub use adaptive::{AdaptiveMesh, Coarsening, mesh_adaptive};
 mod audit;

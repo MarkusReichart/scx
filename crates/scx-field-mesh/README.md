@@ -58,6 +58,28 @@ the maximum distance from any triangle point to the surface by querying
 each triangle's enclosing box. This can overestimate the error and cannot
 bound the reverse distance. General fields are unsupported for this query.
 
+## Boolean creases
+
+Use `branch::mesh_with_budget` when the separate scalar fields are available.
+Pass the fields in order, plus a postfix program of `branch::Op`. For example,
+`[Field(0), Field(1), Difference]` removes the negative part of field 1
+from the negative part of field 0. Use the same index each time a field
+recurs. The limits are 64 fields and 255 instructions.
+
+Each finest cell uses six tetrahedra. Inside one tetrahedron each field
+interpolates linearly. The other fields split its zero polygon into patches.
+Only patches across which the Boolean result changes contribute triangles.
+The grid corners and vanishing fields identify shared vertices. No distance
+threshold merges nearby creases. Coincident patches or crossings that round
+onto endpoints can force a refusal.
+
+This path charges for program validation, visits, provider calls, tetrahedra,
+cuts, polygon vertices and the indexed link audit. Fields charge their own
+queries too. The audit rejects broken fans and open edges. It cannot certify
+the interpolant against the original fields. Cells that could not be pruned
+but produced no triangles remain unresolved. Inspect those and check
+self-contact separately before using the preview.
+
 ## Shared work limits
 
 Use `mesh_with_budget`, `mesh_refined_with_budget` or
