@@ -1033,6 +1033,61 @@ fn whole_torus_gap_includes_the_horn_pole_and_the_tube_interior() -> Result<(), 
 }
 
 #[test]
+fn the_torus_gap_accounts_for_the_stored_axes() -> Result<(), Error> {
+    use scx_num::{frame::Sense, vector2d::Point2};
+    use scx_surface::Torus;
+    let big = 1_099_511_627_776.; // 2^40
+    let short = 1. - 4. * f64::EPSILON;
+    let at = |x, z, uv, p| -> Result<_, Error> {
+        let frame = Frame::from_axes(Point3::ORIGIN, x, z).map_err(|_| Error::Invalid)?;
+        let t = Torus::new(
+            frame,
+            Length::from_mm(big),
+            Length::from_mm(1.),
+            Sense::Forward,
+        )
+        .map_err(|_| Error::Invalid)?;
+        let d = t.point(uv).distance(p);
+        let gap = support::torus(&t, p, &mut Budget::new(1), &Stop::new())?;
+        assert!(
+            gap.is_finite() && gap.mig() > 0.99 && gap.mig() <= d,
+            "{x:?} {z:?} {gap:?} {d}"
+        );
+        Ok(gap)
+    };
+    // At the inner equator shrinking x by four epsilons moves the wall
+    // inward by nearly 1/1024 mm. Shrinking z also shortens y = z cross x.
+    let inner = Point2::new(0., 0.5);
+    let p = Point3::new(big - 2., 0., 0.);
+    let control = at(Axis::X, Axis::Z, inner, p)?;
+    let shrunken = at(Axis::X * short, Axis::Z, inner, p)?;
+    // A competitor between the two equators is farther only in the
+    // shrunken frame. It must not dismiss that frame's closer wall.
+    let competitor = 1. - 3. / 4096.;
+    assert!(control.lo > competitor && control.hi >= 1.);
+    assert!(shrunken.mig() < competitor);
+    at(
+        Axis::X,
+        Axis::Z * short,
+        Point2::new(0.25, 0.5),
+        Point3::new(0., big - 2., 0.),
+    )?;
+
+    // A nonzero axial component is invisible in the rounded length but
+    // moves the upper meridian towards a query above it.
+    let tilt = 8. * f64::EPSILON;
+    let x = Axis::new(1., 0., tilt);
+    assert_eq!(x.length_squared(), 1.);
+    at(
+        x,
+        Axis::Z,
+        Point2::new(0., 0.25),
+        Point3::new(big, 0., 2. + big * tilt),
+    )?;
+    Ok(())
+}
+
+#[test]
 fn a_tilted_torus_cannot_improve_a_closer_witness() -> Result<(), Error> {
     use scx_num::frame::Sense;
     use scx_surface::Torus;

@@ -105,12 +105,12 @@ fn dot([x, y, z]: [Ivl; 3], [u, v, w]: [Ivl; 3]) -> Ivl {
     x.mul_ulp(u).add_ulp(y.mul_ulp(v)).add_ulp(z.mul_ulp(w))
 }
 
-fn cross_norm([x, y, z]: [Ivl; 3], [u, v, w]: [Ivl; 3]) -> Ivl {
-    norm([
+fn cross([x, y, z]: [Ivl; 3], [u, v, w]: [Ivl; 3]) -> [Ivl; 3] {
+    [
         y.mul_ulp(w).sub_ulp(z.mul_ulp(v)),
         z.mul_ulp(u).sub_ulp(x.mul_ulp(w)),
         x.mul_ulp(v).sub_ulp(y.mul_ulp(u)),
-    ])
+    ]
 }
 
 // Signed distance to the supporting plane, even when the projected
@@ -124,14 +124,15 @@ pub(super) fn plane(c: OutwardPlane, p: Point3) -> Ivl {
 // Every point on the trimmed wall is at least |rho - radius| away.
 pub(super) fn cylinder(c: CylinderFace, p: Point3) -> Ivl {
     let axis = c.axis.to_point().to_array().map(Ivl::from);
-    let radial = cross_norm(offset(p, c.axis_point), axis).div_ulp(norm(axis));
+    let radial = norm(cross(offset(p, c.axis_point), axis)).div_ulp(norm(axis));
     radial.sub_ulp(Ivl::from(c.radius.mm()))
 }
 
-// For a ring or horn every parallel has nonnegative radius, so a
-// closest point shares the query's longitude (any one on the axis).
-// In that meridian the support is a circle centred at (major, 0).
-// Its signed gap includes the inside of the tube and the horn pole.
+// A frame can store slightly non-unit, non-orthogonal axes. For the
+// matrix A of its columns, B = adj(A) maps the torus to a circular one
+// scaled by det(A), since B A = det(A) I. Reversing the sense changes
+// only the parametrisation. In these coordinates a closest point shares
+// the query's longitude, including the axis tie and the horn pole.
 pub(super) fn torus(
     t: &scx_surface::Torus,
     p: Point3,
@@ -139,17 +140,36 @@ pub(super) fn torus(
     stop: &scx_num::budget::Stop,
 ) -> Result<Ivl, scx_field::Error> {
     scx_field::charge(budget, stop, 1)?;
-    let delta = offset(p, t.frame().origin());
-    let axis = t.frame().z().as_vec().to_array().map(Ivl::from);
-    let length = norm(axis);
-    let rho = cross_norm(delta, axis).div_ulp(length);
-    let height = dot(delta, axis).div_ulp(length);
+    let f = t.frame();
+    let [x, y, z] = [f.x(), f.y(), f.z()].map(|a| a.as_vec().to_array().map(Ivl::from));
+    let [a, b, c] = [cross(y, z), cross(z, x), cross(x, y)];
+    let det = dot(x, a);
+    if !det.is_positive() {
+        return Ok(Ivl::whole());
+    }
+    // Every squared length ratio under B lies between the extreme
+    // eigenvalues of B B^T. Enclose them by the three Gershgorin discs.
+    // The same bounds on lengths apply after minimising over the torus.
+    let disc = |r, s, t| {
+        let radius = Ivl::from(dot(r, s).mag())
+            .add_ulp(Ivl::from(dot(r, t).mag()))
+            .hi;
+        dot(r, r).add_ulp(Ivl::new(-radius, radius))
+    };
+    let stretch = disc(a, b, c)
+        .hull(disc(b, a, c))
+        .hull(disc(c, a, b))
+        .sqrt_ulp();
+    let delta = offset(p, f.origin());
+    let [u, v, h] = [a, b, c].map(|row| dot(row, delta));
+    let rho = u.square().add_ulp(v.square()).sqrt_ulp();
     Ok(rho
-        .sub_ulp(Ivl::from(t.major().mm()))
+        .sub_ulp(det.mul_ulp(Ivl::from(t.major().mm())))
         .square()
-        .add_ulp(height.square())
+        .add_ulp(h.square())
         .sqrt_ulp()
-        .sub_ulp(Ivl::from(t.minor().mm())))
+        .sub_ulp(det.mul_ulp(Ivl::from(t.minor().mm())))
+        .div_ulp(stretch))
 }
 
 // Exact squared distance transverse to a coordinate axis. With the
