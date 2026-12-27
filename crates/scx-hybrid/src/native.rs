@@ -562,8 +562,13 @@ impl BrepSolid {
             {
                 continue;
             }
-            // Never use a face's own upper estimate to dismiss that face.
-            if hit.member == Entity::Face(id) {
+            // The winning face cannot exclude itself by a support gap.
+            // An exterior ring can still prove its own rim sufficient by
+            // independently excluding closer stationary points inside.
+            let own = hit.member == Entity::Face(id);
+            let ring = exterior
+                && matches!(face.surface(), Surface::Torus(t) if t.major().mm() > t.minor().mm());
+            if own && !ring {
                 return Ok(Some(id));
             }
             let gap = match face.surface() {
@@ -582,15 +587,10 @@ impl BrepSolid {
                 scx_field::charge(budget, stop, 1)?;
             }
             let rim = face.rim_accuracy();
-            if support::farther(gap, p, hit, zone, rim.map_or(0., |a| a.length().mm())) {
+            if !own && support::farther(gap, p, hit, zone, rim.map_or(0., |a| a.length().mm())) {
                 continue;
             }
-            // The whole-torus gap may overlap the witness when a trim
-            // removes the nearest point. On a ring the rim was searched,
-            // so it remains to exclude closer stationary points inside.
-            if exterior
-                && let Surface::Torus(t) = face.surface()
-                && t.major().mm() > t.minor().mm()
+            if ring
                 && let Some(upper) =
                     support::upper(p, hit, zone, rim.map_or(0., |a| a.length().mm()))
                 && scx_bodyq::excludes_interior_minimum(

@@ -944,10 +944,7 @@ fn a_skew_torus_can_keep_a_closer_point_opposite_the_projected_foot() -> Result<
     Ok(())
 }
 
-#[test]
-fn the_two_trims_of_a_ring_have_different_stationary_feet() -> Result<(), Error> {
-    use scx_bodyq::excludes_interior_minimum;
-    let text = include_str!("../../../scx-step/tests/data/b19_torus_patch_and_rest.step");
+fn imported_ring(text: &str) -> Result<BrepSolid, Error> {
     let exchange = scx_p21::parse(text).map_err(|_| Error::Defect)?.exchange;
     let doc = Document::default();
     let mut plain = PlainCx::with_budget(20_000_000);
@@ -959,7 +956,42 @@ fn the_two_trims_of_a_ring_have_different_stationary_feet() -> Result<(), Error>
     assert!(part.findings.is_clean());
     scx_check::contract(&part.body, &mut cx, scx_check::Contacts::Manifold)
         .map_err(|_| Error::Defect)?;
-    let solid = BrepSolid::metered_only(part.body)?;
+    BrepSolid::metered_only(part.body)
+}
+
+#[test]
+fn a_ring_can_supply_its_own_nearest_rim() -> Result<(), Error> {
+    let solid = imported_ring(include_str!(
+        "../../../scx-step/tests/data/curve_warnings_block.step"
+    ))?;
+    let stop = Stop::new();
+    let mut work = Budget::unlimited();
+    let p = Point3::new(-184.43, -85.381, -6.048);
+    let hit = solid.nearest(p, &mut work, &stop)?.hit;
+    let Entity::Face(id) = hit.member else {
+        return Err(Error::Defect);
+    };
+    assert!(!hit.exact);
+    let face = solid.body.face(id).ok_or(Error::Defect)?;
+    assert!(matches!(face.surface(), scx_surface::Surface::Torus(_)));
+    assert!(!round_support(face.surface(), p));
+    let foot = face_uv(&solid.body, id, p, &mut work, &stop).map_err(query_error)?;
+    assert_eq!(foot.side, Some(UvSide::Outside));
+
+    // The nearest point belongs to the lower circular rim (#93).
+    // Its axis is vertical to within 1e-15 in this file.
+    let rho = hypot(p.x + 162.3883159281991, p.y + 29.988905739569844);
+    let want = hypot(rho - 59.619004054415655, p.z + 6.045196167594998);
+    let got = solid.query(p.to_array(), &mut work, &stop)?;
+    assert!((got - want).abs() < 1e-12, "{got} {want}");
+    Ok(())
+}
+
+#[test]
+fn the_two_trims_of_a_ring_have_different_stationary_feet() -> Result<(), Error> {
+    use scx_bodyq::excludes_interior_minimum;
+    let text = include_str!("../../../scx-step/tests/data/b19_torus_patch_and_rest.step");
+    let solid = imported_ring(text)?;
     // Together the two trims form the full ring. Only one retains
     // the nearest point, very close to the end of a quarter arc.
     let [x, y, z] = [

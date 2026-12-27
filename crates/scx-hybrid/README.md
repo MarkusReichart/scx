@@ -118,9 +118,10 @@ For other torus frames a competing face can still be excluded by the
 whole-torus distance bound. If that fails for a ring torus with an
 exterior projection, the query can also rule out closer interior minima
 using interval derivatives of the stored surface over the actual trim
-cover. This requires the entire cover in `[-2, 3]` on each axis and
-stops at 24 levels or 2,048 cells. Projections in the coincidence band
-do not qualify for the exterior projection argument.
+cover. This interior check also applies when the rim of the ring itself
+supplies the nearest witness. It requires the entire cover in `[-2, 3]` on
+each axis and stops at 24 levels or 2,048 cells. Projections in the
+coincidence band do not qualify for the exterior projection argument.
 
 This relies on `scx-bodyq` comparing vertices and searching the trimmed
 edges, including secondary minima on conic arcs. `scx-brep` rejects a
