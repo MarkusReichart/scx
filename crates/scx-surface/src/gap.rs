@@ -1,7 +1,9 @@
 // Written for solidcorex. Apache-2.0.
 //! Certified gaps (research 74 §17): how far a curve strays from a surface, a pcurve's image
 //! from its edge's curve, a vertex from a curve's end and one curve from another, each as a
-//! [`Bracket`] that holds the true gap, never a sampled guess (74 R2).
+//! [`Bracket`] that holds the true gap, never a sampled guess (74 R2). The gap is to the surface as
+//! defined; where a definition rests on an estimate, [`Surface::rests_on`] says so beside it (row
+//! `PF7215`), and a body's check lists the face.
 //!
 //! Every gap is a largest distance over a parameter range, `sup_t d(t)`, found by one branch
 //! and bound over pieces of the range: a max-heap of pieces keyed by an upper bound on `d`
@@ -78,7 +80,7 @@ use std::collections::BinaryHeap;
 
 use scx_curve::arcs::Arcs;
 use scx_curve::{AngleAxis, Curve, Curve2, CurveError};
-use scx_num::budget::{Budget, Exhausted, Stop};
+use scx_num::budget::{Budget, Exhausted, Stop, Stopped};
 use scx_num::cert::{BoundSite, Estimate, MarkSampled, Proofs};
 use scx_num::domain::ParamDomain;
 use scx_num::error::ErrorKind;
@@ -2084,6 +2086,18 @@ pub fn curve_surface_gap_then(
         let a = met(first)?;
         return Ok((a, if carry_on(a) { Some(met(then)?) } else { None }));
     }
+    let local = if matches!(kind, Kind::Torus { .. }) {
+        relative_trim(curve, axes.o, stop).map_err(|Stopped| GapError::Undecided {
+            reached: unknown,
+            why: Short::Stopped,
+        })?
+    } else {
+        None
+    };
+    let (curve, axes) = match &local {
+        Some((c, o)) => (c, Axes { o: *o, ..axes }),
+        None => (curve, axes),
+    };
     let about = About::new(kind, &axes);
     let src = Source::new(curve, kind, about);
     let alt = src
@@ -2091,6 +2105,62 @@ pub fn curve_surface_gap_then(
         .then_some(Source::Jet { curve, about });
     let field = ToSurface { src, alt, kind };
     staged(field, &cuts, (first, then, carry_on), 0.0, budget, stop)
+}
+
+/// A polynomial spline and the surface's origin `o`, both moved by the same vector: along each
+/// axis by `-o` where every pole's difference from `o` is exact there ([`exact_sub`]), else not
+/// at all. `None` where no axis moves, and for any other curve.
+///
+/// The basis of a polynomial spline sums to one at every parameter, on an unclamped knot vector
+/// and past the domain too, so moving every pole by a vector moves the curve by it and leaves the
+/// derivatives as they are. The gap is then the same number, read without the rounding of a
+/// distant placement. A rational curve holds its numerators `w P`, whose move rounds: it is left
+/// as it is.
+///
+/// perf: no budget is charged, as none is for the caller's pass over the knots; charged, a short
+/// range of a long spline, which the search settles in a few points, would run out here. The work
+/// goes with the poles: up to three passes over them for the exactness, one an axis, each ended at
+/// its first inexact pole and none made for an axis `o` stands at 0 on; then the poles are copied and
+/// the curve is made again from them.
+///
+/// # Errors
+///
+/// [`Stopped`], asked before the poles are copied.
+fn relative_trim(
+    curve: &Curve,
+    o: Point3,
+    stop: &Stop,
+) -> Result<Option<(Curve, Point3)>, Stopped> {
+    let Curve::Nurbs(net) = curve else {
+        return Ok(None);
+    };
+    if net.is_rational() {
+        return Ok(None);
+    }
+    let by = |along: fn([f64; 3]) -> f64, o: f64| {
+        let exact = |&p: &[f64; 3]| exact_sub(along(p), o).is_some();
+        if o != 0.0 && net.points().iter().all(exact) {
+            o
+        } else {
+            0.0
+        }
+    };
+    let (x, y, z) = (
+        by(|[x, _, _]| x, o.x),
+        by(|[_, y, _]| y, o.y),
+        by(|[_, _, z]| z, o.z),
+    );
+    if (x, y, z) == (0.0, 0.0, 0.0) {
+        return Ok(None);
+    }
+    stop.check()?;
+    let less = |&[a, b, c]: &[f64; 3]| [a - x, b - y, c - z];
+    let poles = net.points().iter().map(less).collect();
+    let Ok(moved) = NurbsCurve::new(net.knot_vector().clone(), poles, None) else {
+        return Ok(None);
+    };
+    let home = Point3::new(o.x - x, o.y - y, o.z - z);
+    Ok(Some((Curve::Nurbs(std::sync::Arc::new(moved)), home)))
 }
 
 /// The distances of `curve` from `surface` (the kind's whole surface) at the two ends of `over`, where
@@ -4420,8 +4490,9 @@ pub fn point_curve_gap(
         Aim::Decide { allowance, .. } => Some(allowance),
         Aim::Width(_) | Aim::Against(_) | Aim::Bound { .. } => None,
     };
-    // The search measures to the curve of the control points, as the piece bounds read it: the
-    // stored curve is at most `off` from that, so its distance is within `off` of the one found.
+    // The search's enclosures are of the stored curve. `off`, how far that lies at most from the
+    // curve of the control points, was needed while they were of the latter (before PF9132); it is
+    // kept, and only widens the bracket.
     let off = match curve {
         Curve::Nurbs(n) => n.numerators_off(r.0, r.1),
         _ => 0.0,
