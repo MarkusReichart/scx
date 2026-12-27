@@ -258,7 +258,7 @@ pub fn preview(
     if !max_sag.is_finite() || max_sag <= 0. {
         return Err(MeshError::InvalidInput);
     }
-    graph.validate().map_err(MeshError::Field)?;
+    graph.validate_with_stop(stop).map_err(MeshError::Field)?;
     let rims = Read(graph)
         .profile()
         .ok_or(MeshError::Field(Error::Unsupported))?;
