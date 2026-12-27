@@ -748,6 +748,8 @@ fn patches(a: &Side<'_>, b: &Side<'_>) -> Option<Extent3d> {
 ///   analytic kind other than a plane) or the bound passes `budget`; the same pair asked the
 ///   other way round may then be proved, as offsetting the other face is another question.
 ///
+/// Either is of the surfaces as defined; [`WallReading::rests_on`] says what those rest on.
+///
 /// # Errors
 ///
 /// Refused for a `thickness`, `budget` or `coincidence` that is not finite and positive, and
@@ -840,7 +842,8 @@ fn closed_form(
 /// was built under [`scx_num::Proofs::Defer`] ([`NetProof::Deferred`]: an offset sheet or a
 /// blend fitted by the pin's sampled rule) states an estimate, not a bound, and may not enter
 /// a wall's bound as proved. A net that stopped past its aim ([`NetProof::Unproven`]) keeps a
-/// certified bound, only a looser one.
+/// certified bound, only a looser one. True says how near the net is to that definition, not that
+/// the definition is proved: [`Surface::rests_on`] says what it rests on without proof.
 #[must_use]
 pub fn kept_bound_proved(s: &Surface) -> bool {
     !matches!(s, Surface::Procedural(p) if matches!(p.proof(), NetProof::Deferred { .. }))
@@ -909,16 +912,6 @@ fn corners(e: Extent2d) -> [f64; 4] {
     [u0, u1, v0, v1]
 }
 
-/// The NURBS surface whose points `s`'s are exactly, where it has one: a NURBS surface, or a
-/// procedural surface's exact net ([`Procedural::exact_net`](scx_surface::Procedural::exact_net)).
-fn exact_form(s: &Surface) -> Option<&NurbsSurface<3>> {
-    match s {
-        Surface::Nurbs(n) => Some(n),
-        Surface::Procedural(p) => p.exact_net(),
-        _ => None,
-    }
-}
-
 /// Whether `x` and `y` are one surface over the boxes `[u0, u1, v0, v1]` of each that are
 /// used, and if so which way their normals run (the pin's `one_surface_sense`): `Some(1.0)`
 /// where their normals run the same way, `Some(-1.0)` where they run opposite ways, `None`
@@ -937,7 +930,7 @@ fn one_surface_sense(
     if x == y {
         return Some(1.0);
     }
-    let proved = coincide::full(exact_form(x)?, exact_form(y)?, false)?;
+    let proved = coincide::full(x.exact_net()?, y.exact_net()?, false)?;
     if !(proved.covers_in_a(used_x) && proved.covers_in_b(used_y)) {
         return None;
     }
@@ -1464,6 +1457,10 @@ pub struct WallReading {
     /// The reading's basis: always [`Basis::Sampled`], owed [`Owed::WallReading`] (module
     /// docs); `relation` is closed form on its own.
     pub basis: Basis,
+    /// What `relation` rests on without proof, where it is not [`Relation::Unproved`]: the offset of
+    /// one of the faces, or a face itself, defined on a pole read by estimate ([`Surface::rests_on`],
+    /// [`Surface::offset_rests_on`], row `PF7215`). The bound is of the surfaces so defined.
+    pub rests_on: Option<Owed>,
 }
 
 impl WallReading {
@@ -2038,6 +2035,7 @@ fn no_wall(
         tolerance: limits.tolerance_of(limits.max_thickness),
         relation: Relation::Unproved,
         basis: SAMPLED,
+        rests_on: None,
     }
 }
 
@@ -2166,11 +2164,16 @@ pub fn read_wall(
         tolerance,
         relation: Relation::Unproved,
         basis: SAMPLED,
+        rests_on: None,
     };
     if let Some([mean, ..]) = thickness.filter(|_| reading.whole()) {
         let zone = coincidence(body, None);
         reading.relation =
             offset_relation(&sa, &sb, mean, 2.0 * tolerance, zone, run.budget, run.stop)?;
+        if reading.relation != Relation::Unproved {
+            reading.rests_on =
+                (sa.surface.offset_rests_on()).or_else(|| sb.surface.offset_rests_on());
+        }
     }
     Ok(Some(reading))
 }
@@ -2178,7 +2181,9 @@ pub fn read_wall(
 /// Whether every one of `points` lies in the wall `thickness` thick between `faces` of `body`
 /// within `slack` (the pin's `wall_holds`, ops `offset_wall_holds`): its distances to the two
 /// faces' surfaces add up to no more than `thickness + slack`, and each foot lies on its face
-/// or within `thickness` past its edges. True for no points.
+/// or within `thickness` past its edges. True for no points. The feet are on the faces' surfaces as
+/// defined: what one rests on without proof is [`Surface::rests_on`]'s to say, and whether the
+/// distances still hold for the body meant is no part of the answer.
 ///
 /// # Errors
 ///
@@ -2219,7 +2224,8 @@ pub fn offset_wall_holds(
 /// as Defer is being removed). The sheet's face is read on its surface alone: which side its
 /// material is on does not enter. `f` is the source, offset on its own surface; a sheet face
 /// of an analytic kind other than a plane has no form with a bound ([`offset_bound`]) and gives
-/// `None`.
+/// `None`. The bound is of the surfaces as defined: what `f`'s offset rests on without proof is
+/// [`Surface::offset_rests_on`]'s to say.
 ///
 /// # Errors
 ///
@@ -2252,7 +2258,9 @@ pub fn sheet_offset_bound(
 }
 
 /// [`sheet_offset_bound`] under the caller's [`Cx`] (the pin's ops `offset_sheet_bound`,
-/// there on record indices): its budget and stop flag.
+/// there on record indices): its budget and stop flag. As there, the bound is from the offset as
+/// defined; ask [`Surface::offset_rests_on`] of the surface of `face` for what that offset rests on
+/// without proof, and [`Surface::rests_on`] of the sheet's.
 ///
 /// # Errors
 ///

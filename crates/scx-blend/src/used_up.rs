@@ -49,7 +49,7 @@
 use std::collections::BTreeSet;
 
 use scx_boolean::{BooleanOp, boolean};
-use scx_brep::op::{Cx, Done, marked};
+use scx_brep::op::{Cx, Done, carried, marked};
 use scx_brep::{Brep, EdgeId, EdgeShape, Entity, FaceId, Operand, Origin, RegionId, VertexId};
 use scx_curve::Curve;
 use scx_num::budget::Budget;
@@ -61,7 +61,6 @@ use scx_surface::blend::Section;
 
 use crate::crease::{CreaseError, Lone, Nets, Under};
 use crate::flat::read_as;
-use crate::groove_tip::carried;
 use crate::insert::reported;
 use crate::keep_features::{carry_made, operand_origins};
 use crate::past_opening::faces_at;
@@ -766,7 +765,7 @@ pub(crate) fn build(
     rest: impl FnOnce(&Brep, &[BlendAsk], &mut Cx<'_>) -> Result<Blended, InsertError>,
 ) -> Result<Blended, InsertError> {
     let edge = found.edge;
-    let failed = |cause| InsertError::FaceUsedUp { edge, cause };
+    let failed = |cause: CreaseError| cause.or(|cause| InsertError::FaceUsedUp { edge, cause });
     let mut budget = cx.budget();
     let (tool, band) = found
         .blend

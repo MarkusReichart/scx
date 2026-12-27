@@ -69,7 +69,12 @@ use crate::{
 
 /// The most work one edge's crossing with one blend is given: the closed forms take a few
 /// units, a NURBS edge more.
-const WORK: u64 = 2048;
+pub(crate) const WORK: u64 = 2048;
+
+pub(crate) enum Fit {
+    Clear(Vec<crate::insert::end_panel::Panel>),
+    Overflows(Overflow),
+}
 
 /// The first end of `faces` (the blend faces of each chain of `plan`) whose section does not
 /// lie on its end face.
@@ -86,7 +91,8 @@ pub(crate) fn overflow(
     res: Resolution,
     budget: &mut Budget,
     stop: &Stop,
-) -> Result<Option<Overflow>, InsertError> {
+) -> Result<Fit, InsertError> {
+    let mut panels = Vec::new();
     for (chain, (planned, faces)) in plan.chains().iter().zip(faces).enumerate() {
         for blend in faces {
             for (k, end) in blend.ends().iter().enumerate() {
@@ -124,12 +130,10 @@ pub(crate) fn overflow(
                     // A rail rolled onto the next face can pass within the zone of the
                     // old strip's end. Like a support edge, the strip side this end
                     // gives up cannot cross the new loop: the trim takes it out.
-                    if !rolls.rolls().is_empty() {
-                        near.retain(|e| {
-                            !e.ends().contains(&vertex)
-                                || !rolls.consumes_side(blend.sole(), id, e.id())
-                        });
-                    }
+                    near.retain(|e| {
+                        !e.ends().contains(&vertex)
+                            || !rolls.consumes_side(blend.at_vertex(body, vertex), id, e.id())
+                    });
                     if near.is_empty() && face.loops().len() < 2 {
                         continue;
                     }
@@ -148,12 +152,36 @@ pub(crate) fn overflow(
                         continue;
                     };
                     at.own = w;
+                    if matches!(end, FaceEnd::Cut { .. })
+                        && w.is_none()
+                        && crate::insert::end_panel::is_strip(blend.surface())
+                        && let [edge] = near.as_slice()
+                        && edge.fins().any(|fin| {
+                            fin.face != id
+                                && body.face(fin.face).is_some_and(|f| {
+                                    crate::insert::end_panel::is_strip(f.surface())
+                                })
+                        })
+                        && let Some(panel) = crate::insert::end_panel::Panel::read(
+                            body,
+                            face,
+                            vertex,
+                            *edge,
+                            rib,
+                            [res.zone().mm(), reach],
+                            budget,
+                            stop,
+                        )?
+                    {
+                        panels.push(panel);
+                        continue;
+                    }
                     let met = at.leaves(near, shared, budget, stop)?;
                     if met.is_some()
                         || (planned.bend() == Bend::Convex
                             && at.cut_off(face, vertex, budget, stop)?)
                     {
-                        return Ok(Some(Overflow::End {
+                        return Ok(Fit::Overflows(Overflow::End {
                             chain,
                             vertex,
                             face: id,
@@ -164,7 +192,7 @@ pub(crate) fn overflow(
             }
         }
     }
-    Ok(None)
+    Ok(Fit::Clear(panels))
 }
 
 /// The end of a round on a ledge ([`crate::free_cap::ledge_plane`]) that no free cap closes: the
@@ -176,7 +204,8 @@ pub(crate) fn overflow(
 pub(crate) fn open_ledge(body: &Brep, plan: &Plan, asks: &[BlendAsk]) -> Option<Overflow> {
     for (chain, planned) in plan.chains().iter().enumerate() {
         for link in planned.chain().links() {
-            let e = link.sole();
+            // a pair a seam parts stands between two other edges of the blend: no end is free
+            let Ok(e) = link.one() else { continue };
             let (Some(edge), Some(ask)) = (body.edge(e), asks.get(planned.ask())) else {
                 continue;
             };
@@ -382,7 +411,7 @@ impl<'a> At<'a> {
         };
         Some(Self {
             body,
-            edge: blend.sole(),
+            edge: blend.lead(),
             // a net is met as its exact NURBS form, the same points at the same `uv`, so the
             // rib's pcurve bounds it there (row `PF822`; the procedural form has no curve
             // intersector)

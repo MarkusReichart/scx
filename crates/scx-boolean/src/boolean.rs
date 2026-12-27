@@ -216,6 +216,18 @@ fn marked_with(
     across: MergeFaces,
     cx: &mut Cx<'_>,
 ) -> Result<Done<NoItems>, Failed> {
+    marked_given(a, b, op, across, &Incidences::NONE, cx)
+}
+
+/// [`marked_with`] with `facts` stated.
+pub(crate) fn marked_given(
+    a: &Brep,
+    b: &Brep,
+    op: BooleanOp,
+    across: MergeFaces,
+    facts: &Incidences,
+    cx: &mut Cx<'_>,
+) -> Result<Done<NoItems>, Failed> {
     let operands = |e| failed(e, Named::Operands);
     if one_body(a, b) {
         return same_body(a, op, cx).map_err(operands);
@@ -227,11 +239,16 @@ fn marked_with(
     } else {
         None
     };
-    let mut done = match rejoined {
+    let mut done = if let Some(done) = rejoined {
         // a step's operands are the body built so far and a part of `a` or `b`, as numbered
         // by the step: not the caller's (t2 1218zzHC)
-        Some(done) => done.map_err(|e| failed(e, Named::Steps))?,
-        None => combine_with(a, b, &Rule::of(op), across, cx).map_err(operands)?,
+        done.map_err(|e| failed(e, Named::Steps))?
+    } else {
+        let rule = Rule::of(op);
+        let pinch = crate::mouth::Pinch::of(&rule);
+        crate::merge::merge_for(&[a, b], pinch, facts, cx)
+            .and_then(|m| m.into_select(&rule, across, cx))
+            .map_err(operands)?
     };
     check_empty(a, b, op, &mut done, cx).map_err(operands)?;
     Ok(done)
@@ -309,8 +326,13 @@ pub(crate) fn proved_with(
         return Ok((done, proof));
     }
     let rule = Rule::of(op);
-    let (mut done, proof) = crate::merge::merge_for(&[a, b], crate::mouth::Pinch::of(&rule), cx)?
-        .into_select_proved(&rule, MergeFaces::KeepOperandEdges, inherit, cx)?;
+    let (mut done, proof) = crate::merge::merge_for(
+        &[a, b],
+        crate::mouth::Pinch::of(&rule),
+        &Incidences::NONE,
+        cx,
+    )?
+    .into_select_proved(&rule, MergeFaces::KeepOperandEdges, inherit, cx)?;
     check_empty(a, b, op, &mut done, cx)?;
     Ok((done, proof))
 }
@@ -343,6 +365,26 @@ pub fn manifold(body: &Brep) -> Result<(), BooleanError> {
     match body.edges().find(|e| e.fins().len() > 2) {
         Some(e) => Err(BooleanError::Unsupported(BooleanUnsupported::NonManifold {
             at: Entity::Edge(e.id()),
+        })),
+        None => Ok(()),
+    }
+}
+
+/// [`manifold`] of a Boolean's result, which also refuses one whose operands left an edge contact
+/// that the build opened ([`scx_brep::op::Removal::Opened`] named at an edge, row `PF8542`): for a
+/// caller to whom the contact itself is the answer, as a shell's walls that meet along a line.
+///
+/// # Errors
+///
+/// [`BooleanUnsupported::NonManifold`] at an edge of more than two fins, or an edge opened.
+pub fn uncontacted<C>(done: &Done<C>) -> Result<(), BooleanError> {
+    manifold(&done.body)?;
+    let how = scx_brep::op::Removal::Opened;
+    let opened = scx_brep::op::WarningKind::FeatureRemoved { how };
+    let mut warned = done.report.warnings.iter().filter(|w| w.kind == opened);
+    match warned.find(|w| matches!(w.entity, Entity::Edge(_))) {
+        Some(w) => Err(BooleanError::Unsupported(BooleanUnsupported::NonManifold {
+            at: w.entity,
         })),
         None => Ok(()),
     }
@@ -413,8 +455,13 @@ pub fn combine_with(
     across: MergeFaces,
     cx: &mut Cx<'_>,
 ) -> Result<Done<NoItems>, BooleanError> {
-    crate::merge::merge_for(&[a, b], crate::mouth::Pinch::of(rule), cx)?
-        .into_select(rule, across, cx)
+    crate::merge::merge_for(
+        &[a, b],
+        crate::mouth::Pinch::of(rule),
+        &Incidences::NONE,
+        cx,
+    )?
+    .into_select(rule, across, cx)
 }
 
 /// [`combine`] with `facts` stated ([`crate::boolean_given`]): no facts is [`combine`].
@@ -626,10 +673,12 @@ pub(crate) fn meet_sampling(
     stop: &Stop,
 ) -> Result<(Meet, Interference), BooleanError> {
     sampling.rest_on_nets(ops, proofs);
+    sampling.common = pinch.is_some_and(crate::mouth::Pinch::keeps_common);
     let given = Given::of(ops, facts)?;
     let mut found = interfere_given(ops, &given, sampling, budget, stop)?;
     given.judge_edges(ops, &found, proofs, budget, stop)?;
     found.tangent = given.tangent_pairs();
+    found.cuts = given.cuts();
     found.pinch = pinch;
     let lens = if pinch.is_some_and(crate::mouth::Pinch::unites) {
         ThinLens::Cross
@@ -710,6 +759,9 @@ fn stages_4_to_6(
         Ok(ff) => ff,
         Err(e) => return Err(found.after_feet(e)),
     };
+    for &[fa, fb] in &ff.by_cut {
+        sampling.owe_on(Owed::SharedCut, vec![(Side::A, fa), (Side::B, fb)]);
+    }
     crate::mouth::drop_lying(ops, &mut ff);
     given.judge_faces(&ff)?;
     let imprinted = imprint(
@@ -766,6 +818,8 @@ fn has_nurbs(ops: Operands<'_>) -> bool {
 /// Where the operands meet: stages 1 to 3, with what they read of the faces.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Interference {
+    /// The plane faces stated left by one cut, `a`'s then `b`'s ([`crate::Fact::OneCut`]).
+    pub(crate) cuts: Vec<[FaceId; 2]>,
     /// The face pairs whose boxes meet, by `a`'s id then `b`'s.
     pub(crate) pairs: Vec<(FaceId, FaceId)>,
     /// The merged points, in order.
@@ -911,6 +965,7 @@ pub(crate) fn interfere_pairs(
     });
     spans.dedup();
     Ok(Interference {
+        cuts: Vec::new(),
         pairs,
         points,
         spans,

@@ -99,6 +99,7 @@ use scx_nurbs::{Approach, NurbsCurve};
 
 use crate::error::{Degenerate, Part};
 use crate::hull::controls;
+use crate::property::enclosure_units;
 use crate::{Curve, CurveError};
 
 /// How many times a piece is halved at most.
@@ -114,7 +115,7 @@ pub const MAX_PIECES: usize = 4096;
 /// quarter's number and the next one's are exact, and a parameter is known to a sixteenth of a
 /// radian, so that the cuts rise and no piece between two is longer than 1.75. Past `2^53` a
 /// number and the next one are the same `f64`.
-const MAX_QUARTER: f64 = (1_u64 << 48) as f64;
+pub(crate) const MAX_QUARTER: f64 = (1_u64 << 48) as f64;
 
 /// How many roundings long a curve's end piece is made before its directions are read
 /// ([`Curve::tangent_cone`]): a cubic's neighbouring control points, a third of it apart, then
@@ -1702,6 +1703,47 @@ impl Curve {
     #[must_use]
     pub fn hull_points(&self, a: f64, b: f64) -> Option<(Vec<Point3>, f64)> {
         hull_points(self, a, b)
+    }
+
+    /// [`Self::hull_points`] piece by piece, each given to `piece` with its rounding as it is made and
+    /// charged before: one unit for each cut there may be before any is listed, and
+    /// [`enclosure_units`](crate::enclosure_units) for each piece, whether it has a hull or not. The stop is
+    /// asked for before each piece. So a trim over many knots never holds more than one piece's points, and
+    /// once the cuts are listed, which is one block, it ends within one piece of its budget or a stop. `piece`
+    /// answers whether to go on; `Some(false)` says it
+    /// ended the walk. `None` where the interval is not finite or ordered, or a piece has no hull: pieces
+    /// before that one were given.
+    ///
+    /// # Errors
+    ///
+    /// [`CurveError::Exhausted`] and [`CurveError::Stopped`], and no other.
+    pub fn walk_hull(
+        &self,
+        a: f64,
+        b: f64,
+        budget: &mut Budget,
+        stop: &Stop,
+        mut piece: impl FnMut(&[Point3], f64) -> bool,
+    ) -> Result<Option<bool>, CurveError> {
+        let Some(cuts) = charged_breaks(self, a, b, budget, stop)? else {
+            return Ok(None);
+        };
+        let units = enclosure_units(self);
+        let mut points = Vec::new();
+        // one point where the interval is one
+        let nexts = cuts.iter().skip(1).chain((cuts.len() == 1).then_some(&a));
+        for (&x, &y) in cuts.iter().zip(nexts) {
+            budget.charge(units)?;
+            stop.check()?;
+            points.clear();
+            let Some(rounding) = append_piece(&mut points, self, x, y) else {
+                return Ok(None);
+            };
+            if !piece(&points, rounding) {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
     }
 
     /// An upper bound on how far any point of this curve over `[a, b]` lies from the segment

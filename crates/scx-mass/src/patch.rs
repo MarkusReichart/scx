@@ -83,8 +83,8 @@ pub(crate) fn eval<const L: usize>(
         // read here), each read on its own copy of a period (PF826, PF1163).
         Surface::Nurbs(_) | Surface::Procedural(_) => {
             let n = net_of(s).ok_or(PatchFail::Kind)?;
-            let (u, nu) = own_copy(copies(s, ParamAxis::U), u, near.x);
-            let (v, nv) = own_copy(copies(s, ParamAxis::V), v, near.y);
+            let (u, nu) = own_copy(copies(s, ParamAxis::U), n.knots(ParamAxis::U), u, near.x);
+            let (v, nv) = own_copy(copies(s, ParamAxis::V), n.knots(ParamAxis::V), v, near.y);
             return nurbs(n, &u, &v, Point2::new(nu, nv));
         }
         _ => return Err(PatchFail::Kind),
@@ -98,11 +98,17 @@ pub(crate) fn eval<const L: usize>(
 /// surface, and an enclosure of a face put on the copy below its net's own is only as
 /// narrow as its strips to the 3D edges. A range that straddles a cut, and a direction with
 /// no period, are as given; so is a range a rounding past the cut ([`ParamDomain::up_to_cut`]).
-fn own_copy<const L: usize>(d: ParamDomain, x: Ser<L>, near: f64) -> (Ser<L>, f64) {
+///
+/// What is on the net's own `knots` is there already: one whose period does not meet its last knot
+/// to the bit has spans past `base + period` (row PF9314).
+fn own_copy<const L: usize>(d: ParamDomain, knots: &[f64], x: Ser<L>, near: f64) -> (Ser<L>, f64) {
     let ParamDomain::Periodic { period, base, .. } = d else {
         return (x, near);
     };
     let m = ((near - base) / period).floor();
+    if base <= near && knots.last().is_some_and(|&end| near < end) {
+        return (x, near);
+    }
     if m == 0.0 || !m.is_finite() {
         return (x, near);
     }
@@ -383,7 +389,11 @@ fn knot_inside(knots: &[f64], lo: f64, hi: f64) -> bool {
 
 /// A NURBS curve's Taylor coefficients up to degree `n` over a box `t` lying on one knot
 /// span (no knot strictly inside it), in the span's power form about the box's middle, as
-/// [`nurbs`]: `None` for a point, a box across a knot, or one not finite.
+/// [`nurbs`]: `None` for a point, a box across a knot, or one not finite. A rational curve is
+/// taken about its own point `o` at that middle, `C = o + Σ N w (P - o) / Σ N w`, for the reason
+/// a patch is: about the world's origin the quotient's enclosure is as wide as the box times
+/// `|C|`, so a trim 1e5 out took more cells than an enclosure may hold. Each `w P - w o` is an
+/// enclosure and `o` is added back in one, so the shift's rounding is held, not left out.
 fn curve_centred<const D: usize>(c: &NurbsCurve<D>, t: Ivl, n: usize) -> Option<Vec<[Ivl; D]>> {
     if n <= SMALL_TOP {
         centred_in::<D, SMALL>(c, t, n)
@@ -414,6 +424,15 @@ fn centred_in<const D: usize, const L: usize>(
     let first = span.checked_sub(p)?;
     let points = c.weighted_points().unwrap_or_else(|| c.points());
     let weights = c.weights();
+    let o = match weights {
+        // Any finite `o` serves; the curve's own point makes the quotient's numerator small.
+        Some(_) => c
+            .jet::<0>(m, Approach::Above)
+            .ok()
+            .map(|(o, _)| o)
+            .filter(|o| o.iter().all(|x| x.is_finite()))?,
+        None => [0.0; D],
+    };
     let zero = Ivl::from(0.0);
     let mut cs = vec![vec![zero; p + 1]; D + 1];
     let mut local_w = Vec::new();
@@ -427,10 +446,13 @@ fn centred_in<const D: usize, const L: usize>(
             }
             None => 0.0,
         };
+        // `w (P - o)` from the homogeneous point `w P` (`o` is 0 without weights), then `w`.
+        let w = Ivl::from(wt);
+        let less = |(&x, oc): (&f64, f64)| Ivl::from(x) - w * Ivl::from(oc);
         for (k, &x) in b.iter().enumerate() {
-            for (cc, val) in cs.iter_mut().zip(pt.iter().copied().chain([wt])) {
+            for (cc, val) in cs.iter_mut().zip(pt.iter().zip(o).map(less).chain([w])) {
                 if let Some(slot) = cc.get_mut(k) {
-                    *slot = *slot + x * Ivl::from(val);
+                    *slot = *slot + x * val;
                 }
             }
         }
@@ -451,8 +473,8 @@ fn centred_in<const D: usize, const L: usize>(
             return None;
         }
         let r = Ser::lift(1.0) / w;
-        for x in &mut sers {
-            *x = *x * r;
+        for (x, oc) in sers.iter_mut().zip(o) {
+            *x = *x * r + Ser::lift(oc);
         }
     }
     Some(
@@ -793,6 +815,36 @@ mod tests {
         }
     }
 
+    /// A rational curve 1e5 out keeps its coefficients over a small box as narrow as in place,
+    /// but for its coordinates' rounding, and they still hold its jets there. About the world's
+    /// origin they were as wide as the box times 1e5.
+    #[test]
+    fn a_far_rational_curve_keeps_tight_coefficients() {
+        let curve = |off: f64| {
+            let kv = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            let pts = vec![[1.0 + off, off], [1.0 + off, 1.0 + off], [off, 1.0 + off]];
+            NurbsCurve::new(kv, pts, Some(vec![1.0, 0.5, 2.0])).unwrap()
+        };
+        let (near, far) = (curve(0.0), curve(131_072.0));
+        let t = Ivl::new(0.3, 0.3 + 1e-6);
+        let at = |c: &NurbsCurve<2>| coeffs2(&Curve2::Nurbs(Arc::new(c.clone())), t, 2);
+        for (k, (n, f)) in at(&near).iter().zip(&at(&far)).enumerate() {
+            for (a, b) in n.iter().zip(f) {
+                let (a, b) = (a.hi - a.lo, b.hi - b.lo);
+                assert!(b <= a + 1e-8, "degree {k}: far {b} near {a}");
+            }
+        }
+        for q in [t.lo, 0.5 * (t.lo + t.hi), t.hi] {
+            let (p, d) = far.jet::<2>(q, Approach::Above).unwrap();
+            for (k, row) in at(&far).iter().enumerate() {
+                let want = [p, d[0], d[1].map(|x| 0.5 * x)][k];
+                for (x, w) in row.iter().zip(want) {
+                    assert!(holds(*x, w, 1e-9), "{q} {k} {x:?} {w}");
+                }
+            }
+        }
+    }
+
     /// A closed cylinder net of radius 2, height 1, with its period in `u` (one turn over
     /// `[0, 1]`, four quarter arcs).
     fn round_net() -> NurbsSurface<3> {
@@ -896,5 +948,52 @@ mod tests {
         // not closed along `v`: its own knots only
         assert_eq!(surface_breaks(&s, Dir::V, -2.0, 3.0), vec![0.0, 1.0]);
         assert_eq!(cell_lines(&s, Dir::V, -2.0, 3.0), vec![0.0, 1.0]);
+    }
+
+    /// The last spans of a closed net whose period, `4 h` more than `2^40`, rounds to `2^40`: a
+    /// place there is on the net's own knots, and is read there (row PF9314).
+    #[test]
+    fn a_place_past_a_rounded_period_is_read_on_its_own_span() {
+        let (far, h) = (1_099_511_627_776.0, 1.0 / 65_536.0); // 2^40, 2^-16
+        let knots = [
+            -far,
+            -far,
+            -far / 2.0,
+            0.0,
+            h,
+            2.0 * h,
+            3.0 * h,
+            4.0 * h,
+            4.0 * h,
+        ];
+        let rows = [
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [2.0, 1.0, 1.0],
+            [2.0, 2.0, 1.0],
+            [1.0, 3.0, 100.0],
+            [0.0, 2.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let pts = (rows.iter())
+            .flat_map(|&[x, y, z]| [[x, y, 0.0], [x, y, z]])
+            .collect();
+        let net = NurbsSurface::new(
+            KnotVector::new(1, knots.to_vec()).unwrap(),
+            KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+            Net::new(7, 2, pts).unwrap(),
+            None,
+        )
+        .unwrap()
+        .with_period(ParamAxis::U)
+        .unwrap();
+        let s = Surface::Nurbs(Arc::new(net));
+        // the top edge's highest point, and half way up to it
+        for (u, want) in [(2.0 * h, 100.0), (1.5 * h, 50.5)] {
+            let at = |x: f64| Ser::<2>::constant(Ivl::from(x), Ser::<2>::TOP);
+            let p = eval(&s, &at(u), &at(1.0), Point2::new(u, 1.0)).unwrap();
+            let z = p[2].at(0, 0);
+            assert!(holds(z, want, 1e-9) && z.hi - z.lo < 1e-6, "{u}: {z:?}");
+        }
     }
 }

@@ -382,6 +382,15 @@ fn shrunk(blend: &Blend, f: f64) -> Option<Blend> {
         DefSize::Offsets(o) => DefSize::Offsets(o.map(times)),
         DefSize::Setbacks(o) => DefSize::Setbacks(o.map(times)),
         DefSize::Chords(o) => DefSize::Chords(o.map(times)),
+        DefSize::Angled {
+            distance,
+            angle,
+            on,
+        } => DefSize::Angled {
+            distance: times(distance),
+            angle,
+            on,
+        },
         _ => return None,
     };
     Blend::new(
@@ -756,9 +765,15 @@ impl Judge<'_, '_, '_> {
                     }
                     Ok(_) | Err(_) => {}
                 }
-                scx_bodyq::classify_point_sampled(licence, self.body, middle, budget, self.stop)
+                scx_bodyq::classify_witness_sampled(licence, self.body, middle, budget, self.stop)
             }
-            None => scx_bodyq::classify_point(self.body, middle, budget, self.stop),
+            None => scx_bodyq::classify_witness_under(
+                self.body,
+                middle,
+                scx_num::cert::Proofs::Prove,
+                budget,
+                self.stop,
+            ),
         };
         match class {
             Ok(PointClass::In(r)) => {
@@ -1016,7 +1031,7 @@ impl Judge<'_, '_, '_> {
         let Some(own) = grown(&blend, (t, at), near, self.tolerance.mm()) else {
             return Ok(false);
         };
-        let held = matches!(blend.size(), DefSize::Chords(_));
+        let held = blend.size().from_edge();
         let ball = Ball::read(faces, &own, held, at);
         if foot_past_a_pole(self.body, &ball) {
             return Ok(false);

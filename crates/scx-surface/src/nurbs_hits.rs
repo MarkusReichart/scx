@@ -121,6 +121,7 @@ use scx_algo::split_tree::{NodeId, SplitTree};
 use scx_curve::Curve;
 use scx_num::budget::{Budget, Exhausted, Stop};
 use scx_num::cert::{Licence, Proofs};
+use scx_num::domain::cut_rounding;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::extent3d::Extent3d;
@@ -148,6 +149,7 @@ use crate::trim_image::KNOT_RANGE_SLACK;
 mod exact_gap;
 mod extruded;
 mod flat;
+mod leaves;
 mod rim;
 pub(crate) mod seeded;
 mod side_touch;
@@ -155,6 +157,16 @@ mod stretches;
 
 /// A box's image size, in tolerances, at which it is undecided if nothing proved it.
 const FLOOR_TOLS: f64 = 1.0;
+
+/// How many times finer than the floor a box's side is cut on the patch's word alone; a side cut
+/// that far is cut on only as its own second partials ask ([`Search::split_reach`], row PF10217).
+/// A patch whose bound never asks for more is searched by that bound throughout. A wall's own
+/// turning asks for `8 tol |S_vv| / |S_v|^2`: on an arc of radius `r` as a rational quarter at most
+/// `8.7 tol / r`, so under 9 where `r` is the tolerance itself. The rest is left for what the
+/// bound holds besides, the taper and the enclosure's width; 256 itself is a choice.
+// perf: chords the search leaves undecided may take longer to end where the bound asks for more:
+// by 4 % over a saddle from radius 0.015 to 5 at 2 to 10 % of the narrow one, 29 % at worst.
+const PATCH_CUT: f64 = 256.0;
 
 /// The rounding of a surface's points, in units of the last place of their largest coordinate
 /// ([`Bend::fine`]).
@@ -434,7 +446,7 @@ fn intersect_core(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<(Vec<CurveSurfaceHit>, bool), SurfaceError> {
-    let Some(parts) = seam_parts(n, se) else {
+    let Some(parts) = seam_parts(n, se, tol) else {
         return intersect_in(c, ce, s, n, se, tol, fine, ranged, budget, stop);
     };
     let back = |uv: Point2| seam_home(n, se, uv);
@@ -443,23 +455,15 @@ fn intersect_core(
     for (k, part) in parts.iter().enumerate() {
         let (hits, r) = intersect_in(c, ce, s, n, part, tol, fine, ranged, budget, stop)?;
         any_ranged |= r;
-        found.extend(hits.into_iter().map(|h| match h {
-            CurveSurfaceHit::Point {
-                t,
-                uv,
-                point,
-                contact,
-            } => (
-                k,
-                CurveSurfaceHit::Point {
-                    t,
-                    uv: back(uv),
-                    point,
-                    contact,
-                },
-            ),
-            h @ CurveSurfaceHit::Overlap { .. } => (k, h),
-        }));
+        for mut h in hits {
+            if let CurveSurfaceHit::Point { t, uv, point, .. } = &mut h {
+                *uv = back(*uv);
+                if !stands_at(n, *uv, *point, tol) {
+                    return Err(SurfaceError::Undecided { t: *t });
+                }
+            }
+            found.push((k, h));
+        }
     }
     found.sort_by(|a, b| start(&a.1).total_cmp(&start(&b.1)));
     let near = |x: f64, y: f64| c.point(x).distance(c.point(y)) <= tol;
@@ -502,11 +506,13 @@ fn intersect_core(
 }
 
 /// `uv`, a parameter of one of [`seam_parts`]' parts of `se`, moved back into `se` by whole
-/// periods of `n` in each direction it repeats in (PF3595): the one parameter of that point
-/// nearest `se`'s middle.
+/// periods of `n` in each direction it repeats in (PF3595): `uv` itself where `se`
+/// holds it, else the one parameter of that point nearest `se`'s middle.
 pub(crate) fn seam_home(n: &NurbsSurface<3>, se: &Extent2d, uv: Point2) -> Point2 {
     let periods = [ParamAxis::U, ParamAxis::V].map(|a| n.period(a));
     let home = |x: f64, lo: f64, hi: f64, period: Option<f64>| match period {
+        // One the box holds as it is stays: a place on the net's own knots.
+        Some(_) if lo <= x && x <= hi => x,
         Some(p) if p > 0.0 => x + p * ((0.5 * (lo + hi) - x) / p).round(),
         _ => x,
     };
@@ -516,16 +522,76 @@ pub(crate) fn seam_home(n: &NurbsSurface<3>, se: &Extent2d, uv: Point2) -> Point
     )
 }
 
+/// Whether `n` at `uv` is within [`end_reach`] of `point`: asked of a hit's parameter once it is
+/// moved home, where a period, or a copy told by it alone, may have put it elsewhere (row `PF9314`).
+pub(crate) fn stands_at(n: &NurbsSurface<3>, uv: Point2, point: Point3, tol: f64) -> bool {
+    n.point([uv.x, uv.y], [Approach::Above; 2])
+        .is_ok_and(|q| point.distance(Point3::from(q)) <= end_reach(tol))
+}
+
+/// Whether the strip `past` of the parameter `axis`, from the cut on, over `other` of the other one,
+/// is all within half of `tol` of the surface's end on the cut's other side: the step between the
+/// net's two end rows ([`NurbsSurface::cut_gap`], which no partial counts) and the way along the
+/// strip by its enclosed partials. What meets the strip is then within the tolerance of that end,
+/// and the search up to there answers it. Not where either has no bound.
+///
+/// The step is counted, not asked to be nothing: a net closed to a last place would else have its
+/// other end searched for every box that is a rounding too wide.
+// perf: the two end rows, then the partials over the strip only where the step leaves room.
+fn reaches_little(n: &NurbsSurface<3>, axis: ParamAxis, past: Ivl, other: Ivl, tol: f64) -> bool {
+    let Some(step) = n.cut_gap(axis).filter(|&g| g <= 0.5 * tol) else {
+        return false;
+    };
+    let (uv, order) = match axis {
+        ParamAxis::U => ([past, other], (1, 0)),
+        ParamAxis::V => ([other, past], (0, 1)),
+    };
+    let Ok(jet) = n.partials_over_lifted::<1>(uv, About::Middle) else {
+        return false;
+    };
+    let wide = Ivl::from(past.hi) - Ivl::from(past.lo);
+    (jet.get(order.0, order.1))
+        .is_some_and(|d| (dot(d, d).sqrt() * wide + Ivl::from(step)).hi <= 0.5 * tol)
+}
+
 /// The parts of `se` taken by whole periods into `n`'s domain in each direction `n` repeats
 /// in, where `se` runs past the domain there; `None` where no direction needs it. An end past
-/// the cut by only a rounding is at the cut
-/// ([`up_to_cut`](scx_num::domain::ParamDomain::up_to_cut)): a box read off a whole closed net
-/// ends there, and a sliver part past it would read the net's other end again.
-pub(crate) fn seam_parts(n: &NurbsSurface<3>, se: &Extent2d) -> Option<Vec<Extent2d>> {
+/// the cut by only a rounding ([`cut_rounding`]) is at the cut where the strip past it is within
+/// `tol` of it in space too ([`reaches_little`]): a box read off a whole closed net ends there, and a
+/// sliver part past it would read the net's other end again. A few steps of a parameter far out can
+/// be many tolerances long, and are searched (row `PF9314`).
+pub(crate) fn seam_parts(n: &NurbsSurface<3>, se: &Extent2d, tol: f64) -> Option<Vec<Extent2d>> {
     let part = |axis: ParamAxis, lo: f64, hi: f64| {
-        let d = n.param_domain(axis);
-        let (lo, hi) = d.up_to_cut(lo, hi);
-        d.wrapped(lo, hi)
+        if n.read_in_place(axis, lo, hi) {
+            return None;
+        }
+        // The cut at the knots' own ends, which the period need not meet to the bit.
+        let (a, b) = n.knot_vector(axis).ends();
+        let near = |cut: f64| cut_rounding(n.period(axis).unwrap_or(0.0), cut);
+        let other = match axis {
+            ParamAxis::U => Ivl::new(se.min().y, se.max().y),
+            ParamAxis::V => Ivl::new(se.min().x, se.max().x),
+        };
+        // perf: the partials over a strip, only for a box that passes a cut by a rounding.
+        let none = |past: Ivl| reaches_little(n, axis, past, other, tol);
+        let lo = if a - near(a) <= lo && lo < a && none(Ivl::new(lo, a)) {
+            a
+        } else {
+            lo
+        };
+        let hi = if b < hi && hi <= b + near(b) && none(Ivl::new(b, hi)) {
+            b
+        } else {
+            hi
+        };
+        if n.read_in_place(axis, lo, hi) {
+            return None;
+        }
+        // So far out that its copy is not told, by the period alone: a search says nothing of
+        // what it does not look at.
+        (n.parts_read(axis, Ivl::new(lo, hi)))
+            .map(|parts| parts.into_iter().map(|t| (t.lo, t.hi)).collect::<Vec<_>>())
+            .or_else(|| n.param_domain(axis).wrapped(lo, hi))
     };
     let us = part(ParamAxis::U, se.min().x, se.max().x);
     let vs = part(ParamAxis::V, se.min().y, se.max().y);
@@ -577,10 +643,7 @@ fn intersect_in(
     if let Some(hits) = flat::along_flat_patch(c, ce, n, &clip, tol, budget, stop)? {
         return Ok((hits, false));
     }
-    let mut work = rim::Work {
-        budget: &mut *budget,
-        stop,
-    };
+    let mut work = rim::Work::new(&mut *budget, stop);
     let sides = rim::along_straight_side(c, ce, n, &clip, tol, &mut work)?;
     let along: Vec<Extent1d> = sides.iter().map(|a| a.t).collect();
     if along.is_empty() {
@@ -944,7 +1007,7 @@ fn moved_from(
         let d = (dot(e, step) + dot(e, normal) - dot(e, other) * by) / dot(e, s);
         let near = m + d;
         if near.is_finite() {
-            meet_opt(x, near).unwrap_or(x)
+            x.narrowed(near)
         } else {
             x
         }
@@ -983,18 +1046,12 @@ fn within<const N: usize>(x: &[Ivl; N], y: &[Ivl; N]) -> bool {
 fn held_in(k: [Ivl; 2], y: [Ivl; 2]) -> Option<[Ivl; 2]> {
     let [ku, kv] = k;
     let [yu, yv] = y;
-    Some([meet_opt(ku, yu)?, meet_opt(kv, yv)?])
+    Some([ku.meet(yu)?, kv.meet(yv)?])
 }
 
 /// Whether `x` and `y` meet.
 fn meets<const N: usize>(x: &[Ivl; N], y: &[Ivl; N]) -> bool {
     x.iter().zip(y).all(|(a, b)| a.lo <= b.hi && b.lo <= a.hi)
-}
-
-/// The overlap of two intervals that meet (`a` where they do not).
-fn meet(a: Ivl, b: Ivl) -> Ivl {
-    let (lo, hi) = (a.lo.max(b.lo), a.hi.min(b.hi));
-    if lo <= hi { Ivl::new(lo, hi) } else { a }
 }
 
 /// `x` grown by an eighth of each side and a little more, so a root on a face is inside.
@@ -1051,7 +1108,7 @@ fn k_test<const N: usize>(
     }
     let mut out = k;
     for (o, b) in out.iter_mut().zip(x) {
-        *o = meet(*o, *b);
+        *o = o.narrowed(*b);
     }
     Test::Unique(out)
 }
@@ -1128,7 +1185,7 @@ fn range(c: &Curve, ce: &Extent1d, bbox: &Extent3d) -> Option<(Ivl, bool)> {
     let mid = bbox.mid();
     let reach = 0.5 * bbox.size().length();
     let out = |a: f64, b: f64| {
-        let r = meet_opt(full, Ivl::new(a, b))?;
+        let r = full.meet(Ivl::new(a, b))?;
         r.is_finite().then_some(r)
     };
     match c {
@@ -1161,11 +1218,6 @@ fn range(c: &Curve, ce: &Extent1d, bbox: &Extent3d) -> Option<(Ivl, bool)> {
         }
         _ => None,
     }
-}
-
-fn meet_opt(a: Ivl, b: Ivl) -> Option<Ivl> {
-    let (lo, hi) = (a.lo.max(b.lo), a.hi.min(b.hi));
-    (lo <= hi).then(|| Ivl::new(lo, hi))
 }
 
 /// The `t` range over which `o + t d` lies in `b`, widened by a few ulps for the rounding.
@@ -1798,7 +1850,7 @@ impl<'a> Search<'a> {
     fn may_meet(&self, b: &Extent3d) -> bool {
         match (self.c, &self.curve_box) {
             (Curve::Line(l), _) => slab(b, l.origin(), l.direction())
-                .and_then(|[a, z]| meet_opt(self.range, Ivl::new(a, z)))
+                .and_then(|[a, z]| self.range.meet(Ivl::new(a, z)))
                 .is_some(),
             (Curve::Nurbs(_), cb) => {
                 cb.is_none_or(|cb| cb.intersect(*b).is_some())
@@ -1851,7 +1903,7 @@ impl<'a> Search<'a> {
             clip_slab(&mut t, o, d, r.lo - pad, r.hi + pad)?;
         }
         let [a, z] = t;
-        meet_opt(self.range, Ivl::new(a, z))
+        self.range.meet(Ivl::new(a, z))
     }
 
     fn origin(&self, t: f64) -> [f64; 3] {
@@ -1990,6 +2042,22 @@ impl<'a> Search<'a> {
     fn curve_new(&self, t: Ivl, o: [f64; 3]) -> (V3, V3) {
         let j = self.c.enclose_derivs_over::<1>(t);
         let [o0, o1, o2] = o;
+        // A line's origin less `o` first where the surface is enclosed so: the point itself rounds
+        // at the size of its coordinates, the difference at that of the way between them (row
+        // `PF8543`).
+        if let Curve::Line(l) = self.c
+            && self.n.far_out()
+        {
+            let (at, d) = (l.origin(), l.direction());
+            let from = |x: f64, o: f64, d: f64| Ivl::from(x) - Ivl::from(o) + Ivl::from(d) * t;
+            let c = [
+                from(at.x, o0, d.x),
+                from(at.y, o1, d.y),
+                from(at.z, o2, d.z),
+            ];
+            let [d] = j.d;
+            return (c, v3(d));
+        }
         let p = j.point;
         let c = [
             p.x - Ivl::from(o0),
@@ -2197,8 +2265,8 @@ impl<'a> Search<'a> {
         let (r, rm) = (sub(s, c), sub(s, cm));
         let dt = ts - Ivl::from(tm);
         let g = [
-            meet(dot(r, su), dot(rm, su) - dot(dc, su) * dt),
-            meet(dot(r, sv), dot(rm, sv) - dot(dc, sv) * dt),
+            dot(r, su).narrowed(dot(rm, su) - dot(dc, su) * dt),
+            dot(r, sv).narrowed(dot(rm, sv) - dot(dc, sv) * dt),
         ];
         let uv = dot(su, sv) + dot(rm, suv);
         let cols = [
@@ -2214,7 +2282,7 @@ impl<'a> Search<'a> {
         let [ku, kv] = self.foot_image(job, y, ts)?;
         let [yu, yv] = y;
         let inside = |k: Ivl, y: Ivl| k.lo > y.lo && k.hi < y.hi;
-        (inside(ku, yu) && inside(kv, yv)).then(|| [meet(ku, yu), meet(kv, yv)])
+        (inside(ku, yu) && inside(kv, yv)).then(|| [ku.narrowed(yu), kv.narrowed(yv)])
     }
 
     /// Krawczyk's image of `y` for the feet of `ts`.
@@ -2447,7 +2515,7 @@ impl<'a> Search<'a> {
             let [a, b] = k;
             let [c, d] = next;
             let shrunk = width(c) < 0.5 * width(a) || width(d) < 0.5 * width(b);
-            k = [meet(c, a), meet(d, b)];
+            k = [c.narrowed(a), d.narrowed(b)];
             if !shrunk {
                 break;
             }
@@ -2473,7 +2541,7 @@ impl<'a> Search<'a> {
         }
         let [iu, iv] = image;
         let [yu, yv] = y;
-        let k = [meet(iu, yu), meet(iv, yv)];
+        let k = [iu.narrowed(yu), iv.narrowed(yv)];
         self.foot_tight(job, k, ts)
     }
 
@@ -2523,6 +2591,7 @@ impl<'a> Search<'a> {
         let ts = Ivl::from(t);
         let about = self.newton_foot(job, t, hint).map(|r| {
             r.map(|x| {
+                // (`NurbsSurface::far_out` weighs the sums' rounding against this box)
                 let pad = 1e-9 * (1.0 + x.abs());
                 Ivl::new(x - pad, x + pad)
             })
@@ -2694,7 +2763,7 @@ impl<'a> Search<'a> {
             // side's image is weighed against the image its feet are proved at (PF2708,
             // `Self::split_reach`); a surface with a pole weighs the images themselves.
             let weighed = if self.poles.is_empty() {
-                self.split_reach(&e, bend)
+                self.split_reach(job, &x, &e, bend, budget)?
             } else {
                 e.reach
             };
@@ -2803,8 +2872,7 @@ impl<'a> Search<'a> {
     /// The [`Bend`] of the patch over `y`; `None` where the second partials are not enclosed
     /// there.
     fn bend(&self, job: &Job, y: [Ivl; 2], t: Ivl) -> Option<Bend> {
-        let j = self.surface::<2>(job, y, self.origin(t.mid()))?;
-        let k = [length(j.get(2, 0)?), length(j.get(0, 2)?)];
+        let k = self.bends_over(job, y, t)?;
         let far = self.patches.found.as_ref().map_or(0.0, |(_, b)| {
             [
                 b.x_min(),
@@ -2817,11 +2885,19 @@ impl<'a> Search<'a> {
             .iter()
             .fold(0.0_f64, |m, x| m.max(x.abs()))
         });
-        k.iter().all(|k| k.is_finite()).then_some(Bend {
+        Some(Bend {
             most: k,
             whole: y.map(width),
             fine: BEND_ROUNDINGS * f64::EPSILON * far,
         })
+    }
+
+    /// `|S_uu|` and `|S_vv|` over `y`, each the largest length its enclosure holds; `None` where
+    /// they are not enclosed there.
+    fn bends_over(&self, job: &Job, y: [Ivl; 2], t: Ivl) -> Option<[f64; 2]> {
+        let j = self.surface::<2>(job, y, self.origin(t.mid()))?;
+        let k = [length(j.get(2, 0)?), length(j.get(0, 2)?)];
+        k.iter().all(|k| k.is_finite()).then_some(k)
     }
 
     /// The image of each side of a box that the cut weighs (PF2708): its image, `e.reach`,
@@ -2848,6 +2924,13 @@ impl<'a> Search<'a> {
     /// image). This is the cause the width-weighted cut met by chance: it weighs `v`'s
     /// parameter width, wide where `S_v` is short.
     ///
+    /// The patch's bound holds for its most turning place. On a cone's patch from a radius of 0.015
+    /// to one of 5 the wide end turns some 300 times as much as the narrow one: a line ending on the
+    /// narrow one was cut to a thousandth of the floor and less, in millions of boxes, none proved
+    /// (row PF10217). So a side cut to a [`PATCH_CUT`]th of the floor that the bound would cut on is
+    /// weighed by the box's own second partials from there, for one more step of the budget. The
+    /// bound only places cuts; what a box is proved by is unchanged.
+    ///
     /// The feet move along `S_v` with the curve, so the part of `t`'s image along it is weighed
     /// alike (row PF2812): a line up the ridge, a floor long, spread its feet over 3.3e-4 of `v`,
     /// two thirds of the box they are proved in.
@@ -2857,14 +2940,21 @@ impl<'a> Search<'a> {
     /// come from a patch a sliver wide, whose second partial is the rounding of its poles over
     /// the square of its width: a rail beside a patch 7e-12 wide, 1e5 from the origin, had `T`
     /// of 4e-15 all along it, and 8 mm of it was cut to 1e-11.
-    fn split_reach(&self, e: &Enclosed, bend: Option<Bend>) -> [f64; 3] {
+    fn split_reach(
+        &self,
+        job: &Job,
+        x: &[Ivl; 3],
+        e: &Enclosed,
+        bend: Option<Bend>,
+        budget: &mut Budget,
+    ) -> Result<[f64; 3], Halt> {
         let Some(Bend {
             most: [ku, kv],
             whole: [wu, wv],
             fine,
         }) = bend
         else {
-            return e.reach;
+            return Ok(e.reach);
         };
         let [su, sv, back] = e.columns;
         let [ru, rv, rt] = e.reach;
@@ -2878,7 +2968,23 @@ impl<'a> Search<'a> {
                 1.0
             }
         };
-        let (gu, gv) = (weight(su, (ku, wu)), weight(sv, (kv, wv)));
+        let (mut gu, mut gv) = (weight(su, (ku, wu)), weight(sv, (kv, wv)));
+        let past = |g: f64, r: f64| r <= self.floor / PATCH_CUT && r * g > self.floor;
+        let (past_u, past_v) = (past(gu, ru), past(gv, rv));
+        if past_u || past_v {
+            // perf: one enclosure of the second partials per box with a side a `PATCH_CUT`th of the
+            // floor that the patch's bound would still cut, charged as a box is
+            self.tick(budget)?;
+            let [u, v, t] = *x;
+            if let Some([bu, bv]) = self.bends_over(job, grow(&[u, v]), t) {
+                if past_u {
+                    gu = weight(su, (ku.min(bu), wu));
+                }
+                if past_v {
+                    gv = weight(sv, (kv.min(bv), wv));
+                }
+            }
+        }
         // the part of the curve's image along a partial, which its feet move by
         let along = |s: V3, by: f64| {
             let part = rt * dot(back, s).mag() / (least_sq(s).sqrt() * mag(back));
@@ -2888,7 +2994,7 @@ impl<'a> Search<'a> {
                 0.0
             }
         };
-        [ru * gu, rv * gv, rt.max(along(su, gu)).max(along(sv, gv))]
+        Ok([ru * gu, rv * gv, rt.max(along(su, gu)).max(along(sv, gv))])
     }
 
     /// Whether the curve meets the patch over `x` at a pole of the surface and nowhere else
@@ -3305,14 +3411,10 @@ impl<'a> Search<'a> {
         let ce = Ivl::new(self.ce.min(), self.ce.max());
         let t = on_end(rt, ce).unwrap_or_else(|| rt.mid());
         // Within the coincidence of two sides at once the root may stand `sqrt 2` of it from their
-        // corner: past the clip it is on it only where it is not proved farther than `tol` from the
-        // point taken, else the box's feet decide (row PF2812: a hit 1.27 tolerances off).
-        // perf: a point of the surface and one of the curve per root past the clip.
-        if !meets(&[ru, rv], &[su, sv])
-            && self.gap_at([Ivl::from(uv.x), Ivl::from(uv.y)], t).1.lo > self.tol_squared().hi
-        {
+        // corner (row PF2812: a hit 1.27 tolerances off): not a root there, the box's feet decide.
+        let Some(uv) = self.placed_root([ru, rv], uv, t) else {
             return false;
-        }
+        };
         // The stretch within `tol`: `|delta'| >= mig(g) / mag(|N|)` over the region.
         let w = self.system(job, region).map_or(0.0, |e| {
             let slope = e.g.mig() / e.normal.mag();
@@ -3387,7 +3489,7 @@ impl<'a> Search<'a> {
             // the box around it, not the whole of `y`
             let [gu, gv] = grow(&k);
             let [yu, yv] = y;
-            let sub = [meet(yu, gu), meet(yv, gv)];
+            let sub = [yu.narrowed(gu), yv.narrowed(gv)];
             // A foot box past the clip is another patch's where it lies past a side inside the
             // extent, or past a seam side. Past another side of the extent it is dropped unread
             // only where no point of the extent is within `tol` of its feet
@@ -3425,7 +3527,7 @@ impl<'a> Search<'a> {
             let slope = dot(dc, n);
             let dm = self.delta_at(job, km, tm).ok_or(Halt::Undecided(tm))?;
             let delta = dm + slope * (t - Ivl::from(tm));
-            let delta = meet(delta, dot(self::sub(c, s), n));
+            let delta = delta.narrowed(dot(self::sub(c, s), n));
             if delta.lo > self.tol || delta.hi < -self.tol {
                 if beyond {
                     self.exits.push(t);
@@ -4995,6 +5097,31 @@ impl<'a> Search<'a> {
         )
     }
 
+    /// The parameter of the root the box `root` holds, at the curve's `t`: `uv`, the side of the
+    /// extent the box holds or its middle, unless the surface there is proved farther than `tol`
+    /// from the curve's point, else the box's middle or the foot from it, whichever is nearest.
+    /// `None` where each is proved farther: no parameter tried is the root's.
+    ///
+    /// Row `PF9314`: with knots from `2^30` a root's box is a few steps of the parameter wide and
+    /// held a side of the extent `2e-3` off it, which was answered.
+    // perf: a point of the surface and one of the curve for each root.
+    fn placed_root(&self, root: [Ivl; 2], uv: Point2, t: f64) -> Option<Point2> {
+        let most = self.tol_squared().hi;
+        let gap = |x: Point2| self.gap_at([Ivl::from(x.x), Ivl::from(x.y)], t);
+        if gap(uv).1.lo <= most {
+            return Some(uv);
+        }
+        let middle = self.gap_at(root, t).0;
+        let foot = self.float_foot(t, [middle.x, middle.y]);
+        [Some(middle), foot.map(|[u, v]| Point2::new(u, v))]
+            .into_iter()
+            .flatten()
+            .map(gap)
+            .filter(|(_, far)| far.lo <= most)
+            .min_by(|a, b| a.1.hi.total_cmp(&b.1.hi))
+            .map(|(x, _)| x)
+    }
+
     /// `tol` squared, rounded outward.
     fn tol_squared(&self) -> Ivl {
         let tol = Ivl::from(self.tol);
@@ -6408,6 +6535,59 @@ mod tests {
         assert_eq!(feet_target(0.0, 0.0), 0.0);
     }
 
+    /// How much finer than its image a box's `v` side is cut, against a cone's quarter from radius
+    /// `narrow` at the height 5 to `wide` at 0, by its rational net: at the narrow end, `tol` the
+    /// floor, over the range `v`. By the patch's bound on how it turns, as it is cut, and whether
+    /// the box's own turning was read.
+    fn cut_at_the_narrow_end(narrow: f64, wide: f64, tol: f64, v: Ivl) -> ([f64; 2], bool) {
+        use scx_curve::Line;
+        use scx_nurbs::KnotVector;
+        use scx_nurbs_surface::Net;
+        let row = |r: f64, z: f64| [[-r, 0.0, z], [-r, -r, z], [0.0, -r, z]];
+        let w = [1.0, core::f64::consts::FRAC_1_SQRT_2, 1.0];
+        let n = NurbsSurface::new(
+            KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+            KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+            Net::new(2, 3, [row(narrow, 5.0), row(wide, 0.0)].concat()).unwrap(),
+            Some(Net::new(2, 3, [w, w].concat()).unwrap()),
+        )
+        .unwrap();
+        let s = Surface::from(n.clone());
+        let hulls = s.hulls().unwrap();
+        let c = Curve::Line(
+            Line::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(-narrow, 0.0, 5.0)).unwrap(),
+        );
+        let ce = Extent1d::new(0.0, 1.0).unwrap();
+        let stop = Stop::new();
+        let search = Search::new(&c, &ce, &n, &hulls, n.domain(), tol, &stop).unwrap();
+        let job = *search.patches.jobs.first().unwrap();
+        let x = [Ivl::new(0.0, 1e-4), v, Ivl::new(0.999, 1.0)];
+        let bend = search.bend(&job, job.clip, x[2]).unwrap();
+        let e = search.system(&job, &x).unwrap();
+        let patch = search.floor / feet_target(least_sq(e.columns[1]), bend.most[1]);
+        let mut budget = Budget::unlimited();
+        let cut = search
+            .split_reach(&job, &x, &e, Some(bend), &mut budget)
+            .unwrap();
+        let read = budget.used() == search.step_cost;
+        assert!(read || budget.used() == 0);
+        ([patch, cut[1] / e.reach[1]], read)
+    }
+
+    /// A side is cut by the patch's bound until it is a [`PATCH_CUT`]th of the floor (PF2708), by
+    /// its own turning from there: on a cone from a radius of 0.015 to one of 5, at 0.01, the
+    /// bound asks for a cut 1000 times as fine and more at the narrow end, whose own radius asks
+    /// for one some 5 times as fine (PF10217).
+    #[test]
+    fn a_side_cut_far_below_the_floor_is_cut_by_its_own_turning() {
+        let ([patch, cut], read) = cut_at_the_narrow_end(0.015, 5.0, 0.01, Ivl::new(0.4, 0.41));
+        assert!(patch > 1000.0 && !read, "{patch} {cut}");
+        assert!((cut / patch - 1.0).abs() < 1e-12, "{patch} {cut}");
+        let ([patch, cut], read) = cut_at_the_narrow_end(0.015, 5.0, 0.01, Ivl::new(0.4, 0.4005));
+        assert!(patch > 1000.0 && read, "{patch} {cut}");
+        assert!(cut > 1.0 && cut < 20.0, "{patch} {cut}");
+    }
+
     /// A root proved in a box that holds an end of the curve or a side of the clip is taken
     /// there, the lower end first, and elsewhere where its middle falls: the rod run into a
     /// round thread met the screw wall at the rod seam's start, `t = 0`, in a root box
@@ -6551,11 +6731,12 @@ mod tests {
         let job = *job.unwrap();
         let t = Ivl::new(-1e-3, 1e-3);
         let bend = search.bend(&job, job.clip, t).unwrap();
-        let e = search
-            .system(&job, &[job.clip[0], Ivl::new(24.9, 25.1), t])
-            .unwrap();
+        let x = [job.clip[0], Ivl::new(24.9, 25.1), t];
+        let e = search.system(&job, &x).unwrap();
         let g = feet_target(least_sq(e.columns[0]), bend.most[0]);
         assert!(g < bend.fine && bend.fine < search.floor, "{g} {bend:?}");
-        assert_eq!(search.split_reach(&e, Some(bend)), e.reach);
+        let mut budget = Budget::unlimited();
+        let reach = search.split_reach(&job, &x, &e, Some(bend), &mut budget);
+        assert_eq!(reach.unwrap(), e.reach);
     }
 }
