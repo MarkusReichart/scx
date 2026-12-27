@@ -48,6 +48,18 @@ struct Column {
     direction: [f64; 2],
 }
 
+// Consume just one crossing at a time, including duplicates. The
+// caller charges and polls before advancing to the next one.
+fn merge(a: impl Iterator<Item = f64>, b: impl Iterator<Item = f64>) -> impl Iterator<Item = f64> {
+    let mut a = a.peekable();
+    let mut b = b.peekable();
+    core::iter::from_fn(move || match (a.peek(), b.peek()) {
+        (Some(x), Some(y)) if x <= y => a.next(),
+        (_, Some(_)) => b.next(),
+        _ => a.next(),
+    })
+}
+
 impl Screw<'_> {
     // Subtracting whole turns first can move a cap crossing a fraction
     // of an ulp to either side of the first ray. Reuse that ray only if
@@ -89,33 +101,42 @@ impl Screw<'_> {
         {
             return Err(Error::Limit);
         }
-        let mut events = vec![0., 1.];
+        let f = turns.fract();
         let mut last = -1.;
         let mut top_on_first = false;
+        let (mut direct, mut wrapped) = (0, 0);
         for &p in self.phases {
             charge(budget, stop, 1)?;
             if !(p > last && (0.0..1.0).contains(&p)) {
                 return Err(Error::Invalid);
             }
             last = p;
-            events.push(1. - p);
-            let f = turns.fract();
             if self.top_on_first(turns, p) {
                 if top_on_first {
                     return Err(Error::Unknown);
                 }
                 top_on_first = true;
+            } else if p <= f {
+                direct += 1;
             } else {
-                events.push(if f >= p { f - p } else { 1. + f - p });
+                wrapped += 1;
             }
         }
-        charge(
-            budget,
-            stop,
-            events.len() as u64 * u64::from(events.len().ilog2() + 1),
-        )?;
-        events.sort_unstable_by(f64::total_cmp);
-        events.dedup();
+
+        // Read the sorted phases backwards. The bottom crossings form
+        // one increasing run. Top crossings split at f, omitting the
+        // phase on the first ray (if any) between the two runs.
+        let phases = self.phases.iter();
+        let bottom = phases.clone().rev().map(|p| 1. - p);
+        let top = phases.clone().take(direct).rev().map(|p| f - p);
+        let wrap = phases.rev().take(wrapped).map(|p| 1. + f - p);
+        let mut events = vec![0.];
+        for t in merge(bottom, merge(top, wrap)).chain([1.]) {
+            charge(budget, stop, 1)?;
+            if events.last() != Some(&t) {
+                events.push(t);
+            }
+        }
         Ok(events)
     }
 

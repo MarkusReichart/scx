@@ -264,3 +264,46 @@ fn adjacent_distinct_rows_still_refuse_when_heights_collapse() {
         ));
     }
 }
+
+#[test]
+fn metered_crossings_match_sorted_cap_events() -> Result<(), Error> {
+    let phases = [
+        0.,
+        0.1,
+        0.125,
+        0.25,
+        0.3,
+        0.5,
+        0.75,
+        0.875,
+        1.0_f64.next_down(),
+    ];
+    for h in [0.0625_f64, 1., 2.25, 3.1, 3.3, 4.9375] {
+        for pitch in [1., -1.] {
+            let grid = Screw {
+                ends: [0., h],
+                pitch,
+                phases: &phases,
+                ..GRID
+            };
+            let f = h.fract();
+            let mut expected = vec![0., 1.];
+            for p in phases {
+                expected.push(1. - p);
+                if h.floor() + p != h {
+                    expected.push(if p <= f { f - p } else { 1. + f - p });
+                }
+            }
+            expected.sort_unstable_by(f64::total_cmp);
+            expected.dedup();
+            let mut budget = Budget::unlimited();
+            let stop = Stop::new();
+            assert_eq!(grid.events(h, &mut budget, &stop)?, expected);
+            assert!(budget.used() <= 3 * phases.len() as u64 + 1);
+            let mut short = Budget::new(phases.len() as u64 + 1);
+            assert_eq!(grid.events(h, &mut short, &stop), Err(Error::Limit));
+            assert_eq!(short.used(), phases.len() as u64 + 2);
+        }
+    }
+    Ok(())
+}
