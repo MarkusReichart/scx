@@ -534,6 +534,37 @@ impl Changes {
     }
 }
 
+impl Changes {
+    /// Temporary: panics where `new` is not `old`, naming how.
+    pub fn census(site: &str, old: &Self, new: &Self) {
+        fn kind<I: Tracked + fmt::Debug>(site: &str, k: &str, a: &EntityChanges<I>, b: &EntityChanges<I>) {
+            assert!(a.created == b.created, "CENSUS {site} {k} created {:?} -> {:?}", a.created, b.created);
+            assert!(a.coincident == b.coincident && a.removed == b.removed && a.split == b.split && a.replaced == b.replaced, "CENSUS {site} {k} lists");
+            if a.merged == b.merged { return; }
+            let mut how = BTreeSet::new();
+            for m in &a.merged {
+                let n = b.merged.iter().find(|n| n.survivor == m.survivor);
+                if n == Some(m) { continue; }
+                let own = |o: &Origin| *o == m.survivor.origin() || m.absorbed.iter().any(|x| x.origin() == *o);
+                let (leak, free, own_) = (m.taken.iter().any(|o| matches!(o, Origin::Operand(..))), m.taken.contains(&Origin::Free), m.taken.iter().any(own));
+                if leak { how.insert("leak"); }
+                if free { how.insert("free"); }
+                if own_ { how.insert("own"); }
+                let mut left: Vec<Origin> = m.taken.iter().copied().filter(|o| *o != Origin::Free && !own(o)).collect();
+                left.sort_unstable(); left.dedup();
+                let same = n.map_or(left.is_empty() && m.absorbed.is_empty(), |n| n.taken == left && n.absorbed == m.absorbed);
+                if !leak && !same { how.insert("OTHER"); }
+                if !leak && !free && !own_ { how.insert("order"); }
+            }
+            if b.merged.iter().any(|n| !a.merged.iter().any(|m| m.survivor == n.survivor)) { how.insert("NEW"); }
+            panic!("CENSUS {site} {k} merged {how:?} {:?} -> {:?}", a.merged, b.merged);
+        }
+        kind(site, "faces", &old.faces, &new.faces);
+        kind(site, "edges", &old.edges, &new.edges);
+        kind(site, "vertices", &old.vertices, &new.vertices);
+    }
+}
+
 mod sealed {
     pub trait Sealed {}
     impl Sealed for crate::id::FaceId {}

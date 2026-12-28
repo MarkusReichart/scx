@@ -96,7 +96,7 @@ use scx_boolean::{
 use scx_brep::op::{Cx, Done, NotHonoured, Proofs, Report, Warning, WarningKind};
 use scx_brep::{
     Brep, Changes, Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse, Entity, FaceId, FaceRecord,
-    FaceSide, Fin, FitCause, FittedUse, LoopRecord, Origin, PcurveWriteError, RegionId, ShellId,
+    FaceSide, Fin, FitCause, FittedUse, LoopRecord, Origin, Origins, PcurveWriteError, RegionId, ShellId,
     ShellRecord, UseGeom, UvSide, VertexId,
 };
 use scx_curve::Curve;
@@ -2371,7 +2371,40 @@ pub(crate) fn own_lineage(
 /// `changes` with every origin naming an operand's entity `x` replaced by `as_own(x)`, and
 /// no coincidence (an operand's entity found on the body's) listed.
 pub(crate) fn operands_as(mut changes: Changes, as_own: impl Fn(Entity) -> Vec<Origin>) -> Changes {
+    let old = operands_as_old(changes.clone(), &as_own);
+    changes = operands_as_new(changes, &as_own);
+    Changes::census("shell", &old, &changes);
+    changes
+}
+
+pub(crate) fn operands_as_new(mut changes: Changes, as_own: impl Fn(Entity) -> Vec<Origin>) -> Changes {
     changes.map_operand_origins(|_, x| as_own(x));
+    changes
+}
+
+pub(crate) fn operands_as_old(mut changes: Changes, as_own: impl Fn(Entity) -> Vec<Origin>) -> Changes {
+    let own = |os: &mut Origins| {
+        if os.iter().any(|o| matches!(o, Origin::Operand(..))) {
+            let list = os
+                .iter()
+                .flat_map(|&o| match o {
+                    Origin::Operand(_, x) => as_own(x),
+                    o => vec![o],
+                })
+                .collect();
+            *os = Origins::new(list);
+        }
+    };
+    changes.faces.created.iter_mut().for_each(|(_, os)| own(os));
+    changes.edges.created.iter_mut().for_each(|(_, os)| own(os));
+    changes
+        .vertices
+        .created
+        .iter_mut()
+        .for_each(|(_, os)| own(os));
+    changes.faces.coincident.clear();
+    changes.edges.coincident.clear();
+    changes.vertices.coincident.clear();
     changes
 }
 

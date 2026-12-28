@@ -547,6 +547,19 @@ impl Corner<'_> {
     /// `reach` (module docs, "Clear wedges"): from each arm into its lobe, the pieces over
     /// which `f` is proved nonzero, out to the first that is not.
     pub(crate) fn clear(&self, reach: f64, res: f64) -> Vec<Clear> {
+        AS_MAIN.set(true);
+        let old = self.clear_in(reach, res);
+        AS_MAIN.set(false);
+        let new = self.clear_in(reach, res);
+        let key = |c: &[Clear]| c.iter().map(|c| (c.within, c.far, c.hairpin)).collect::<Vec<_>>();
+        let (a, b) = (key(&old), key(&new));
+        let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * x.abs().max(y.abs());
+        let same = a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| near(p.0, q.0) && near(p.1, q.1) && p.2 == q.2);
+        assert!(same, "CENSUS hairpin {a:?} -> {b:?}");
+        new
+    }
+
+    fn clear_in(&self, reach: f64, res: f64) -> Vec<Clear> {
         let [e1, e2, n] = self.frame;
         let mut arms: Vec<f64> = self
             .arms()
@@ -1109,10 +1122,19 @@ fn len3(a: f64, b: f64, c: f64) -> f64 {
 /// The first-order term `(ga - gb) . x` over unit directions `x`, widened by the gradients'
 /// rounding (`64 * EPSILON * (|ga| + |gb|)`).
 fn linear_term(ga: Vec2, gb: Vec2, x: [Ivl; 2]) -> Ivl {
+    linear_term_in(ga, gb, x, false)
+}
+
+thread_local! { static AS_MAIN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) }; }
+
+fn linear_term_in(ga: Vec2, gb: Vec2, x: [Ivl; 2], forms: bool) -> Ivl {
     let g = ga - gb;
     let l = Ivl::from(g.x) * x[0] + Ivl::from(g.y) * x[1];
     // The gradients' rounding, a few ulps of their size.
     let round = 64.0 * f64::EPSILON * (ga.length() + gb.length());
+    if AS_MAIN.get() {
+        return if forms { l } else { Ivl { lo: l.lo - round, hi: l.hi + round } };
+    }
     l + Ivl::new(-round, round)
 }
 

@@ -13065,6 +13065,15 @@ pub(crate) struct Owned {
 /// [`own`], operand `i + 1` given by `table[i]` with any number of rounds (row `PF6256`: a
 /// [`Tool`] that holds several regions).
 fn own_tools(mut c: Changes, table: &[Owned]) -> (Changes, BTreeSet<FaceId>) {
+    let (old, r) = own_tools_old(c.clone(), table);
+    let new = own_tools_new(c, table);
+    c = new.0;
+    assert!(r == new.1, "CENSUS crease rounds");
+    Changes::census("crease", &old, &c);
+    (c, r)
+}
+
+fn own_tools_new(mut c: Changes, table: &[Owned]) -> (Changes, BTreeSet<FaceId>) {
     let round = |op: Operand, f: FaceId| {
         let t = op.index().checked_sub(1).and_then(|i| table.get(i))?;
         t.rounds.iter().find(|(g, _)| *g == f).map(|(_, e)| *e)
@@ -13104,6 +13113,75 @@ fn own_tools(mut c: Changes, table: &[Owned]) -> (Changes, BTreeSet<FaceId>) {
         }
     }
     c.map_origins(|o| vec![map(&o)]);
+    (c, rounds)
+}
+
+fn own_tools_old(mut c: Changes, table: &[Owned]) -> (Changes, BTreeSet<FaceId>) {
+    let round = |op: Operand, f: FaceId| {
+        let t = op.index().checked_sub(1).and_then(|i| table.get(i))?;
+        t.rounds.iter().find(|(g, _)| *g == f).map(|(_, e)| *e)
+    };
+    let map = |o: &Origin| match *o {
+        Origin::Operand(op, Entity::Face(f)) => round(op, f).map_or(Origin::Free, Origin::Edge),
+        Origin::Operand(..) => Origin::Free,
+        o => o,
+    };
+    let fix = |os: &Origins| Origins::new(os.iter().map(map).collect());
+    let taken = |t: &mut Vec<Origin>| {
+        let mut out: Vec<Origin> = t.iter().map(map).collect();
+        out.sort_unstable();
+        out.dedup();
+        *t = out;
+    };
+    // a face is made along its region's edge, whichever of the region's faces it is
+    let made = |o: &Origin| match *o {
+        Origin::Operand(op, Entity::Face(f)) => op
+            .index()
+            .checked_sub(1)
+            .and_then(|i| table.get(i))
+            .and_then(|t| {
+                round(op, f)
+                    .or_else(|| t.others.get(&f).copied())
+                    .or(t.edge)
+            })
+            .map_or(Origin::Free, Origin::Edge),
+        o => map(&o),
+    };
+    // the faces that are pieces of a round, before the caps join them
+    let rounds: BTreeSet<FaceId> = c
+        .faces
+        .created
+        .iter()
+        .filter(|(_, os)| os.iter().any(|o| matches!(map(o), Origin::Edge(_))))
+        .map(|(f, _)| *f)
+        .collect();
+    // a round's piece keeps its round's edge alone; only the region's other faces (the caps)
+    // take their region's edge
+    for (f, os) in &mut c.faces.created {
+        *os = if rounds.contains(f) {
+            fix(os)
+        } else {
+            Origins::new(os.iter().map(made).collect())
+        };
+    }
+    for (_, os) in &mut c.edges.created {
+        *os = fix(os);
+    }
+    for (_, os) in &mut c.vertices.created {
+        *os = fix(os);
+    }
+    for m in &mut c.faces.merged {
+        taken(&mut m.taken);
+    }
+    for m in &mut c.edges.merged {
+        taken(&mut m.taken);
+    }
+    for m in &mut c.vertices.merged {
+        taken(&mut m.taken);
+    }
+    c.faces.coincident.clear();
+    c.edges.coincident.clear();
+    c.vertices.coincident.clear();
     (c, rounds)
 }
 

@@ -1502,7 +1502,7 @@ const SAMPLED: Basis = Basis::Sampled {
 #[must_use]
 pub fn ball_clear_of(ball: &Ball, b: &Side<'_>, margin: f64) -> bool {
     if !(ball.radius.is_finite() && margin.is_finite() && margin >= 0.0) {
-        return false;
+        panic!("CENSUS ball_clear_of {} {margin}", ball.radius);
     }
     let want = (ball.radius - margin).max(0.0);
     b.surface
@@ -1620,6 +1620,8 @@ pub fn on_face_within(
     stop: &Stop,
 ) -> Result<Option<Point3>, BodyqError> {
     if !(tolerance.is_finite() && tolerance >= 0.0) {
+        panic!("CENSUS on_face_within {tolerance}");
+        #[allow(unreachable_code)]
         return Err(BodyqError::Refused(BodyqRefusal::BadOption {
             name: "tolerance",
         }));

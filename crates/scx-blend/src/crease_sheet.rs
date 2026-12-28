@@ -1167,10 +1167,38 @@ impl Inside {
             };
             steps.push((f, step.wall));
         }
+        let mut old = stitched.clone();
+        let map = |o: &Origin| match *o {
+            Origin::Operand(op, Entity::Face(f)) if op == Operand::from_raw(1) => {
+                piece_of(f).unwrap_or(Origin::Free)
+            }
+            Origin::Operand(..) => Origin::Free,
+            o => o,
+        };
+        let fix = |os: &mut scx_brep::Origins| *os = scx_brep::Origins::new(os.iter().map(map).collect());
+        old
+            .faces
+            .created
+            .iter_mut()
+            .for_each(|(_, os)| fix(os));
+        old
+            .edges
+            .created
+            .iter_mut()
+            .for_each(|(_, os)| fix(os));
+        old
+            .vertices
+            .created
+            .iter_mut()
+            .for_each(|(_, os)| fix(os));
+        old.faces.coincident.clear();
+        old.edges.coincident.clear();
+        old.vertices.coincident.clear();
         stitched.map_operand_origins(|op, e| match e {
             Entity::Face(f) if op == Operand::from_raw(1) => piece_of(f).into_iter().collect(),
             _ => Vec::new(),
         });
+        Changes::census("crease_sheet", &old, &stitched);
         let result = &done.body;
         let ib = &imprint.body;
         let mut faces: Vec<FaceId> = ib
