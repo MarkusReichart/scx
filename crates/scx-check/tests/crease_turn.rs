@@ -27,8 +27,20 @@ use crate::knee_sharper::between;
 
 const SLOPE: f64 = 0.192;
 
-/// A cubic stretch of the edge, its control values `y` evenly spaced over a range of `x`.
-type Span = ([f64; 4], [f64; 2]);
+/// A cubic stretch of the edge: its control points over a range of the parameter.
+type Span = ([[f64; 2]; 4], [f64; 2]);
+
+/// The cubic of control values `y` at places evenly spaced over `over`.
+fn even(y: [f64; 4], over: [f64; 2]) -> Span {
+    let third = (over[1] - over[0]) / 3.0;
+    let x = [over[0], over[0] + third, over[0] + 2.0 * third, over[1]];
+    ([0, 1, 2, 3].map(|k| [x[k], y[k]]), over)
+}
+
+/// `span` moved up by `by`.
+fn up_by((p, over): Span, by: f64) -> Span {
+    (p.map(|[x, y]| [x, y + by]), over)
+}
 
 /// The straight stretch of slope `m` through the origin.
 fn line(m: f64, over: [f64; 2]) -> Span {
@@ -40,43 +52,59 @@ fn line(m: f64, over: [f64; 2]) -> Span {
 /// second derivative `4 by / l` at `x` and half of it at the end.
 fn swerve(m: f64, by: f64, x: f64, l: f64) -> Span {
     let on = |k: f64| m * (x + l * k / 3.0);
-    (
-        [on(0.0), on(1.0) + by * l / 3.0, on(2.0), on(3.0)],
-        [x, x + l],
-    )
+    let y = [on(0.0), on(1.0) + by * l / 3.0, on(2.0), on(3.0)];
+    even(y, [x, x + l])
 }
 
 /// Two cubics from `x` that leave `y = m x` smoothly, stand `h` off it at `x + l` and are back at `x
 /// + 2 l`: they lean by `3/2 h / l` against it at the most and bend by `6 h / l^2`.
 fn bump(m: f64, h: f64, x: f64, l: f64) -> [Span; 2] {
     let on = |k: f64| m * (x + l * k / 3.0);
-    [
-        ([on(0.0), on(1.0), on(2.0) + h, on(3.0) + h], [x, x + l]),
-        (
-            [on(3.0) + h, on(4.0) + h, on(5.0), on(6.0)],
-            [x + l, x + 2.0 * l],
-        ),
-    ]
+    let there = [on(0.0), on(1.0), on(2.0) + h, on(3.0) + h];
+    let back = [on(3.0) + h, on(4.0) + h, on(5.0), on(6.0)];
+    [even(there, [x, x + l]), even(back, [x + l, x + 2.0 * l])]
 }
 
-/// The spans as one curve on the parameter `x`; a joint with one slope is a double knot, so that
-/// the check reads the spans beside it as one run, and a corner a triple one.
+/// A near cusp in the middle of a cubic along `y = m x` over `[x, x + l]`. With `s` from 0 to 1 it
+/// runs along by `k ((s - 1/2)^2 + d)`, `d = 2e-5`, and across by `k e (1 - 6 s + 6 s^2)`, `e = 4e-4`,
+/// `k = 1 / (1/12 + d)`: in the middle it leans by `e / (2 d) = 10`, an eighteenth of the span to
+/// either side by 0.07 only.
+fn near_cusp(m: f64, x: f64, l: f64) -> Span {
+    let (d, e) = (2e-5, 4e-4);
+    let k = 1.0 / (1.0 / 12.0 + d);
+    // the control values of a cubic from 0 whose derivative is `a + b s + c s^2`
+    let cubic = |a: f64, b: f64, c: f64| {
+        let (one, two) = (a / 3.0, 2.0 * a / 3.0 + b / 6.0);
+        [0.0, one, two, a + b / 2.0 + c / 3.0]
+    };
+    let along = cubic(k * (0.25 + d), -k, k);
+    let across = cubic(k * e, -6.0 * k * e, 6.0 * k * e);
+    let points = [0, 1, 2, 3].map(|i| {
+        let to = x + l * along[i];
+        [to, m * to + l * across[i]]
+    });
+    (points, [x, x + l])
+}
+
+/// The spans as one curve; a joint with one derivative is a double knot, so that the check reads
+/// the spans beside it as one run, and a corner a triple one.
 fn drawn(spans: &[Span]) -> NurbsCurve<2> {
     let mut knots = vec![spans[0].1[0]; 4];
-    let mut points = vec![[spans[0].1[0], spans[0].0[0]]];
-    for (i, &(y, [a, b])) in spans.iter().enumerate() {
-        let third = (b - a) / 3.0;
-        points.extend([1, 2].map(|k| [a + third * k as f64, y[k]]));
-        let end = (y[3] - y[2]) / third;
-        let smooth = spans.get(i + 1).is_some_and(|&(y, [a, b])| {
-            let start = (y[1] - y[0]) * 3.0 / (b - a);
-            (start - end).abs() < 1e-6
+    let mut points = vec![spans[0].0[0]];
+    let rate =
+        |p: [f64; 2], q: [f64; 2], [a, b]: [f64; 2]| [0, 1].map(|i| (q[i] - p[i]) * 3.0 / (b - a));
+    for (i, &(p, over)) in spans.iter().enumerate() {
+        points.extend([p[1], p[2]]);
+        let end = rate(p[2], p[3], over);
+        let smooth = spans.get(i + 1).is_some_and(|&(q, next)| {
+            let start = rate(q[0], q[1], next);
+            (0..2).all(|i| (start[i] - end[i]).abs() < 1e-6)
         });
         if smooth {
-            knots.extend([b; 2]);
+            knots.extend([over[1]; 2]);
         } else {
-            points.push([b, y[3]]);
-            knots.extend([b; 3]);
+            points.push(p[3]);
+            knots.extend([over[1]; 3]);
         }
     }
     knots.push(spans.last().unwrap().1[1]);
@@ -248,18 +276,54 @@ fn a_loose_accuracy_does_not_widen_the_window() {
     // from the first arm run on to `d`, the line to the second arm's end
     let back = m * (1.0 + d) / (1.0 - d);
     let on = m - back;
-    let (turn, over) = swerve(back, -m - back, d, l);
-    let (rest, far) = line(back, [d + l, 1.0]);
     let spans = [
         line(-m, [-1.0, d]),
-        (turn.map(|y| y + on), over),
-        (rest.map(|y| y + on), far),
+        up_by(swerve(back, -m - back, d, l), on),
+        up_by(line(back, [d + l, 1.0]), on),
     ];
     for proofs in MODES {
         let (curve, trims) = named(&roof(m, &spans, 1e-3), proofs);
         assert_eq!(
             (curve.len(), trims.len()),
             (1, 1),
+            "{proofs:?}: {curve:?} {trims:?}"
+        );
+    }
+}
+
+/// A near cusp in the window, past the turn on the crease, so narrow that the trims' readings and
+/// ten places evenly spaced over its span all head along the crossing. The bound over the whole
+/// stretch does not hold there, so the trim keeps its finding, and the curve's search finds it.
+#[test]
+fn a_near_cusp_between_the_places_read_is_named() {
+    let (m, l) = (SLOPE, 4e-6);
+    let [from, to] = [8e-6, 9e-6];
+    let cusp = near_cusp(m, from, to - from);
+    let edge = drawn(&[cusp]);
+    let theta = 2.0 * m.atan();
+    let lean = |f: f64| {
+        let [_, d] = edge
+            .derivs::<2>(from + (to - from) * f, scx_nurbs::Approach::Above)
+            .unwrap();
+        ((d[1] / d[0]).atan() - m.atan()).abs()
+    };
+    for k in 0..9 {
+        let [ninth, eighth] = [f64::from(k) / 9.0, (f64::from(k) + 0.5) / 8.0];
+        assert!(lean(ninth) < theta / 4.0, "{ninth}");
+        assert!(k == 8 || lean(eighth) < theta / 4.0, "{eighth}");
+    }
+    assert!(lean(0.5) > 1.0, "{}", lean(0.5));
+    let spans = [
+        line(-m, [-1.0, 0.0]),
+        swerve(m, -2.0 * m, 0.0, l),
+        line(m, [l, from]),
+        cusp,
+        line(m, [to, 1.0]),
+    ];
+    for proofs in MODES {
+        let (curve, trims) = named(&roof(m, &spans, 1e-6), proofs);
+        assert!(
+            !curve.is_empty() && !trims.is_empty(),
             "{proofs:?}: {curve:?} {trims:?}"
         );
     }

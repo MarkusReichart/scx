@@ -653,7 +653,7 @@ impl Read {
             && self
                 .knees
                 .iter()
-                .all(|&(t, side, r, was)| passed(u, trim, (t, side), r, creases) == was)
+                .all(|&(t, side, r, was)| passed(u, trim, (t, side), r, creases, &mut 0) == was)
     }
 }
 
@@ -672,6 +672,7 @@ fn read(
     let mut knees = Vec::new();
     // the least true knee passed over on this trim (PF2147)
     let mut least_knee: Option<[f64; 3]> = None;
+    let mut work = 0;
     let tangent_asked = |end| {
         let was = tangent_end(u, trim, interval, end);
         tangent.push((end, was));
@@ -684,7 +685,7 @@ fn read(
         let Some(r) = knee::image_radius(surface, [pu, pv], d1, d2) else {
             return false;
         };
-        let radius = passed(u, trim, (t, side), r, creases);
+        let radius = passed(u, trim, (t, side), r, creases, &mut work);
         knees.push((t, side, r, radius));
         let Some(radius) = radius else {
             return false;
@@ -695,6 +696,9 @@ fn read(
         true
     };
     let faults = faults(scale, trim, surface, tangent_asked, knee, budget)?;
+    budget
+        .charge(work)
+        .map_err(|e| CheckError::Exhausted { limit: e.limit })?;
     Ok(Read {
         faults,
         least_knee,
@@ -706,27 +710,28 @@ fn read(
 /// The radius the crossing has at `t` where a reading `r` there of `trim`'s image, the pcurve of
 /// `u`, from the side `side` is the definition's own: a true knee's ([`knee::true_knee`]), or 0
 /// where the crossing turns a corner on a crease (`crate::crease_turn`), asked only with the
-/// body's resolution in `creases`.
+/// body's resolution in `creases`; what that enclosed is counted in `work`.
 fn passed(
     u: Use<'_>,
     trim: &NurbsCurve<2>,
     (t, side): (f64, Approach),
     r: f64,
     creases: Option<f64>,
+    work: &mut u64,
 ) -> Option<f64> {
     if let Some(radius) = knee::true_knee(u.edge(), t, r) {
         return Some(radius);
     }
     let res = creases?;
-    let [[x, y], d1] = trim.derivs::<2>(t, side).ok()?;
+    let [x, y] = trim.point(t, side).ok()?;
     let (surface, uv) = (u.face().surface(), Point2::new(x, y));
     let reading = Reading {
         at: t,
         place: surface.point(uv),
-        heads: &[knee::image_head(surface, uv, d1)?],
+        trim: Some((trim, surface)),
         slack: u.bound().map_or(0.0, |b| b.acc.length().mm()),
     };
-    crease_turn::round(u.edge(), &reading, res).map(|_| 0.0)
+    crease_turn::round(u.edge(), &reading, res, work).map(|_| 0.0)
 }
 
 /// [`read`] through `scratch` under `key`, found by its word (module docs, the memo).
@@ -748,7 +753,7 @@ fn kept_read(
             if !kept.holds(u, trim, interval, creases) {
                 return read(u, scale, trim, interval, creases, budget);
             }
-            // the readings' one charge, as the recompute makes it
+            // the charges the recompute makes
             budget
                 .charge(work)
                 .map_err(|e| CheckError::Exhausted { limit: e.limit })?;

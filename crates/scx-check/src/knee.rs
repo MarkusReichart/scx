@@ -183,13 +183,6 @@ pub(crate) fn image_radius(
     Some(radius3(c1, c2))
 }
 
-/// The first derivative of the image of the UV trim's point and derivative `uv`, `d1` on
-/// `surface`, read as [`image_radius`] reads it.
-pub(crate) fn image_head(surface: &Surface, uv: Point2, d1: [f64; 2]) -> Option<Vec3> {
-    let jet = surface.jet::<1>(uv, [Approach::Below; 2]);
-    Some(jet.get(1, 0)? * d1[0] + jet.get(0, 1)? * d1[1])
-}
-
 /// `|c'|^3 / |c' x c''|`.
 pub(crate) fn radius3(c1: Vec3, c2: Vec3) -> f64 {
     let cross = c1.cross(c2).length();

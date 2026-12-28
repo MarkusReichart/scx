@@ -191,7 +191,7 @@ pub(crate) fn run_on(
                     if scan
                         .asks
                         .iter()
-                        .all(|&(test, at, k)| same(passed_at(edge, test, at, zone), k))
+                        .all(|&(test, at, k)| same(passed_at(edge, test, at, zone, &mut 0), k))
                     {
                         kept = Some((scan, work));
                     }
@@ -213,9 +213,9 @@ pub(crate) fn run_on(
                 .collect();
             (Ok((scan.verdict, scan.passed)), asked)
         } else {
-            let mut asks = Vec::new();
+            let (mut asks, mut work) = (Vec::new(), 0);
             let mut pass = |test: ShapeTest, at: f64| {
-                let k = passed_at(edge, test, at, zone);
+                let k = passed_at(edge, test, at, zone, &mut work);
                 asks.push((test, at, k));
                 match k {
                     None => Pass::No,
@@ -224,6 +224,7 @@ pub(crate) fn run_on(
                 }
             };
             let decision = check.run_passing_in(proofs, &mut pass, &mut sub, stop);
+            sub.record(work);
             let mark = decision.mark();
             let scanned = decision.settle_with(|m| out.unchecked.push((id, m.site().owed())));
             if let (Some(miss), Ok((verdict, passed))) = (miss, &scanned) {
@@ -339,8 +340,8 @@ type Passed = (Knee, Option<[f64; 2]>);
 
 /// What a failure of `edge`'s curve at `at` is passed over for, on a body of resolution `res`:
 /// a true knee ([`knee_at`]), or the corner the crossing of the edge's faces turns on a crease of
-/// one (`crate::crease_turn`, tests 8 and 14).
-fn passed_at(edge: Edge<'_>, test: ShapeTest, at: f64, res: f64) -> Option<Passed> {
+/// one (`crate::crease_turn`, tests 8 and 14); what that enclosed is counted in `work`.
+fn passed_at(edge: Edge<'_>, test: ShapeTest, at: f64, res: f64, work: &mut u64) -> Option<Passed> {
     if let Some(k) = knee_at(edge, test, at) {
         return Some((k, None));
     }
@@ -357,10 +358,10 @@ fn passed_at(edge: Edge<'_>, test: ShapeTest, at: f64, res: f64) -> Option<Passe
     let read = Reading {
         at,
         place: curve.point(at),
-        heads: &[below, above],
+        trim: None,
         slack: 0.0,
     };
-    let round = crease_turn::round(edge, &read, res)?;
+    let round = crease_turn::round(edge, &read, res, work)?;
     let knee = Knee {
         edge: edge.id(),
         face: None,

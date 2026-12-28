@@ -32,7 +32,7 @@
 //!    place). At the least turn and the resolution
 //!    `1e-5` the window is `9.2e-3` mm, the longest there is;
 //! 4. the curve passes `X` from one arm to the other, both its ends further away than the window;
-//! 5. the curve heads along the crossing over the window: the angles to `d-` and to `d+` add up
+//! 5. the curve, and a trim's image where one is judged, heads along the crossing over the window: the angles to `d-` and to `d+` add up
 //!    to `2 theta` at the most. Inside the turn they add up to `theta`; a cubic span from one arm
 //!    to the other heads past an arm by a third of `theta` (`5/3 theta`). A hook or a fold back
 //!    is a fault within the window too;
@@ -40,30 +40,37 @@
 //!    ([`scx_surface::meet_curvature`]): they then sag by `a / 2` at the most. And no other full
 //!    knot line of either surface lies within the window of `X`.
 //!
-//! **Basis.** As a knee's: the record and the surfaces' own jets, rounding aside. The headings
-//! are read at the trims' sample places ([`SAMPLES`](crate::trims::SAMPLES) a span and each knot
-//! from both sides); they only refuse, so one missed between two samples leaves a finding out of a
-//! stretch no longer than the window.
+//! **Basis.** As a knee's: the record and the surfaces' own jets, rounding aside. Condition 5 is a
+//! bound over the whole stretch, not a reading of samples: of the edge's curve, and of the trim's
+//! image where a trim is judged ([`scx_surface::certify_heading`]). On a piece between knots the
+//! derivative is within its Taylor terms' magnitudes of its value in the middle; a piece that does
+//! not settle is halved, 256 pieces at the most. What is not settled so, and a rational curve or
+//! trim, keeps its finding. (A turn that stays within the cone of condition 5 is not told from the
+//! corner's, however sharp: within the window it is no further from the crossing than the corner is.)
 //!
 //! **Work.** Asked only of a failed reading that is no true knee, on an edge with a net's full
-//! knot line beside it.
+//! knot line beside it. Each piece enclosed is a unit of the budget, counted in `work`.
 
 use scx_brep::{Edge, EdgeShape};
 use scx_curve::Curve;
 use scx_num::cert::{Basis, Owed};
 use scx_num::fmath::{hypot, tan};
+use scx_num::interval::{Ivl, round_up};
 use scx_num::tol::rounding_of_copies;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_nurbs::Approach;
+use scx_nurbs::{Approach, MAX_ORDER, NurbsCurve};
 use scx_nurbs_surface::{NurbsSurface, ParamAxis};
-use scx_surface::{Surface, creased_at, meet_curvature};
+use scx_surface::{Surface, certify_heading, creased_at, heads_within, meet_curvature};
 
-use crate::knee::{feet, reads_knees};
+use crate::knee::{Foot, feet, reads_knees};
 
 /// The least turn of a crossing that counts as a corner: the half degree by which test 4 asks a
 /// crease's tangents to turn ([`scx_surface::creased_at`]).
 const LEAST_TURN_DEG: f64 = 0.5;
+
+/// The pieces [`along`] encloses at the most, as [`certify_heading`] does.
+const MAX_PIECES: usize = 256;
 
 /// A crossing's corner on a crease (module docs).
 struct Corner {
@@ -86,17 +93,22 @@ pub(crate) struct Stretch {
 }
 
 /// A reading to judge: at the edge's parameter `at`, of a curve that is at `place` there and
-/// leaves it along `heads`, within `slack` of the edge.
+/// the edge's curve, or the image of `trim`, a trim and its surface, within `slack` of it.
 pub(crate) struct Reading<'a> {
     pub(crate) at: f64,
     pub(crate) place: Point3,
-    pub(crate) heads: &'a [Vec3],
+    pub(crate) trim: Option<(&'a NurbsCurve<2>, &'a Surface)>,
     pub(crate) slack: f64,
 }
 
 /// The stretch of `edge` round the corner that explains `reading`, on a body of resolution
-/// `res`, mm; `None` where no crease does (module docs).
-pub(crate) fn round(edge: Edge<'_>, reading: &Reading<'_>, res: f64) -> Option<Stretch> {
+/// `res`, mm; `None` where no crease does (module docs). The pieces enclosed are counted in `work`.
+pub(crate) fn round(
+    edge: Edge<'_>,
+    reading: &Reading<'_>,
+    res: f64,
+    work: &mut u64,
+) -> Option<Stretch> {
     let EdgeShape::Curve { curve, interval } = edge.shape() else {
         return None;
     };
@@ -114,7 +126,7 @@ pub(crate) fn round(edge: Edge<'_>, reading: &Reading<'_>, res: f64) -> Option<S
     let rounding = rounding_of_copies(reading.place.max_dimension()).mm();
     let slack = (acc + reading.slack).max(rounding).min(res);
     let ends = [interval.min(), interval.max()];
-    [(a, b), (b, a)].into_iter().find_map(|(on, by)| {
+    let mut round = |on: Foot<'_>, by: Foot<'_>| {
         let Surface::Nurbs(net) = on.surface else {
             return None;
         };
@@ -138,13 +150,21 @@ pub(crate) fn round(edge: Edge<'_>, reading: &Reading<'_>, res: f64) -> Option<S
                 return None;
             }
             let found = stretch(curve, ends, reading.at, &corner, window)?;
-            // last, as it reads iso lines of the whole net
-            (reading.heads.iter().all(|&h| corner.heads(h, &found))
-                && along(curve, &corner, &found)
-                && creased_at(net, axis, knot))
-            .then_some(found)
+            let trim_heads = |work: &mut u64| {
+                reading.trim.is_none_or(|(trim, surface)| {
+                    let arms = corner.arms_of(&found);
+                    let (held, enclosed) =
+                        certify_heading(trim, surface, found.over, arms, 2.0 * corner.turn);
+                    *work += enclosed;
+                    held.is_ok()
+                })
+            };
+            // the crease last, as it reads iso lines of the whole net
+            (along(curve, &corner, &found, work) && trim_heads(work) && creased_at(net, axis, knot))
+                .then_some(found)
         })
-    })
+    };
+    round(a, b).or_else(|| round(b, a))
 }
 
 /// The interior knots of `axis` repeated at least the degree: where a net may crease.
@@ -183,8 +203,8 @@ fn next_line(s: &Surface, uv: Point2, but: Option<(ParamAxis, f64)>) -> Option<f
 /// with `by`'s surface, solved from the two feet to well within `slack`.
 fn corner(
     net: &NurbsSurface<3>,
-    on: crate::knee::Foot<'_>,
-    by: crate::knee::Foot<'_>,
+    on: Foot<'_>,
+    by: Foot<'_>,
     axis: ParamAxis,
     knot: f64,
     slack: f64,
@@ -275,12 +295,9 @@ fn corner(
 }
 
 impl Corner {
-    /// Whether a curve on `round` that heads along `head` heads along the crossing (condition 5).
-    fn heads(&self, head: Vec3, round: &Stretch) -> bool {
-        let head = if round.forward { head } else { -head };
-        let [a, b] = self.arms.map(|d| head.angle_between(d));
-        // a curve at rest has no heading: its reading stands
-        matches!((a, b), (Ok(a), Ok(b)) if a + b <= 2.0 * self.turn)
+    /// The arms as a curve on `round` heads along them, either way round.
+    fn arms_of(&self, round: &Stretch) -> [Vec3; 2] {
+        self.arms.map(|d| if round.forward { d } else { -d })
     }
 }
 
@@ -327,30 +344,80 @@ fn stretch(curve: &Curve, ends: [f64; 2], t: f64, corner: &Corner, window: f64) 
     (forward != reversed).then_some(Stretch { over, forward })
 }
 
-/// Whether `curve` heads along the crossing all over `round`, at the trims' sample places of
-/// each span and at each knot from both sides.
-fn along(curve: &Curve, corner: &Corner, round: &Stretch) -> bool {
+/// Whether `curve` is proved to head along the crossing all over `round` (condition 5; module docs,
+/// the basis). The pieces enclosed are counted in `work`.
+fn along(curve: &Curve, corner: &Corner, round: &Stretch, work: &mut u64) -> bool {
+    let Curve::Nurbs(c) = curve else {
+        return false;
+    };
+    if c.weights().is_some_and(|w| w.iter().any(|&x| x != 1.0)) {
+        return false;
+    }
     let [lo, hi] = round.over;
     let mut cuts = vec![lo];
-    if let Curve::Nurbs(c) = curve {
-        let inner = c.knot_vector().breakpoints().map(|(k, _)| k);
-        cuts.extend(inner.filter(|&k| k > lo && k < hi));
-    }
+    let inner = c.knot_vector().breakpoints().map(|(k, _)| k);
+    cuts.extend(inner.filter(|&k| k > lo && k < hi));
     cuts.push(hi);
-    cuts.windows(2).all(|w| {
-        let [a, b] = *w else { return true };
-        let n = crate::trims::SAMPLES + 1;
-        (0..=n).all(|j| {
-            // usize to f64: a sample count, exact
-            #[allow(clippy::cast_precision_loss)]
-            let s = a + (b - a) * (j as f64 / n as f64);
-            let (s, side) = if j == n {
-                (b, Approach::Below)
-            } else {
-                (s, Approach::Above)
-            };
-            let [head] = curve.jet::<1>(s, side).d;
-            corner.heads(head, round)
-        })
-    })
+    let mut pieces: Vec<[f64; 2]> = cuts
+        .iter()
+        .zip(cuts.iter().skip(1))
+        .map(|(&a, &b)| [a, b])
+        .collect();
+    let arms = corner.arms_of(round);
+    let mut enclosed = 0;
+    while let Some([a, b]) = pieces.pop() {
+        enclosed += 1;
+        *work += 1;
+        let m = 0.5 * (a + b);
+        if enclosed > MAX_PIECES || !(a < m && m < b) {
+            return false;
+        }
+        let gap = round_up((b - m).max(m - a));
+        if let Some((middle, lean)) = heading(c, m, gap)
+            && heads_within(middle, lean, arms, 2.0 * corner.turn)
+        {
+            continue;
+        }
+        pieces.extend([[a, m], [m, b]]);
+    }
+    true
+}
+
+/// The derivative of the polynomial `c` at `m`, and how far, as the tangent of an angle, it turns
+/// from that within `gap` of `m` on the span above `m`; `None` where it may vanish there. With
+/// `D_j` the derivatives at `m` it is `D_1` and less than `sum |D_j| gap^(j - 1) / (j - 1)!`, `j`
+/// from 2, off it.
+fn heading(c: &NurbsCurve<3>, m: f64, gap: f64) -> Option<(Vec3, f64)> {
+    fn terms<const K: usize>(c: &NurbsCurve<3>, m: f64) -> Vec<[Ivl; 3]> {
+        c.jet_over::<Ivl, K>(Ivl::from(m), Approach::Above)
+            .1
+            .to_vec()
+    }
+    let d = match c.degree() {
+        0..=3 => terms::<3>(c, m),
+        4..=7 => terms::<7>(c, m),
+        _ => terms::<MAX_ORDER>(c, m),
+    };
+    let size = |v: &[Ivl; 3]| {
+        let square = v.iter().fold(Ivl::from(0.0), |s, x| {
+            let x = Ivl::from(x.mag());
+            s + x * x
+        });
+        Ivl::from(square.sqrt().hi)
+    };
+    let (first, rest) = d.get(..c.degree())?.split_first()?;
+    let middle = first.map(|x| x.mid());
+    let wide = first.map(|x| x - Ivl::from(x.mid()));
+    let (mut off, mut scale) = (size(&wide), Ivl::from(1.0));
+    for (j, dj) in rest.iter().enumerate() {
+        // usize to f64: a degree, exact
+        #[allow(clippy::cast_precision_loss)]
+        let order = (j + 1) as f64;
+        scale = scale * Ivl::from(gap) / Ivl::from(order);
+        off = off + size(dj) * scale;
+    }
+    let middle = Vec3::from_array(middle);
+    // within `off` of it, a direction leans by the sine `off / length` at the most
+    let sine = off.hi / middle.length();
+    (sine < 1.0).then(|| (middle, sine / (1.0 - sine * sine).sqrt()))
 }
