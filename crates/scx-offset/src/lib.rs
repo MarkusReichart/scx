@@ -16,7 +16,13 @@
 //! stitched where they meet (the pin's `offset_surface`), and [`certified_offset_net`], the
 //! B-spline net that stands in for an offset surface within a tolerance.
 
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction, unused)]
+#![allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::restriction,
+    unused
+)]
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
 mod abuts;

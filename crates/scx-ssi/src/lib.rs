@@ -24,7 +24,13 @@
 //! is an angle), called by whoever needs it; nothing here builds one. A traced branch
 //! carries its pcurves (73 §4.7b).
 
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction, unused)]
+#![allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::restriction,
+    unused
+)]
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
 pub mod analytic;

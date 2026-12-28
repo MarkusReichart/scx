@@ -127,7 +127,13 @@
 //! either side of a plane both have a rim on, so that they meet nowhere but beside those rims, and
 //! [`rims_show`] that the rims show every place where they do.
 
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction, unused)]
+#![allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::restriction,
+    unused
+)]
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
 mod across_opening;
