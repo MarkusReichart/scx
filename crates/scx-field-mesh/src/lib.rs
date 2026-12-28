@@ -18,6 +18,7 @@ mod contour;
 #[cfg(test)]
 mod contour_tests;
 pub mod panel;
+pub mod radial;
 pub mod sections;
 pub mod sheet;
 pub use adaptive::{
