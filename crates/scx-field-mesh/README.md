@@ -19,6 +19,7 @@ mesh does and does not show.
 - `sections::preview` for a tube along a known open path.
 - `branch::mesh_with_budget` and `branch::fitted_with_budget`, for Boolean creases on shared vertices.
 - `crease::refine_with_budget` to insert a crease across existing triangles.
+- `crease::refine_chords_with_budget` to refine smooth arcs.
 - `Settings`: the cell size and the cell limit. `Coarsening`: the limits of an adaptive mesh.
 - `Mesh`, `AdaptiveMesh`, `BoundedMesh`.
 - `Mesh::is_closed_preview`, `Mesh::self_contact`, `Mesh::shell_orientations`.
@@ -37,6 +38,17 @@ cargo run --release -p scx-field-mesh --example mesh_bench
 
 - Builds on [scx-num](../scx-num/README.md) and [scx-field](../scx-field/README.md).
 - Used by [scx-hybrid](../scx-hybrid/README.md).
+
+## Smooth arcs
+
+An inscribed polygon can pass all the sign probes and still lose
+volume. For a finer preview use `crease::refine_chords_with_budget`.
+One pass tests the original edges for small turns with roughly
+symmetric endpoint slopes. It projects the midpoint along the normal
+bisector. The measured displacement must exceed a fifth of the sign
+probe distance and agree with the curvature estimate. This is a local
+sampling heuristic. It gives no global tolerance guarantee. The same
+shared inserts, local tests and final audits apply as for a fold.
 
 ## A fold across an existing preview
 
