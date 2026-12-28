@@ -18,6 +18,7 @@ mesh does and does not show.
 - `panel::preview` for a known grid of straight through-holes.
 - `sections::preview` for a tube along a known open path.
 - `branch::mesh_with_budget` and `branch::fitted_with_budget`, for Boolean creases on shared vertices.
+- `crease::refine_with_budget` to insert a crease across existing triangles.
 - `Settings`: the cell size and the cell limit. `Coarsening`: the limits of an adaptive mesh.
 - `Mesh`, `AdaptiveMesh`, `BoundedMesh`.
 - `Mesh::is_closed_preview`, `Mesh::self_contact`, `Mesh::shell_orientations`.
@@ -36,6 +37,35 @@ cargo run --release -p scx-field-mesh --example mesh_bench
 
 - Builds on [scx-num](../scx-num/README.md) and [scx-field](../scx-field/README.md).
 - Used by [scx-hybrid](../scx-hybrid/README.md).
+
+## A fold across an existing preview
+
+Use `crease::refine_with_budget` on a closed, indexed preview with no
+unresolved cells. Supply the original stable field, a positive probe
+distance in model units, a triangle cap and a shared work limit. A
+budgeted point sampler is enough. The pass works without a Boolean tree
+or surface identifiers.
+
+Where an edge crosses a sharp change in normal, intersect the endpoint
+tangent planes and look for a sign change along their normal bisector.
+Both incident triangles share the new index. A face with two proposed
+points connects them directly. Original vertices stay in place. Each
+accepted point adds two triangles over the whole mesh.
+
+The probe distance controls both the central differences (one fiftieth
+of the distance) and sign checks at the centroid and near each side.
+Set it below the gap between nearby sheets. A split must keep the local
+orientation and the children together must have no more missed probes
+than the parent. A reversed probe disqualifies the split. Removing one
+point can change the neighboring triangulation, so repeat the checks
+until stable or refuse after 24 passes. The final link and contact
+checks spend from the same work budget.
+
+This is a local fit. It cannot reconstruct an absent wall or distinguish
+all sharp folds from tightly curved surfaces. Nearly opposed normals,
+folds close to an endpoint and ambiguous corners can leave the original
+chord in place. Check the serialized coordinates separately if export
+rounds them to lower precision.
 
 ## Panels with a known layout
 
