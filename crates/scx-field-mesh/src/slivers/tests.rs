@@ -142,3 +142,36 @@ fn later_failure_rolls_back_earlier_edits() -> Result<(), MeshError> {
     assert_eq!(m.triangles, pair().triangles);
     Ok(())
 }
+
+#[test]
+fn two_slivers_competing_for_the_same_neighbor() -> Result<(), MeshError> {
+    // Both the horizontal and the left sloping edge of [1, 0, 3]
+    // can be exchanged. First check each candidate in isolation.
+    let wide = [1, 0, 3];
+    let horizontal = [0, 1, 2];
+    let sloping = [3, 0, 4];
+    let improve = |triangles| -> Result<Vec<Face>, MeshError> {
+        let mut mesh = patch();
+        mesh.vertices.push([-0.5001, -0.5001, 0.]);
+        mesh.triangles = triangles;
+        let swaps =
+            mesh.improve_slivers(&Plane(1.), 0.0001, &mut Budget::unlimited(), &Stop::new())?;
+        assert_eq!(swaps, 1);
+        Ok(mesh.triangles)
+    };
+    let alone = improve(vec![horizontal, wide])?;
+    assert_eq!(alone, [[0, 3, 2], [3, 1, 2]]);
+    assert_eq!(improve(vec![sloping, wide])?, [[3, 1, 4], [1, 0, 4]]);
+
+    // A stable vertex key gives edge [0, 1] priority over [0, 3].
+    // The losing triangle and all of its indices stay untouched.
+    assert_eq!(
+        improve(vec![horizontal, wide, sloping])?,
+        [alone[0], alone[1], sloping]
+    );
+    assert_eq!(
+        improve(vec![sloping, wide, horizontal])?,
+        [sloping, alone[1], alone[0]]
+    );
+    Ok(())
+}
