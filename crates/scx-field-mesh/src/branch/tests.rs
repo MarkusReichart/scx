@@ -424,14 +424,22 @@ fn near_tangent_cut_and_nested_creases_keep_their_embedding() -> Result<(), Mesh
         [y * w - z * v, z * u - x * w, x * v - y * u]
     };
     let stop = Stop::new();
-    for (scale, extra) in [(1., None), (0.125, Some(Or)), (16., Some(Minus))] {
+    for (scale, extra, center, radius, inner) in [
+        (1., None, [0.; 3], 0.58, 0.28),
+        (0.125, Some(Or), [0.; 3], 0.58, 0.28),
+        (16., Some(Minus), [0.; 3], 0.58, 0.28),
+        // Here the contacting pair has six different vertex IDs. A
+        // shared-vertex fan test alone misses the wall crossing.
+        (1., None, [0.01, -0.02, 0.03], 0.70, 0.40),
+    ] {
+        let [x, y, z] = center;
         let outer = Sphere {
-            center: [0.; 3],
-            radius: 0.58 * scale,
+            center,
+            radius: radius * scale,
         };
         let cut = Sphere {
-            center: [0.31 * scale, 0., 0.],
-            radius: 0.28 * scale,
+            center: [x + 0.31 * scale, y, z],
+            radius: inner * scale,
         };
         let other = Sphere {
             center: [0., 0.23 * scale, 0.08 * scale],

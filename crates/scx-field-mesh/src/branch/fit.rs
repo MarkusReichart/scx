@@ -1,8 +1,8 @@
 // Written for solidcorex.
 //! Fit each shared vertex against all its active constraints.
 //! Connectivity and uncertainty are fixed before this optional step.
-use super::{Build, Error, Mesh, MeshError, Vec3, mid, norm, sub};
-use crate::embedding::Contact;
+use super::nearby::Tree;
+use super::{Build, Error, MeshError, Vec3, mid, norm, sub};
 
 fn dot([x, y, z]: Vec3, [a, b, c]: Vec3) -> f64 {
     x * a + y * b + z * c
@@ -160,13 +160,9 @@ impl Build<'_, '_> {
 
     pub(super) fn fit_vertices(&mut self, diagonal: f64) -> Result<(), MeshError> {
         let mut masks = vec![0u64; self.mesh.vertices.len()];
-        let mut seams = Vec::new();
         for (key, &id) in &self.index {
             self.work.step()?;
             *masks.get_mut(id as usize).ok_or(MeshError::InvalidInput)? = key.zeros;
-            if key.zeros.count_ones() > 1 {
-                seams.push(id);
-            }
         }
         let mut fans = vec![Vec::new(); masks.len()];
         for &[a, b, c] in &self.mesh.triangles {
@@ -178,27 +174,28 @@ impl Build<'_, '_> {
             }
         }
         let original = self.mesh.vertices.clone();
+        let mut moved = false;
         for _ in 0..3 {
             for (i, fan) in fans.iter().enumerate() {
                 self.work.step()?;
                 self.fit_vertex(&original, &masks, i, fan, diagonal * 0.45)?;
+                moved |= self.mesh.vertices.get(i) != original.get(i);
             }
         }
 
-        if !seams.is_empty() {
-            self.guard_seams(&original, &masks, &fans, seams)?;
+        if moved && self.fields.len() > 1 {
+            self.guard_seams(&original, &masks, &fans)?;
         }
         Ok(())
     }
 
-    // On a sharp crease two individually well oriented faces can cross
-    // beyond their shared vertex. Check these fans after all fitting.
+    // A seam move can affect adjacent patches through later slides. Even
+    // nonincident triangles can now cross without reversing either face.
     fn guard_seams(
         &mut self,
         original: &[Vec3],
         masks: &[u64],
         fans: &[Vec<[u32; 2]>],
-        mut pending: Vec<u32>,
     ) -> Result<(), MeshError> {
         let seam = |id: u32| -> Result<bool, MeshError> {
             Ok(masks
@@ -207,61 +204,63 @@ impl Build<'_, '_> {
                 .count_ones()
                 > 1)
         };
-        // Reuse the exact indexed contact test with a local triangle list.
-        // Move the vertex storage once, retaining the original vertex IDs.
-        let mut local = Mesh {
-            vertices: std::mem::take(&mut self.mesh.vertices),
-            ..Mesh::default()
-        };
+        let tree = Tree::build(&self.mesh, original, &mut self.work)?;
         let mut backed = vec![false; original.len()];
-        while let Some(i) = pending.pop() {
+        let mut start = 0;
+        let mut pending = Vec::new();
+        loop {
             self.work.step()?;
-            let fan = fans.get(i as usize).ok_or(MeshError::InvalidInput)?;
-            let mut affected = Vec::new();
-            if *backed.get(i as usize).ok_or(MeshError::InvalidInput)? {
-                // A rollback can invert another face sharing this vertex.
-                for &[a, b] in fan {
-                    self.work.step()?;
-                    if !aligned(
-                        original,
-                        &local.vertices,
-                        at(original, i)?,
-                        at(&local.vertices, i)?,
-                        [a, b],
-                    )? {
-                        affected.extend([i, a, b]);
-                    }
-                }
-            }
-            if affected.is_empty() && seam(i)? {
-                local.triangles.clear();
-                for &[a, b] in fan {
-                    self.work.step()?;
-                    local.triangles.push([i, a, b]);
-                }
-                if let Contact::Found(a, b) = local.contacts(usize::MAX, &mut self.work)? {
-                    for j in [a, b] {
-                        affected.extend(*local.triangles.get(j).ok_or(MeshError::InvalidInput)?);
-                    }
-                }
-            }
-            if affected.is_empty() {
+            // Initial pairs are unordered. A rollback invalidates all
+            // previous pair tests involving any incident triangle.
+            let (ids, first) = if let Some(ids) = pending.pop() {
+                (ids, 0)
+            } else if let Some(&ids) = self.mesh.triangles.get(start) {
+                start += 1;
+                (ids, start)
+            } else {
+                break;
+            };
+            let [i, a, b] = ids;
+            let other = if first == 0
+                && !aligned(
+                    original,
+                    &self.mesh.vertices,
+                    at(original, i)?,
+                    at(&self.mesh.vertices, i)?,
+                    [a, b],
+                )? {
+                ids
+            } else if let Some(other) =
+                tree.first(&self.mesh, ids, first, original, &mut self.work)?
+            {
+                other
+            } else {
                 continue;
-            }
+            };
             // Prefer to keep the intersection itself on both surfaces.
             // Retreat its patch neighbours first. Each vertex can bisect
             // its displacement once, then only revert to the original.
+            let [r, s, t] = other;
+            let mut affected = [i, a, b, r, s, t];
             affected.sort_unstable();
-            affected.dedup();
             for retreat_seams in [false, true] {
                 let mut changed = false;
-                for &id in &affected {
+                let mut prev = None;
+                for id in affected {
+                    if prev == Some(id) {
+                        continue;
+                    }
+                    prev = Some(id);
                     self.work.step()?;
                     if seam(id)? != retreat_seams {
                         continue;
                     }
                     let v = id as usize;
-                    let point = local.vertices.get_mut(v).ok_or(MeshError::InvalidInput)?;
+                    let point = self
+                        .mesh
+                        .vertices
+                        .get_mut(v)
+                        .ok_or(MeshError::InvalidInput)?;
                     let p = at(original, id)?;
                     if *point == p {
                         continue;
@@ -270,23 +269,19 @@ impl Build<'_, '_> {
                     *point = if *flag { p } else { mid(*point, p) };
                     *flag = true;
                     changed = true;
-                    if id != i {
-                        pending.push(id);
-                    }
-                    for &[other, _] in fans.get(v).ok_or(MeshError::InvalidInput)? {
+                    for &[x, y] in fans.get(v).ok_or(MeshError::InvalidInput)? {
                         self.work.step()?;
-                        if other != i && seam(other)? {
-                            pending.push(other);
-                        }
+                        pending.push([id, x, y]);
                     }
                 }
                 if changed {
-                    pending.push(i);
+                    // The search stopped at the first conflict, so check
+                    // this triangle again even if only its partner moved.
+                    pending.push(ids);
                     break;
                 }
             }
         }
-        self.mesh.vertices = local.vertices;
         Ok(())
     }
 }
