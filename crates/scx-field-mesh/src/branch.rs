@@ -106,8 +106,8 @@ pub fn mesh_with_budget(
 /// Clip as in [`mesh_with_budget`], then fit the resulting vertices to
 /// the active zero surfaces. All patches share one position per vertex
 /// throughout three fitting sweeps. Missing gradients, ill-conditioned
-/// constraints or a triangle reversal skip the proposed move. For multiple
-/// fields, contact between fitted patches can shorten or discard moves.
+/// constraints or a triangle reversal skip the proposed move. Contacts can
+/// shorten or discard moves even within a single fitted field.
 /// This does not certify residuals or repair pre-existing contacts.
 ///
 /// # Errors
