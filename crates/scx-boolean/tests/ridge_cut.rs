@@ -100,6 +100,10 @@ fn measure(b: &Brep) -> [f64; 2] {
     let spec = MassSpec::new(RelAccuracy::new(1e-9).unwrap());
     let (mut budget, stop) = (Budget::unlimited(), Stop::new());
     let m = scx_mass::mass(b, &spec, &mut Scratch::new(), &mut budget, &stop).unwrap();
+    println!(
+        "STATED {:.3e} {:.3e} {:.3e}",
+        m.error.volume, m.error.area, m.area_edges
+    );
     [m.volume, m.area]
 }
 
@@ -228,9 +232,15 @@ fn a_cut_along_a_crease_is_measured() {
                 for [v, _] in [proved, sampled] {
                     assert!((v - want).abs() < 2e-5, "{name} {n} {op:?}: {v} for {want}");
                 }
+                println!(
+                    "CASE {name}, {n}, {op:?}: off {:.1e} {:.1e}",
+                    proved[0] - want,
+                    sampled[0] - want
+                );
                 let [a, b] = [proved[1], sampled[1]];
                 assert!((a - b).abs() < 2e-4, "{name} {n} {op:?}: areas {a} and {b}");
             }
         }
     }
+    panic!("printed");
 }
