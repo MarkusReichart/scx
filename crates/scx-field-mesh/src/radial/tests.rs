@@ -57,6 +57,36 @@ fn sphere_is_closed_outward_and_deterministic() {
     }
 }
 #[test]
+fn native_sphere_beyond_unit_translation_resolution() {
+    for center in [[0.; 3], [18_014_398_509_481_984.; 3]] {
+        check_native_sphere(center, 1e12, 3e10);
+    }
+}
+#[test]
+fn native_sphere_with_large_faces() {
+    check_native_sphere([0.; 3], 1e100, 5e99);
+}
+#[test]
+fn native_sphere_with_small_faces() {
+    check_native_sphere([0.; 3], 1e-100, 5e-101);
+}
+fn check_native_sphere(center: Vec3, radius: f64, probe: f64) {
+    let cfg = Settings {
+        center,
+        radius: 2. * radius,
+        probe,
+        coordinates: Coordinates::Native,
+        limits: Limits::default(),
+    };
+    let value = |p| sphere(sub(p, center).map(|x| x / radius));
+    let preview = run(&Fun(value), cfg).unwrap();
+    assert!(preview.geometry.is_closed_preview());
+    assert!(preview.misses.is_empty());
+    for p in preview.geometry.vertices {
+        assert!(value(p).abs() < 1e-9);
+    }
+}
+#[test]
 fn creased_octahedron_survives_binary32_rounding() {
     let field = Fun(|p: Vec3| p[0].abs() + p[1].abs() + p[2].abs() - 1.);
     let mut cfg = settings();

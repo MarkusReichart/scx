@@ -68,15 +68,27 @@ impl Build<'_> {
     fn screen(&mut self, tri: [Vec3; 3], final_report: bool) -> Result<Check> {
         let tri = tri.map(|p| self.cfg.cast(p));
         let [a, b, c] = tri;
-        let n = cross(sub(b, a), sub(c, a));
-        let h = length(n);
-        let facing = dot(n, sub(a, self.cfg.center));
-        if !h.is_normal() || !facing.is_finite() || facing <= 0. {
+        // The squared norm of a cross product scales as the fourth power
+        // of face size. Remove the common edge scale before forming it.
+        let ab = sub(b, a);
+        let ac = sub(c, a);
+        let scale = ab.into_iter().chain(ac).map(f64::abs).fold(0., f64::max);
+        if scale == 0. || !scale.is_finite() {
             return Err(Refusal::Orientation);
         }
-        let min = length(sub(a, b))
-            .min(length(sub(b, c)))
-            .min(length(sub(c, a)));
+        let scaled = |edge: Vec3| edge.map(|x| x / scale);
+        let (ab, ac) = (scaled(ab), scaled(ac));
+        let n = cross(ab, ac);
+        let h = length(n);
+        if !h.is_normal() {
+            return Err(Refusal::Orientation);
+        }
+        let n = n.map(|x| x / h);
+        let facing = dot(n, sub(a, self.cfg.center));
+        if !facing.is_finite() || facing <= 0. {
+            return Err(Refusal::Orientation);
+        }
+        let min = length(ab).min(length(scaled(sub(b, c)))).min(length(ac)) * scale;
         let target = self.cfg.probe * (5. / 6.);
         let mut mask = 0;
         let centroid = |x: f64, y: f64, z: f64| (x + y + z) / 3.;
@@ -100,7 +112,7 @@ impl Build<'_> {
             let mut reverse = false;
             let mut pass = false;
             for level in 0..6 {
-                let step = self.cfg.probe / f64::from(1u32 << (2 * level)) / h;
+                let step = self.cfg.probe / f64::from(1u32 << (2 * level));
                 let l = advance(p, n, -step);
                 let r = advance(p, n, step);
                 if l == p || r == p {

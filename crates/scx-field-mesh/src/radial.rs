@@ -299,8 +299,8 @@ impl Build<'_> {
     // Retain the sign witnesses to detect contradictions during refinement.
     fn radial(&mut self, direction: Vec3) -> Result<Vec3> {
         let c = self.cfg.center;
-        let end = advance(c, direction, 1.);
-        let direction = sub(end, c);
+        // At a large center the unscaled direction can be smaller than one ulp.
+        // Translate only after multiplying by the ray parameter.
         let scale = length(direction);
         if !scale.is_normal() {
             return Err(Refusal::Precision);
