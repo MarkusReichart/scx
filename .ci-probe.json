@@ -1,0 +1,1 @@
+{"words": ["test", "-p", "scx-boolean", "--test", "all", "-E", "test(/^(ball_at_the_zone|bore_tangent_inside|corner_on_side|hair_slope_wedge|merge_reach|pole_ball_union|removed_features|sc_repin_c36_booleans|seam_hair|thin_intersect|trim)::/)"]}
