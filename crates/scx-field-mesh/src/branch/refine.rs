@@ -61,6 +61,8 @@ impl Search {
         cell: Aabb,
         grid: Grid,
     ) -> Result<(), MeshError> {
+        // The leaf already sampled all eight corners successfully. We
+        // need a known reference sign to identify an interior change.
         let Some(first) = self.probe(work, f, cell.min)? else {
             return Ok(());
         };
@@ -72,7 +74,11 @@ impl Search {
                         *value = coordinate(*value, hi, tick);
                     }
                     let Some(sample) = self.probe(work, f, p)? else {
-                        return Ok(());
+                        if self.remaining == 0 {
+                            return Ok(());
+                        }
+                        // An unknown point says nothing about later probes.
+                        continue;
                     };
                     if (first < 0.) == (sample < 0.) {
                         continue;

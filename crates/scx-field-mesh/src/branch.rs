@@ -160,7 +160,9 @@ pub struct Refinement {
 /// Look for sign changes between grid samples before finalizing a preview.
 ///
 /// For one field, probe cells that bounds could not exclude but that emitted
-/// no faces. For several fields, look for a sign change of one field along
+/// no faces. Skip unknown or unsupported interior samples in this search.
+/// Required grid samples must still succeed, including on the refined grid.
+/// For several fields, look for a sign change of one field along
 /// the zero surface of another. A witness adds shared grid planes. Original
 /// grid points stay in place. At most one additional extraction runs.
 ///

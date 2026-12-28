@@ -207,6 +207,54 @@ fn optional_probes_propagate_hard_errors_and_preserve_uncertainty() -> Result<()
 }
 
 #[test]
+fn an_unknown_interior_sample_does_not_hide_a_passage() -> Result<(), MeshError> {
+    struct Passage(Error);
+    impl Field for Passage {
+        fn sample(&self, [x, y, z]: Vec3) -> Result<f64, Error> {
+            // The grid has spacing 1/2. The first interior probe in
+            // each of the two solid cells over the bore is unknown.
+            if (0.02..0.04).contains(&z) || (-0.48..-0.46).contains(&z) {
+                return Err(self.0);
+            }
+            let block = x.abs().max(y.abs()).max(z.abs()) - 0.75;
+            let bore = scx_num::fmath::hypot(x - 0.25, y - 0.25) - 0.055;
+            Ok(block.max(-bore))
+        }
+
+        fn sample_with(&self, p: Vec3, budget: &mut Budget, stop: &Stop) -> Result<f64, Error> {
+            scx_field::charge(budget, stop, 1)?;
+            self.sample(p)
+        }
+    }
+    let extract = |error, max_probes| {
+        refined_with_budget(
+            &[&Passage(error)],
+            &[Op::Field(0)],
+            DOMAIN,
+            Settings {
+                tolerance: 0.9,
+                ..SETTINGS
+            },
+            Refinement {
+                max_probes,
+                ..SEARCH
+            },
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        )
+    };
+    for error in [Error::Unknown, Error::Unsupported] {
+        let limited = extract(error, 2)?;
+        assert_eq!(euler(&limited), 2);
+        assert!(!limited.unresolved.is_empty());
+        let found = extract(error, SEARCH.max_probes)?;
+        assert!(!found.triangles.is_empty());
+        assert_eq!(euler(&found), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_rounded_endpoint_or_exhausted_grid_index_is_refused() {
     let cuts = [(0, TICKS / 2)];
     assert!(matches!(
