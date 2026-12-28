@@ -1018,7 +1018,9 @@ fn inner_events(
             for u in places {
                 let t = piece.map.t(u);
                 let t = if kind == Kind::Root {
-                    path.polish(target, t)
+                    target
+                        .circle_root(c, t)
+                        .unwrap_or_else(|| path.polish(target, t))
                 } else {
                     t
                 };
@@ -2372,6 +2374,44 @@ const TURN: Arcs = Arcs::turn(1.0);
 const HALF: Arcs = Arcs::half();
 
 impl Target {
+    /// The root near `t` where the circle `c` crosses this cylinder square to its axis, from the two
+    /// centres' offset (row PF10945): `None` for any other pair, for one a hair off square by more than the
+    /// rounding of that offset, or with no such root within a millionth of a turn's radian.
+    ///
+    /// Two circles nearly one cross at a small angle, `1.3e-5` for radii of 1.5 and centres `2e-5` apart.
+    /// The distance of a point from the axis is read to the radius's rounding, so a root of it is placed
+    /// only to that over the angle, `1e-11`: a rim's crossing exactly the resolution from a seam read as
+    /// nearer. The common chord's place holds the offset and the radii's difference alone, neither of
+    /// which loses anything.
+    // perf: two arc functions for a circle's root on a cylinder, in place of the Newton steps.
+    fn circle_root(&self, c: &Curve, t: f64) -> Option<f64> {
+        let (Curve::Circle(k), Shape::Cylinder { r, .. }) = (c, self.shape) else {
+            return None;
+        };
+        let (f, own) = (k.frame(), k.radius().mm());
+        let [x, y, _] = tuple(self.axes.local(f.origin()));
+        let off = fmath::hypot(x, y);
+        let lean = f.z().as_vec().cross(self.axes.z).length();
+        if own.max(r) * lean * lean > f64::EPSILON * off {
+            return None;
+        }
+        // Along the circle's own axes, from the cylinder's axis to its centre.
+        let to = self.axes.x * x + self.axes.y * y;
+        let base = fmath::atan2(
+            to.dot(f.y().as_vec()) * k.sense().sign(),
+            to.dot(f.x().as_vec()),
+        );
+        let along = ((r - own) * (r + own) - off * off) / (2.0 * own * off);
+        if along.is_nan() || along.abs() >= 1.0 {
+            return None;
+        }
+        let half = fmath::acos(along);
+        [base - half, base + half]
+            .into_iter()
+            .map(|root| root + TAU * ((t - root) / TAU).round())
+            .find(|root| (root - t).abs() <= 1e-6)
+    }
+
     /// The same surface seen in its own axes, for a curve taken into them ([`Path::in_axes`]).
     fn in_own_axes(&self) -> Self {
         let axes = Axes {

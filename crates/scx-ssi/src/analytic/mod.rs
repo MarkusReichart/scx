@@ -678,24 +678,24 @@ pub fn in_band(
     ) else {
         return false;
     };
-    let Some(quadric::Parallel {
-        r,
-        delta,
-        c,
-        meet: Some(coaxial::Meet::Points(points)),
-        ..
-    }) = quadric::Parallel::of(&ra, &rb, tol, zone.mm())
-    else {
+    let Some(pair) = quadric::Parallel::of(&ra, &rb, tol, zone.mm()) else {
+        return false;
+    };
+    let Some(coaxial::Meet::Points(points)) = &pair.meet else {
+        return false;
+    };
+    let crossings = quadric::crossings_of(points);
+    let Some(rulings) = pair.lines_stand(&ra, &rb, &crossings, tol) else {
         return false;
     };
     let [x, y, _] = ra.axes.local(p);
     band::holds(
-        (&ra, r[0]),
-        (&rb, r[1]),
-        c,
-        &quadric::crossings_of(&points),
+        (&ra, pair.r[0]),
+        (&rb, pair.r[1]),
+        pair.sections(rulings.iter().all(|&line| line)),
+        &crossings,
         tol,
-        delta,
+        pair.delta,
         Point2::new(x, y),
     )
 }
@@ -973,6 +973,7 @@ pub fn intersect_rims(
     res: Resolution,
     rims: Rims,
 ) -> Closed<Intersection> {
+    let touch = coincident(res, acc[0], acc[1]);
     intersect_lens(
         a,
         ae,
@@ -980,6 +981,7 @@ pub fn intersect_rims(
         be,
         acc,
         res,
+        touch,
         rims,
         ThinLens::Touch,
         Places::AsStored,
@@ -987,8 +989,31 @@ pub fn intersect_rims(
     )
 }
 
+/// How near two surfaces have to come to be one place where they do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Touch {
+    /// The depth a lens between them is proved under to be a touch ([`intersect_lens`]).
+    pub lens: Length,
+    /// The distance up to which they are one place, where the caller reads it under the resolution (what
+    /// stands exactly the resolution apart is two places, row PF10945); `None` for [`coincident`] of the
+    /// resolution and the accuracies given.
+    pub one: Option<Length>,
+}
+
+impl From<Length> for Touch {
+    fn from(lens: Length) -> Self {
+        Self { lens, one: None }
+    }
+}
+
 /// [`intersect_rims`], a lens under the tolerance between two leaning cylinders read as
 /// `lens` says ([`ThinLens`]), the surfaces going on over their faces' seams as `beyond` does.
+///
+/// `touch` is the pair's own tolerance, [`coincident`] of the resolution and what the two faces
+/// record, without the rounding of copies a caller's `acc` may hold: with it, a plane or a line
+/// against a circle's surface touches only by a depth proved under it (row PF6252): under the zone,
+/// or under what a face records of itself where that is more, since how far the two pass each other
+/// is not known closer than that.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -1001,6 +1026,7 @@ pub fn intersect_lens(
     be: &Extent2d,
     acc: [Accuracy; 2],
     res: Resolution,
+    touch: impl Into<Touch>,
     rims: Rims,
     lens: ThinLens,
     places: Places,
@@ -1013,6 +1039,7 @@ pub fn intersect_lens(
         be,
         acc,
         res,
+        touch.into(),
         rims,
         lens,
         places,
@@ -1039,6 +1066,7 @@ pub fn intersect_lens_under(
     be: &Extent2d,
     acc: [Accuracy; 2],
     res: Resolution,
+    touch: impl Into<Touch>,
     rims: Rims,
     lens: ThinLens,
     places: Places,
@@ -1052,6 +1080,7 @@ pub fn intersect_lens_under(
         be,
         acc,
         res,
+        touch.into(),
         rims,
         lens,
         places,
@@ -1269,6 +1298,7 @@ fn lens_by(
     be: &Extent2d,
     acc: [Accuracy; 2],
     res: Resolution,
+    touch: Touch,
     rims: Rims,
     lens: ThinLens,
     places: Places,
@@ -1276,7 +1306,11 @@ fn lens_by(
     certify: &mut Certify<'_>,
 ) -> Closed<Intersection> {
     let [acc_a, acc_b] = acc;
-    let tol = coincident(res, acc_a, acc_b);
+    let tol = touch.one.unwrap_or_else(|| coincident(res, acc_a, acc_b));
+    let zones = coaxial::Zones {
+        zone: res.zone().mm(),
+        touch: touch.lens.mm(),
+    };
     // The apple and the lemon of one spindle torus, each a procedural revolution. perf: two
     // definition matches per pair, a spindle view each only for a circle revolution.
     if let Some(x) = spindle::parts(a, ae, b, be, tol.mm()) {
@@ -1365,11 +1399,21 @@ fn lens_by(
             .map(Closed::Solved)
             // Two parts of spindle tori on one axis: circles about it (row PF8463).
             .or_else(|| spindle::coaxial_parts(a, ae, b, be, tol.mm(), res.zone().mm()))
-            .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, res.zone().mm()))
+            .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, zones))
         }
-        (_, Surface::Plane(p)) => {
-            section::section(a, ae, p, be, tol, res, Order::PlaneSecond, rims, beyond)
-        }
+        (_, Surface::Plane(p)) => section::section(
+            a,
+            ae,
+            p,
+            be,
+            tol,
+            res,
+            zones.touch,
+            Order::PlaneSecond,
+            rims,
+            lens,
+            beyond,
+        ),
         (Surface::Plane(p), _) => section::section(
             b,
             be,
@@ -1377,8 +1421,10 @@ fn lens_by(
             ae,
             tol,
             res,
+            zones.touch,
             Order::PlaneFirst,
             rims.swapped(),
+            lens,
             beyond.swapped(),
         )
         .map(Intersection::swapped),
@@ -1391,7 +1437,7 @@ fn lens_by(
                     swept::revolution((a, n), ae, (b, c), be, tol.mm(), res.zone().mm(), true)
                 })
                 .map_or_else(
-                    || coaxial::coaxial(a, ae, b, be, tol, res.zone().mm()),
+                    || coaxial::coaxial(a, ae, b, be, tol, zones),
                     Closed::Solved,
                 )
         }
@@ -1406,7 +1452,7 @@ fn lens_by(
         )
         .or_else(|| swept::revolution((b, n), be, (a, c), ae, tol.mm(), res.zone().mm(), false))
         .map_or_else(
-            || coaxial::coaxial(a, ae, b, be, tol, res.zone().mm()),
+            || coaxial::coaxial(a, ae, b, be, tol, zones),
             Closed::Solved,
         ),
         // A screw sweep's wall on the cylinder's axis, or off it (PF2651), the route chosen
@@ -1416,18 +1462,18 @@ fn lens_by(
             match screw_cross::wall_cylinder(w, ae, (b, c), be, tol.mm(), Order::PlaneSecond) {
                 Some(x) => Closed::Solved(x),
                 None => spindle::end_cylinder(a, ae, b, be, tol.mm())
-                    .or_else(|| spindle::coaxial_cylinder(a, ae, b, be, tol.mm()))
+                    .or_else(|| spindle::coaxial_cylinder(a, ae, b, be, tol.mm(), zones.touch))
                     .or_else(|| oblique::own_circle(a, ae, b, be, tol.mm()))
-                    .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, res.zone().mm())),
+                    .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, zones)),
             }
         }
         (Surface::Cylinder(c), Surface::Procedural(w)) => {
             match screw_cross::wall_cylinder(w, be, (a, c), ae, tol.mm(), Order::PlaneFirst) {
                 Some(x) => Closed::Solved(x),
                 None => spindle::end_cylinder(a, ae, b, be, tol.mm())
-                    .or_else(|| spindle::coaxial_cylinder(a, ae, b, be, tol.mm()))
+                    .or_else(|| spindle::coaxial_cylinder(a, ae, b, be, tol.mm(), zones.touch))
                     .or_else(|| oblique::own_circle(a, ae, b, be, tol.mm()))
-                    .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, res.zone().mm())),
+                    .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, zones)),
             }
         }
         // Two tubes of one radius whose centre lines touch: a straight leg on a bend, or two
@@ -1438,7 +1484,7 @@ fn lens_by(
         | (Surface::Cylinder(_), Surface::Torus(_)) => bend::meridian(a, ae, b, be, tol.mm())
             .or_else(|| linked::touching(a, ae, b, be, tol.mm()))
             .or_else(|| level::section(a, ae, b, be, tol.mm()))
-            .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, res.zone().mm())),
+            .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, zones)),
         // A cone and the extrusion of one of its circles (PF2021: a cone's wall slid aslant).
         // perf: a definition match and a few dot products per pair of these kinds.
         // A screw sweep's wall of a line and a cone on its axis: the section on the net, as
@@ -1448,26 +1494,26 @@ fn lens_by(
             screw_plane::cone_section(w, ae, (b, c), be, tol.mm(), Order::PlaneSecond)
                 .map(Closed::Solved)
                 .or_else(|| oblique::own_circle(a, ae, b, be, tol.mm()))
-                .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, res.zone().mm()))
+                .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, zones))
         }
         (Surface::Cone(c), Surface::Procedural(w)) => {
             screw_plane::cone_section(w, be, (a, c), ae, tol.mm(), Order::PlaneFirst)
                 .map(Closed::Solved)
                 .or_else(|| oblique::own_circle(a, ae, b, be, tol.mm()))
-                .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, res.zone().mm()))
+                .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, zones))
         }
         // A spindle part and a ring torus carrying its end meridian on round a parallel axis
         // (PF3147: the arc after a bend tighter than its section). perf: a definition match
         // and a few dot products per pair of these kinds.
         (Surface::Procedural(_), Surface::Torus(_))
         | (Surface::Torus(_), Surface::Procedural(_)) => spindle::end_torus(a, ae, b, be, tol.mm())
-            .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, res.zone().mm())),
+            .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, zones)),
         // A sphere and the extrusion of one of its circles (a sphere's face slid aslant).
         // perf: a definition match and a few dot products per pair of these kinds.
         (Surface::Procedural(_), Surface::Sphere(_))
         | (Surface::Sphere(_), Surface::Procedural(_)) => {
             oblique::own_circle(a, ae, b, be, tol.mm())
-                .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, res.zone().mm()))
+                .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, zones))
         }
         // A revolution's face and a NURBS face across the plane of its end meridian, the
         // generator reaching the axis at a pole on the face (row PF2641). perf: a definition
@@ -1476,22 +1522,14 @@ fn lens_by(
         (Surface::Procedural(_), Surface::Nurbs(_))
         | (Surface::Nurbs(_), Surface::Procedural(_)) => {
             meridian_apart::apart(a, ae, b, be, tol.mm()).map_or_else(
-                || coaxial::coaxial(a, ae, b, be, tol, res.zone().mm()),
+                || coaxial::coaxial(a, ae, b, be, tol, zones),
                 Closed::Solved,
             )
         }
         (Surface::Cylinder(_) | Surface::Cone(_), Surface::Cylinder(_) | Surface::Cone(_)) => {
-            coaxial::coaxial_lens(a, ae, b, be, tol, res.zone().mm(), (lens, places))
+            coaxial::coaxial_lens(a, ae, b, be, tol, zones, (lens, places))
         }
-        _ => coaxial::coaxial_lens(
-            a,
-            ae,
-            b,
-            be,
-            tol,
-            res.zone().mm(),
-            (ThinLens::Touch, places),
-        ),
+        _ => coaxial::coaxial_lens(a, ae, b, be, tol, zones, (ThinLens::Touch, places)),
     }
 }
 
@@ -1513,15 +1551,39 @@ pub fn opened(
     acc: [Accuracy; 2],
     res: Resolution,
 ) -> Option<Closed<Intersection>> {
+    opened_past(a, ae, b, be, acc, res, coincident(res, acc[0], acc[1]))
+}
+
+/// [`opened`], the pair's own tolerance given as `touch` ([`intersect_lens`]'s): a cylinder past
+/// the plane by a depth not proved under it is a crossing, its own two lines the mouth.
+///
+/// A mouth stands where the walls part by the resolution, whatever is on either side of them: its curves
+/// are farther from the plane than a limit under the resolution reaches, and each records how far
+/// ([`IntersectionCurve::near`]), which its readers allow for.
+#[must_use]
+pub fn opened_past(
+    a: &Surface,
+    ae: &Extent2d,
+    b: &Surface,
+    be: &Extent2d,
+    acc: [Accuracy; 2],
+    res: Resolution,
+    touch: impl Into<Touch>,
+) -> Option<Closed<Intersection>> {
     let [acc_a, acc_b] = acc;
-    let tol = coincident(res, acc_a, acc_b).mm();
+    let touch = touch.into();
+    let tol = touch
+        .one
+        .unwrap_or_else(|| coincident(res, acc_a, acc_b))
+        .mm();
     let zone = res.zone().mm();
+    let touch = touch.lens;
     match (a, b) {
         (_, Surface::Plane(p)) => {
-            section::mouth::opened(a, ae, p, be, tol, zone, Order::PlaneSecond)
+            section::mouth::opened(a, ae, p, be, tol, zone, touch.mm(), Order::PlaneSecond)
         }
         (Surface::Plane(p), _) => {
-            section::mouth::opened(b, be, p, ae, tol, zone, Order::PlaneFirst)
+            section::mouth::opened(b, be, p, ae, tol, zone, touch.mm(), Order::PlaneFirst)
                 .map(|c| c.map(Intersection::swapped))
         }
         (Surface::Cylinder(_), Surface::Cylinder(_)) => {
@@ -1533,9 +1595,9 @@ pub fn opened(
 
 /// Whether the plane section reads `plane` over `pe` as crossing the cylinder `k` over `ke`
 /// within `tol`, as [`intersect`] does for the pair: lines, a conic, or a section it does not
-/// close (the general intersector's). Not where it reads one tangent line (the depth rule: the
-/// plane within `tol` of the cylinder's generator over the whole height where both faces lie)
-/// or nothing (apart, or no deeper than `tol` into the cylinder over that height and off it past
+/// close (the general intersector's). Not where it reads one tangent line (the depth rule: over
+/// the whole height where both faces lie, the plane off the cylinder's generator by no more than
+/// `tol`, or past it by a depth proved under `touch`) or nothing (apart, or no deeper than `tol` into the cylinder over that height and off it past
 /// `tol` at one end, PF3288). A line edge in a plane that does not cross the cylinder and dips
 /// into it by less than the tolerance touches it there (the touch strip); elsewhere it crosses
 /// it.
@@ -1546,8 +1608,18 @@ pub fn plane_crosses_cylinder(
     plane: &Plane,
     pe: &Extent2d,
     tol: Length,
+    touch: Length,
 ) -> bool {
-    section::cylinder_crosses(k, ke, plane, pe, tol.mm())
+    section::cylinder_crosses(k, ke, plane, pe, tol.mm(), touch.mm())
+}
+
+/// The side of `plane` over `pe` the axis of `k` over `ke` keeps to along the heights both faces
+/// share, `true` where the plane's normal points: read at the two ends of that stretch, as the
+/// section reads its depth, and at the ends of one rounded outward. `None` where no one side is established: no height is shared, the
+/// axis crosses the plane there, or stands off it by no more than rounding.
+#[must_use]
+pub fn axis_side(k: &Cylinder, ke: &Extent2d, plane: &Plane, pe: &Extent2d) -> Option<bool> {
+    section::axis_side(k, ke, plane, pe)
 }
 
 /// The section of `s` over `se` by `plane` over `pe` (module docs), within `tol`'s zone:
@@ -1574,8 +1646,10 @@ pub fn section_by_plane(
         pe,
         tol.zone(),
         tol,
+        tol.zone().mm(),
         Order::PlaneSecond,
         Rims::default(),
+        ThinLens::Touch,
         Beyond::default(),
     )
 }

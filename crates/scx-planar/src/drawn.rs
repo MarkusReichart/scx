@@ -36,6 +36,7 @@
 //! loop, a circle round the whole outline): [`PlanarError::CircleWithOthers`]. Errors from the region's checks name the segments as
 //! given.
 
+use scx_num::tol::rounding_of_copies;
 use scx_num::units::Resolution;
 use scx_num::vector2d::{Point2, Vec2};
 
@@ -587,7 +588,7 @@ struct Pair {
     at: Point2,
 }
 
-/// The pairs of `segs`' starts more than `zone` and at most `near` apart that no other start has
+/// The pairs of `segs`' starts `zone` (less a rounding) to `near` apart that no other start has
 /// to do with: none within `near` of either or of the point they are read as ([`opened_at`], else
 /// their middle), nor the point of another such pair within `near` of theirs. These tests are what
 /// keeps a pair's point from matching another of the starts given (one that [`Segment::moved_to`]
@@ -615,9 +616,15 @@ fn isolated_pairs(segs: &[(Segment, SegmentRef)], near: f64, zone: f64) -> Vec<P
         let (Some(j), None) = (others.next(), others.next()) else {
             continue;
         };
-        let Some(&b) = starts.get(j).filter(|b| i < j && a.distance(**b) > zone) else {
+        let Some(&b) = starts.get(j).filter(|_| i < j) else {
             continue;
         };
+        // a mouth of the zone itself stays, and each face of a cut has it rounded its own way
+        let size = [a.x, a.y, b.x, b.y].map(f64::abs).into_iter();
+        let rounding = rounding_of_copies(size.fold(0.0, f64::max)).mm();
+        if a.distance(b) <= zone - rounding {
+            continue;
+        }
         let at = opened_at(segs, [i, j], near, zone).unwrap_or_else(|| a.midpoint(b));
         if within(b).chain(within(at)).all(|k| k == i || k == j) {
             pairs.push(Pair { ends: [a, b], at });

@@ -191,9 +191,10 @@ fn wrong(p: Place, deep: f64, proofs: Proofs) -> Vec<String> {
     // the circle's plane is the top's, stored to a rounding of the coordinates
     let tight = 1e-3 * rho;
     let at = Point3::new(p.moved + p.aside[0], p.moved + p.aside[1], p.moved);
-    // the depth is enclosed to a few units in the last place of the radius: one that straddles the
-    // zone is a crossing, and 1e-5 is stored a hair under it here
-    let crosses = h > ZONE - 1e-14;
+    // under the zone by more than the rounding of numbers as large as these the ball touches; nearer to
+    // it, nothing tells the depth from the zone, and it crosses (PF10945, D190)
+    let size = p.moved.abs() + 2.0 * R;
+    let crosses = h > ZONE - scx_num::tol::rounding_of_copies(size).mm();
     let near = |x: f64, want: f64, by: f64| (x - want).abs() <= by * want;
     let mut out = Vec::new();
     for (op, x, y, name) in [
@@ -287,14 +288,14 @@ fn a_ball_the_zone_deep_in_a_flat_face_crosses_it_with_its_seam_across_the_circl
     all_right(&[SEAM, PLAIN], &ABOUT);
 }
 
-/// Far out the tolerance grows with the coordinates' rounding and the depth, read from the
-/// difference of the origins, does not: the same decision.
+/// Far out the coordinates' rounding, 3.6e-10 at 1e5, is what a depth may lack of the zone and cross;
+/// past that, the same decision.
 #[test]
 fn the_zone_is_the_same_far_from_the_origin() {
     let far = |p: Place| Place { moved: 1e5, ..p };
     all_right(
         &[far(POLE), far(SEAM)],
-        &[9e-6, 1e-5 - 1e-10, 1e-5, 1e-5 + 1e-10, 1.1e-5],
+        &[9e-6, 1e-5 - 1e-9, 1e-5, 1e-5 + 1e-9, 1.1e-5],
     );
 }
 

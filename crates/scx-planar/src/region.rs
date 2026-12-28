@@ -1248,7 +1248,7 @@ pub fn touching_pairs(
     for l in &loops {
         check_degenerate(l, r).map_err(|e| as_given(e, &loops, &from))?;
     }
-    let mut touching: Vec<(SegmentRef, SegmentRef)> = contacts(&loops, r, &[])
+    let mut touching: Vec<(SegmentRef, SegmentRef)> = contacts(&loops, one_place(&loops, r), &[])
         .into_iter()
         .filter(|&(c, _, _)| c == Contact::Touching)
         .map(
@@ -1368,9 +1368,27 @@ fn sliver(l: &Pending, res: f64) -> bool {
     greater(gap2, Iv::exact(res).sq()) != Verdict::Yes
 }
 
+/// How near two segments of `loops` are one place: the resolution `res` less the rounding of their
+/// copies, so a wall of exactly the resolution stands between them (Brett's D190, row PF10945), as
+/// [`scx_num::tol::one_place_reach_3d`] has it in space. Far out, where that rounding is no small part of
+/// `res`, `res` itself.
+fn one_place(loops: &[Pending], res: f64) -> f64 {
+    let size = loops
+        .iter()
+        .flat_map(|l| &l.segments)
+        .flat_map(|s| Shape::new(s).bbox(0.0))
+        .fold(0.0, |m: f64, x| m.max(x.abs()));
+    let off = scx_num::tol::rounding_of_copies(size).mm();
+    if 2.0 * off <= res / 16.0 {
+        res - off
+    } else {
+        res
+    }
+}
+
 fn check_contacts(loops: &[Pending], res: f64, pinches: &[Point2]) -> Result<(), PlanarError> {
     let mut worst: Option<(Contact, SegmentRef, SegmentRef)> = None;
-    for (c, a, b) in contacts(loops, res, pinches) {
+    for (c, a, b) in contacts(loops, one_place(loops, res), pinches) {
         let better = match worst {
             None => true,
             Some((wc, wa, wb)) => c > wc || (c == wc && (a, b) < (wa, wb)),

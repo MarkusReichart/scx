@@ -24,7 +24,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use scx_algo::point_grid::PointGrid;
-use scx_brep::{Brep, Edge, EdgeShape, VertexId};
+use scx_brep::{Brep, Edge, EdgeShape, VertexId, ends_rounding};
 use scx_curve::Curve;
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent1d::Extent1d;
@@ -47,9 +47,9 @@ use crate::gaps::{Found, NEAR, reach};
 /// out of its share is (74 R6). Never a false finding, and never an error but the stop.
 pub(crate) fn run(body: &Brep, budget: &mut Budget, stop: &Stop) -> Result<Found, CheckError> {
     let (res, far) = (body.resolution(), Extent::of(body, stop));
-    let items: Vec<(VertexId, Point3, f64)> = body
+    let items: Vec<(VertexId, Point3, f64, _)> = body
         .vertices()
-        .map(|v| (v.id(), v.point(), reach(v.accuracy(), res)))
+        .map(|v| (v.id(), v.point(), reach(v.accuracy(), res), v.accuracy()))
         .collect();
     // A charge past the limit would still count its work, so the remaining budget is read
     // first and the work stays within the limit.
@@ -58,15 +58,15 @@ pub(crate) fn run(body: &Brep, budget: &mut Budget, stop: &Stop) -> Result<Found
     let widest = items.iter().map(|it| it.2).fold(0.0, f64::max);
     let grid = PointGrid::new(items.iter().map(|it| it.1), widest);
     let mut out = Found::default();
-    for (i, &(a, p, ra)) in items.iter().enumerate() {
+    for (i, &(a, p, ra, da)) in items.iter().enumerate() {
         if i % 1024 == 0 {
             stop.check().map_err(|_| CheckError::Cancelled)?;
         }
         for j in grid.near(p).filter(|&j| j > i) {
-            let Some(&(b, q, rb)) = items.get(j) else {
+            let Some(&(b, q, rb, db)) = items.get(j) else {
                 continue;
             };
-            let limit = Limit::new(ra.max(rb), res, &far);
+            let limit = Limit::new(ra.max(rb), res, &far).knowing(ends_rounding([da, db], res));
             let allowed = limit.reach();
             let (a, b) = if a < b { (a, b) } else { (b, a) };
             starved = starved || budget.remaining() < 1 || budget.charge(1).is_err();
@@ -201,6 +201,8 @@ pub(crate) struct Limit<'a> {
     far: &'a Extent<'a>,
     /// The largest `|x|`, `|y|` and `|z|` the two are stored with, where that may be past the body ([`Self::drawn`]).
     stored: [f64; 3],
+    /// The rounding the two record of themselves, of numbers the body no longer holds ([`Self::knowing`]).
+    known: f64,
 }
 
 /// The largest `|x|`, `|y|` and `|z|` a place of `curve` is summed from, for the curves whose numbers can lie far
@@ -230,6 +232,7 @@ impl<'a> Limit<'a> {
             reach,
             far,
             stored: [0.0; 3],
+            known: 0.0,
         }
     }
 
@@ -253,6 +256,13 @@ impl<'a> Limit<'a> {
             *m = m.max(x);
         }
         Some(at)
+    }
+
+    /// The same for two vertices that record a rounding, `known` together ([`ends_rounding`]): a body cut from a
+    /// larger one is smaller than the numbers it was made of, and what those put under the resolution is at
+    /// it, as for an edge between the two ([`scx_brep::shortest_edge`]).
+    pub(crate) const fn knowing(self, known: f64) -> Self {
+        Self { known, ..self }
     }
 
     /// The distance from which two are two whatever they were drawn at.
@@ -287,7 +297,8 @@ impl<'a> Limit<'a> {
         let Some(at) = self.at(budget) else {
             return Place::Open;
         };
-        match least_apart_along(self.res, n, at).map(Length::mm) {
+        let known = self.reach - self.known;
+        match least_apart_along(self.res, n, at).map(|bar| bar.mm().min(known)) {
             Some(bar) if lo >= bar => Place::Two,
             Some(bar) if hi < bar => Place::One,
             None if hi < self.reach - 2.0 * rounding_along(n, at).mm() => Place::One,

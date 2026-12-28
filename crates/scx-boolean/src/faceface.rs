@@ -64,7 +64,7 @@ use scx_num::extent3d::Extent3d;
 use scx_num::fmath;
 use scx_num::frame::Frame;
 use scx_num::interval::Ivl;
-use scx_num::tol::{are_parallel, coincidence_reach_3d};
+use scx_num::tol::{are_parallel, one_place_reach_3d};
 use scx_num::units::{Accuracy, Length, Resolution};
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
@@ -572,9 +572,18 @@ struct Index {
     /// The points where a line of a closed crevice's mouth ends ([`FaceFace::crevices`]), with the
     /// crevice's two walls (PF8128, [`shuts_a_crevice`]).
     mouths: BTreeMap<usize, [FaceId; 2]>,
+    /// The cylinders the NURBS faces an edge reaches are proved to be, as stage 2 read them
+    /// ([`Readings::cylinders`]).
+    round: BTreeMap<(Side, FaceId), Surface>,
 }
 
 impl Index {
+    /// The cylinder `of`'s face is, a net's as it was read, or else the face's own surface.
+    fn wall<'a>(&'a self, of: Of<'a>) -> &'a Surface {
+        let key = (of.side, of.face.id());
+        self.round.get(&key).unwrap_or_else(|| of.face.surface())
+    }
+
     /// What the stage's tests owe so far, for [`Self::restore`].
     fn owing(&self) -> Owing {
         fn copy<T: Clone>(m: &Mutex<T>) -> T {
@@ -743,6 +752,7 @@ impl Index {
             undecided: Mutex::new(BTreeSet::new()),
             capture: OnceLock::new(),
             mouths: BTreeMap::new(),
+            round: BTreeMap::new(),
             proofs,
             arcs: EdgeArcs::default(),
             lain,
@@ -1506,12 +1516,6 @@ fn judge(
                     stop,
                 )?,
             };
-            // A piece proved to leave the edge, of a pair with a face of the other side: where
-            // it stands is decided once every pair's coincidence is known (PF2911). It owes
-            // nothing yet; it owes the run's proof only where it is placed along the edge.
-            if proof == RunProof::Apart && faces.iter().any(|o| o.side != side) {
-                return Ok(Verdict::Beside(side, nearest));
-            }
             // PF3832: a section's piece (`read` none) whose samples alone put it along the
             // edge is the edge's place only where the edge's stretch between the piece's ends
             // lies on the other side's face. The samples stop at eighths of the piece and may
@@ -1523,9 +1527,24 @@ fn judge(
             // `OffSurface`). Where the stretch is proved to leave the face the piece is kept as
             // it runs, as where a sample leaves it (the rim's top a hair higher). The midpoint
             // the pin classifies by puts it on the edge: truth over pin.
-            // perf: one curve-surface gap search, only for a section's piece the run's
-            // certificate left unproved with both ends at points.
-            if proof == RunProof::Unproved
+            // So is a piece the certificate proves, where a sample stands off the edge by more
+            // than half the reach: a fitted section may bulge its fit's error less than the walls
+            // do (a drill dipping past a cylinder's seam by exactly the resolution: the section 1e-9
+            // short of it, the seam's stretch not), and a loop closes only where the piece and the
+            // stretch are read alike (PF10945). And so is one proved to leave the edge: where the
+            // stretch leaves the face too, the strip between them is no thinner than the resolution.
+            // perf: one curve-surface gap search, only for a section's piece with both ends at
+            // points that the run's certificate did not prove, or that is so far off the edge.
+            let far = held.iter().find(|x| x.0 == nearest).map_or(0.0, |x| x.1);
+            if (proof != RunProof::Proved
+                || far
+                    > 0.5
+                        * ops.coincidence(
+                            ops.of(side)
+                                .edge(nearest)
+                                .and_then(|e| recorded(e.accuracy())),
+                            acc,
+                        ))
                 && read.is_none()
                 && let [Some(p), Some(q)] = ends
                 && stretch_leaves(
@@ -1542,6 +1561,12 @@ fn judge(
                 )?
             {
                 return Ok(Verdict::Keep);
+            }
+            // A piece proved to leave the edge, of a pair with a face of the other side: where
+            // it stands is decided once every pair's coincidence is known (PF2911). It owes
+            // nothing yet; it owes the run's proof only where it is placed along the edge.
+            if proof == RunProof::Apart && faces.iter().any(|o| o.side != side) {
+                return Ok(Verdict::Beside(side, nearest));
             }
             let owing = match proof {
                 RunProof::Proved => None,
@@ -2045,7 +2070,8 @@ fn settle_turns(
             if !leaves {
                 return Ok(Some(Verdict::Along(side, e)));
             }
-            let inside = turned_inside(ops, of, (side, e), curve, t, far, budget, stop)?;
+            let at = if far { t.max() } else { t.min() };
+            let inside = turned_inside(ops, of, (side, e), curve, (t, at), budget, stop)?;
             if inside.is_none() {
                 ix.owe_run(side, e);
             }
@@ -2065,8 +2091,9 @@ fn settle_turns(
 }
 
 /// Whether the straight piece of `curve` over `t`, judged [`Verdict::Turns`] off `side`'s
-/// straight edge `e` with its end off the line the larger where `far`, lies on the side of `e`
-/// its face lies on (PF7494). No edge of the face crosses the piece between its ends (a
+/// straight edge `e` with its end off the line at `at`, lies on the side of `e`
+/// its face lies on (PF7494), or the arc beside a circle `e` between two crossings of it, `at`
+/// its middle (PF9413). No edge of the face crosses the piece between its ends (a
 /// crossing is a cut), so where it starts beside `e` is where all of it lies.
 ///
 /// The side is read at the end off the line, the piece's farthest from `e`: its offset from
@@ -2077,14 +2104,12 @@ fn settle_turns(
 /// side. `None` for any other face (on a cylinder a straight section never turns off a ruling;
 /// on a cone it does at the apex alone), or an offset within the accuracy. A seam has its face
 /// on both sides.
-#[expect(clippy::too_many_arguments, reason = "the stage's read-only context")]
 fn turned_inside(
     ops: Operands<'_>,
     of: &[Of<'_>],
     (side, e): (Side, EdgeId),
     curve: &Curve,
-    t: Extent1d,
-    far: bool,
+    (t, at): (Extent1d, f64),
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Option<bool>, BooleanError> {
@@ -2107,15 +2132,25 @@ fn turned_inside(
     let EdgeShape::Curve { curve: line, .. } = ed.shape() else {
         return Ok(None);
     };
-    let (Some(line), Some(off)) = (line.as_line(), edge_line(ops, side, e)) else {
+    let p = curve.point(at);
+    let beside = if let Curve::Circle(c) = line {
+        let f = c.frame();
+        let v = p - f.origin();
+        let flat = v - f.z().as_vec() * v.dot(f.z().as_vec());
+        flat.normalized().map(|out| {
+            let along = f.z().as_vec().cross(out.as_vec()) * c.sense().sign();
+            (along, flat - out.as_vec() * c.radius().mm())
+        })
+    } else {
+        line.as_line()
+            .and_then(|l| l.direction().normalized())
+            .zip(edge_line(ops, side, e))
+            .map(|(d, off)| (d.as_vec(), off(p)))
+    };
+    let Some((d, w)) = beside else {
         return Ok(None);
     };
-    let Some(d) = line.direction().normalized() else {
-        return Ok(None);
-    };
-    let run = d.as_vec() * first.sense().sign();
-    let p = curve.point(if far { t.max() } else { t.min() });
-    let w = off(p);
+    let run = d * first.sense().sign();
     let length = curve.point(t.min()).distance(curve.point(t.max()));
     let own = crate::points::own_accuracies(ops, side, ed, None, x, p, length);
     let s = face.surface();
@@ -8894,6 +8929,7 @@ fn pairs<'o>(
         (&found.points, &found.spans, &found.apart),
         proofs,
     );
+    ix.round = found.readings.cylinders();
     let res = ops.a.resolution();
     let mut out = FaceFace {
         crossings: found.touched.apart().clone(),
@@ -9146,6 +9182,8 @@ fn pairs<'o>(
             out.crescents.insert([fa, fb], (line, reach));
         }
         let over = touched.over_seams(ops, [face_a, face_b], reach);
+        // A lens that would be a film of the result is read to the reach (row PF6252).
+        let touch = ops.touch_for(found.pinch, [face_a, face_b], [pa_acc, pb_acc])?;
         // The decision site CoincideBudget (PF4645): two nets certified one surface within the
         // pin's budget of exact work under Sample; its mark is recorded on what the pair builds.
         let mut closed = ops
@@ -9156,7 +9194,7 @@ fn pairs<'o>(
                 pa_acc,
                 pb_acc,
                 touched.rims(ops, Side::A, face_a, face_b),
-                (lens, places),
+                (lens, places, touch),
                 over.beyond(),
             )?
             .settle_with(|m| out.decided.push(([fa, fb], m.site().basis())));
@@ -9198,6 +9236,7 @@ fn pairs<'o>(
                 [&ua, &ub],
                 &over,
                 reach,
+                touch,
                 closed,
                 budget,
                 stop,
@@ -12001,6 +12040,34 @@ fn sections(
             *verdict = Verdict::Keep;
         }
     }
+    // PF9413: a cap's section with the other body's wall, between the two places the cap's own rim
+    // crosses that wall, is no run along the rim where the rim passes inside the wall as deep as
+    // the zone ([`arc_inside`]): the two walls cross there, and the two arcs bound the lens's end.
+    if !welded {
+        for ((t, verdict), &ends) in judged.iter_mut().zip(&held) {
+            if let Verdict::Along(s, e) | Verdict::Turns(s, e, _) = *verdict
+                && let [Some(i), Some(j)] = ends
+                && let Some(o) = of.iter().find(|o| o.side == s.other())
+                && let Some(ed) = ops.of(s).edge(e)
+                && !bounds_a_crossing(ix, s, ed, o.face.id())
+                && let EdgeShape::Curve { interval, .. } = ed.shape()
+                && let Some([p, q]) = next_on(ix, s, ed, interval, [i, j])
+                && let Some(over) = Extent1d::new(p.min(q), p.max(q))
+                && arc_inside(ops, ed, over, ix.wall(*o))
+            {
+                // Of a rod in a bore the wall's arc runs beside the cap, not on it.
+                let side = turned_inside(ops, of, (s, e), &curve, (*t, t.mid()), budget, stop)?;
+                if side.is_none() {
+                    ix.owe_run(s, e);
+                }
+                *verdict = if side == Some(false) {
+                    Verdict::Drop
+                } else {
+                    Verdict::Keep
+                };
+            }
+        }
+    }
     // PF6397: a piece kept inside a cap, though all of it lies in the lens of the cap's own wall
     // and the other body's wall, which those two read as one touch, runs along the rim
     // ([`along_a_touch`]).
@@ -12901,6 +12968,7 @@ fn crossing_runs(
                     // surface is inside it, not on it (PF2234).
                     if inside_and_closed(ops, (side, ed), curve, over, other, reach, budget, stop)?
                         || seam_inside(ops, (side, ed), curve, over, other.face.surface(), reach)
+                        || arc_inside(ops, ed, over, ix.wall(other))
                         || net_inside_between_crossings(
                             other, curve, *interval, over, reach, budget, stop,
                         )?
@@ -14071,6 +14139,91 @@ fn seam_inside(
         let slack = reach / c.radius().mm();
         dip[0] - slack <= t.min() && t.max() <= dip[1] + slack
     })
+}
+
+/// Whether `ed` is a seam: an edge whose only two uses are of one face.
+fn is_seam(ed: Edge<'_>) -> bool {
+    let mut beside = ed.fins().map(|f| f.face);
+    matches!(
+        (beside.next(), beside.next(), beside.next()),
+        (Some(f), Some(g), None) if f == g
+    )
+}
+
+/// Whether the stretch `t` of the circle `e` dips into the cylinder `s` as deep as the zone, or not
+/// provably less, between two ends that do not: a lens that deep is the walls' crossing (row
+/// PF9413), so the stretch runs inside the wall and not on it. Two rods leaning 5e-7 that overlap by
+/// the zone cross, and the rim of the one stands 1.6e-12 deeper in the other than that
+/// ([`inside_between_crossings`]'s reading for a line, held to the zone). The two walls' own lens is
+/// held to the document's zone, whatever the faces record (row PF6232), so the rim is too.
+///
+/// `false` for any other curve or surface, and for two circles that say nothing of such a lens:
+/// - a rim that stays within the zone of the wall on its far side too, a plug's in a hole of its size,
+///   which bounds a film between the two;
+/// - a seam, an edge whose only two uses are of one face: no cap ends there, and the wall goes on
+///   past it. That leaves how a seam's dip is read as it was, and says nothing for a touch.
+///
+/// The place asked is where the arc runs nearest the wall's axis for a wall square to its plane. For
+/// one that leans it is a witness: deep there is deep, and not deep there is left to the readings
+/// before this one.
+// perf: three interval distances per small-angle window of a circle on a cylinder.
+pub(crate) fn arc_inside(ops: Operands<'_>, ed: Edge<'_>, t: Extent1d, s: &Surface) -> bool {
+    let (
+        EdgeShape::Curve {
+            curve: e @ Curve::Circle(a),
+            ..
+        },
+        Surface::Cylinder(k),
+    ) = (ed.shape(), s)
+    else {
+        return false;
+    };
+    if is_seam(ed) {
+        return false;
+    }
+    let (c, z, r) = (k.frame().origin(), k.frame().z().as_vec(), k.radius().mm());
+    let (o, f) = (a.frame().origin(), a.frame());
+    // The arc's place nearest the wall's axis.
+    let w = c - o;
+    let to = w - z * (w.dot(z) / z.dot(z));
+    let near = fmath::atan2(
+        to.dot(f.y().as_vec()) * a.sense().sign(),
+        to.dot(f.x().as_vec()),
+    );
+    let near = t.min() + (near - t.min()).rem_euclid(TAU);
+    // A copy of the pair stands as deep only to its places' own rounding (rows PF6252, PF7777), half
+    // the zone at most, as the two walls' lens is read.
+    let zone = ops.a.resolution().zone();
+    let from = ops.deep_from(zone).max(0.5 * zone.mm());
+    let depth = |u: f64| depth_in_cylinder(e.point(u), c, z, r).hi;
+    let deep = |u: f64| depth(u) >= from;
+    let film = depth(near + PI) >= -zone.mm();
+    near < t.max() && !film && deep(near) && !deep(t.min()) && !deep(t.max())
+}
+
+/// Whether the line `e` goes as deep into the cylinder `k` as the zone, or not provably less, where
+/// it was read to touch it once (`hits`): [`arc_inside`]'s limit for a line, and as there no seam.
+// perf: one interval distance per tangent hit of a line edge on a cylinder beside a face that is no plane.
+pub(crate) fn line_inside(
+    ops: Operands<'_>,
+    ed: Edge<'_>,
+    e: &Curve,
+    hits: &[scx_surface::CurveSurfaceHit],
+    k: &scx_surface::Cylinder,
+) -> bool {
+    let (c, z, r) = (k.frame().origin(), k.frame().z().as_vec(), k.radius().mm());
+    let zone = ops.a.resolution().zone();
+    let from = ops.deep_from(zone).max(0.5 * zone.mm());
+    matches!(e, Curve::Line(_))
+        && !is_seam(ed)
+        && hits.iter().all(|h| match h {
+            scx_surface::CurveSurfaceHit::Point {
+                t,
+                contact: scx_surface::Contact::Tangent,
+                ..
+            } => depth_in_cylinder(e.point(*t), c, z, r).hi >= from,
+            _ => true,
+        })
 }
 
 /// PF3434: [`inside_between_crossings`] for a line edge `e` (over `interval`) against a
@@ -16827,7 +16980,20 @@ fn edge_end(
                     // the screw wall). The point is on each within its coincidence, a
                     // certified foot, as stage 3 merges an edge-edge contact; one on a curved
                     // NURBS edge owes `NurbsEdgeFoot`, as `E`'s does.
-                    let (rim, by, owed) = rim_edges(ops, ix, other, p, acc, budget, stop)?;
+                    // An end that stands off this face by construction is on it at its foot, so the
+                    // face's edges are read from there (PF10945: a crevice's line, the
+                    // resolution off the wall, ending over that wall's bottom edge).
+                    let (q, off) = if stand > 0.0 {
+                        (other.face.surface().point(at.uv), at.distance)
+                    } else {
+                        (p, 0.0)
+                    };
+                    let (rim, by, owed) = rim_edges(ops, ix, other, q, acc, budget, stop)?;
+                    let by = if off > 0.0 {
+                        scx_num::interval::round_up(by + off)
+                    } else {
+                        by
+                    };
                     let mut feet = ix.feet.lock().unwrap_or_else(PoisonError::into_inner);
                     feet.extend(owed.into_iter().map(|oe| (other.side, oe)));
                     drop(feet);
@@ -17159,7 +17325,7 @@ fn gap_on_edge(
                     let far = size(curve.point(open))
                         .max(size(curve.point(at)))
                         .max(size(rim.frame().origin()) + rim.radius().mm());
-                    let reach = coincidence_reach_3d(
+                    let reach = one_place_reach_3d(
                         ops.a.resolution(),
                         recorded(ed.accuracy()).unwrap_or(Accuracy::ZERO),
                         acc.unwrap_or(Accuracy::ZERO),
@@ -17230,7 +17396,7 @@ fn gap_on_edge(
                     .and_then(|g| conic_off_line(frame, sx, sy, g, a, b))
                     .map_or(ends + sagitta, |arc| arc.max(ends).min(ends + sagitta));
                 let size = big(a).max(big(b)).max(big(p)).max(big(q));
-                far <= coincidence_reach_3d(
+                far <= one_place_reach_3d(
                     ops.a.resolution(),
                     recorded(ed.accuracy()).unwrap_or(Accuracy::ZERO),
                     acc.unwrap_or(Accuracy::ZERO),
@@ -17279,7 +17445,7 @@ fn tube_on_edge(
                 .max(segment_point_distance(a, b, q).0)
                 + rho;
             let size = big(a).max(big(b)).max(big(p)).max(big(q));
-            far <= coincidence_reach_3d(
+            far <= one_place_reach_3d(
                 ops.a.resolution(),
                 recorded(ed.accuracy()).unwrap_or(Accuracy::ZERO),
                 acc.unwrap_or(Accuracy::ZERO),
@@ -19008,6 +19174,7 @@ mod place_tests {
             edges: [BTreeMap::new(), BTreeMap::new()],
             vertices: [BTreeMap::new(), BTreeMap::new()],
             mouths: BTreeMap::new(),
+            round: BTreeMap::new(),
             bounds: [
                 (BTreeMap::new(), BTreeMap::new()),
                 (BTreeMap::new(), BTreeMap::new()),

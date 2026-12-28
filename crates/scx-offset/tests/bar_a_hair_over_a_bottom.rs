@@ -122,8 +122,9 @@ fn a_bar_a_hair_over_a_flush_bottom_joins_at_every_height() {
         ] {
             let bar = p.slab([-2.0, 20.0, up], [32.0, 20.0, 14.0]);
             let bar = p.blended(&bar, [14.0, 20.0, up], cut.clone(), Section::Chord);
-            // within the resolution the two bottoms are one, on either plane
-            let film = if up <= 1e-5 { 4800.0 * up } else { 0.0 };
+            // nearer than the resolution the two bottoms are one, on either plane; exactly at it they
+            // are two (row PF10945)
+            let film = if up < 1e-5 { 4800.0 * up } else { 0.0 };
             for (order, a, b) in [("block first", &part, &bar), ("bar first", &bar, &part)] {
                 let what = format!("{name}, {up:e} up, {order}");
                 let made = match boolean(a, b, BooleanOp::Union, &mut PlainCx::new().cx(&doc)) {
@@ -145,7 +146,7 @@ fn a_bar_a_hair_over_a_flush_bottom_joins_at_every_height() {
                 .value;
                 let off = got - joined(up);
                 let faces = made.faces().len();
-                let want = if (9e-6..=1e-5).contains(&up) { 14 } else { 13 };
+                let want = if (9e-6..1e-5).contains(&up) { 14 } else { 13 };
                 let counted = name != "home" || faces == want;
                 if !found.is_clean()
                     || found.class != Class::Solid

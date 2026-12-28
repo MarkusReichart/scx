@@ -157,10 +157,11 @@ fn a_cylinder_sunk_the_coincidence_into_a_block_touches_it() {
     assert!(!owes_run_along(&u), "{:?}", sampled_warnings(&u));
 }
 
-/// A ball of radius 10 cut at `z = -6` (its rim of radius 8) less a bore of radius `7.99999`
-/// from the cut to `z = 0`: the bore's rim stands `1e-5 + 6.6e-17` inside the ball's, within
-/// the reach. One solid of the closed-form volume, three faces (the sphere, the bore's wall and
-/// its ceiling: no annulus between the rims), and no edge read along the rim on samples.
+/// A ball of radius 10 cut at `z = -6` (its rim of radius 8) less a bore from the cut to `z = 0`. Of radius
+/// `7.99999`, its rim stands the resolution inside the ball's: the annulus between the rims is a face
+/// (PF10945, D190), four in all. A hair wider, it stands within the reach: three faces (the sphere, the
+/// bore's wall and its ceiling). One solid of the closed-form volume, and no edge read along the rim on
+/// samples.
 #[test]
 fn a_bore_the_coincidence_inside_a_cut_balls_rim_runs_round_it() {
     let doc = Document::default();
@@ -173,24 +174,25 @@ fn a_bore_the_coincidence_inside_a_cut_balls_rim_runs_round_it() {
     )
     .unwrap()
     .body;
-    let r = 7.99999;
-    let bore = cylinder(
-        &frame([0.0, 0.0, -6.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
-        Length::from_mm(r),
-        Length::from_mm(6.0),
-        &doc,
-    )
-    .unwrap()
-    .body;
-    let cut = run(&ball, &bore, BooleanOp::Subtract);
-    let pi = core::f64::consts::PI;
-    // the ball, less the cap of height 4 below the cut, less the bore
-    let want = 4000.0 * pi / 3.0 - pi * 16.0 * 26.0 / 3.0 - pi * r * r * 6.0;
-    let v = volume(&cut);
-    assert_eq!(solids(&cut), 1);
-    assert!((v - want).abs() <= 1e-9 * want, "volume {v}, want {want}");
-    assert_eq!(cut.faces().len(), 3);
-    assert!(!owes_run_along(&cut), "{:?}", sampled_warnings(&cut));
+    for (r, faces) in [(7.99999, 4), (7.999_990_1, 3)] {
+        let bore = cylinder(
+            &frame([0.0, 0.0, -6.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            Length::from_mm(r),
+            Length::from_mm(6.0),
+            &doc,
+        )
+        .unwrap()
+        .body;
+        let cut = run(&ball, &bore, BooleanOp::Subtract);
+        let pi = core::f64::consts::PI;
+        // the ball, less the cap of height 4 below the cut, less the bore
+        let want = 4000.0 * pi / 3.0 - pi * 16.0 * 26.0 / 3.0 - pi * r * r * 6.0;
+        let v = volume(&cut);
+        assert_eq!(solids(&cut), 1);
+        assert!((v - want).abs() <= 1e-9 * want, "volume {v}, want {want}");
+        assert_eq!(cut.faces().len(), faces, "radius {r}");
+        assert!(!owes_run_along(&cut), "{:?}", sampled_warnings(&cut));
+    }
 }
 
 /// One tube of WR-580: radius 16, `length` along its axis from `base`, the axis Z turned

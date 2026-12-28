@@ -167,7 +167,7 @@ fn full(b: &Brep, proofs: Proofs) -> Findings {
 enum Thin {
     /// Two of its faces, or two edges of one, are read as one place: a definite finding.
     Found,
-    /// Not finished: it has an edge that short, which is refused up to the resolution itself.
+    /// Not finished: it has an edge that short, which is refused under the resolution.
     Refused,
     /// Clean at any thickness: its two walls come near along a line only.
     Clean,
@@ -200,7 +200,10 @@ fn a_place_is_a_fault_only_under_the_resolution() {
                 {
                     let t = k * ZONE + n * far * f64::EPSILON * 0.5;
                     let Some(b) = stamped(make(s, t, &at)) else {
-                        if !(thin(name) == Thin::Refused && k <= 1.0) {
+                        // At the origin a slab's thickness is its own largest number, which these last
+                        // places of its sides are no rounding of: it is under the resolution.
+                        let under = k < 1.0 || (n < 0.0 && at.at == [0.0; 3]);
+                        if !(thin(name) == Thin::Refused && under) {
                             bad.push(format!("{name} {s} {at:?} {k} {n}: refused"));
                         }
                         continue;

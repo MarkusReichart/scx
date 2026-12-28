@@ -1471,6 +1471,14 @@ impl Draft {
         // What the draft did to the shape at each contact before this map, read before it is written.
         let edits = self.contact_edits(zone.mm());
 
+        // How large the numbers were that the images are made of, and which edges were too short with them.
+        let [x, y, z] = crate::check::farthest_vertex(&self.t);
+        let shift = a.apply(Point3::ORIGIN).to_vec();
+        let size = [x, y, z, shift.x, shift.y, shift.z]
+            .into_iter()
+            .fold(0.0, |m: f64, c| m.max(c.abs()));
+        let before = self.short_before(doc.resolution());
+
         // Write them, through the writes that log each record and reset its cells.
         for (id, point, accuracy) in vertices {
             if let Some(v) = self.vertex_mut(id) {
@@ -1494,6 +1502,7 @@ impl Draft {
             self.put_face(id, record);
         }
         self.move_left_out(a, removed, &bounds, &edits, patch);
+        self.record_rounding_of_map(&before, size, doc.resolution());
         Ok(())
     }
 

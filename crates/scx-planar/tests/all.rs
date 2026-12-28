@@ -77,4 +77,5 @@ mod spline;
 mod surely_one_curve;
 mod tangent_touch;
 mod tp_src_e;
+mod wall_of_the_resolution;
 mod wire3d;

@@ -108,10 +108,10 @@ fn half_torus(seam: f64, doc: Document) -> Brep {
 
 /// The pin's #18274: a boss of radius 0.07 and height 0.14 joined under the half torus's flat
 /// face, its axis at x = 2.33 + `d`, so its top circle passes the rim (radius 2.4) by `d`.
-/// Up to the contact tolerance (1e-5, at it too) the circles touch at one point; past it
-/// (1.5e-5, 2e-5) they cross. Either way the join is one solid of the two volumes added,
-/// pi^2 1.8 0.6^2 + pi 0.07^2 0.14 (within 1e-8, the pin's bound). Up to the tolerance: the
-/// torus, its flat face and the boss's side and bottom, four faces (the pin's count). Past it
+/// Under the contact tolerance (1e-5) the circles touch at one point; from it on (PF10945)
+/// they cross. Either way the join is one solid of the two volumes added,
+/// pi^2 1.8 0.6^2 + pi 0.07^2 0.14 (within 1e-8, the pin's bound). Under the tolerance: the
+/// torus, its flat face and the boss's side and bottom, four faces (the pin's count). From it on
 /// the boss's top past the rim is a face of its own, the exact sliver (as `boss_over_edge`,
 /// PF612), where the pin keeps four.
 #[test]
@@ -119,7 +119,9 @@ fn a_boss_overhanging_a_half_torus_flat_face_by_a_tolerance_joins() {
     let doc = Document::default();
     let half = half_torus(0.0, doc);
     let want = PI * PI * 1.8 * 0.36 + PI * 0.07 * 0.07 * 0.14;
-    for d in [1e-7, 1e-6, 3e-6, 5e-6, 7e-6, 9e-6, 1e-5, 1.5e-5, 2e-5] {
+    for d in [
+        1e-7, 1e-6, 3e-6, 5e-6, 7e-6, 9e-6, 9.99e-6, 1e-5, 1.5e-5, 2e-5,
+    ] {
         let boss = rod([2.33 + d, 0.0, -0.14], 0.07, 0.14, doc);
         let joined = op(&half, &boss, BooleanOp::Union, doc);
         // At 1.5e-5 the rim's seam vertex (+X) lies inside the overhang and splits the rim
@@ -128,7 +130,7 @@ fn a_boss_overhanging_a_half_torus_flat_face_by_a_tolerance_joins() {
         // which the full check reads at the wider reach, 1e-5 (PF2816; at the reaches
         // summed, 2e-5, it found the arc along the chain, PF2767).
         one_clean_solid(&joined, want, 1e-8, &format!("d {d:e}"));
-        let faces = if d <= 1e-5 { 4 } else { 5 };
+        let faces = if d < 1e-5 { 4 } else { 5 };
         assert_eq!(joined.faces().count(), faces, "d {d:e}");
     }
 }

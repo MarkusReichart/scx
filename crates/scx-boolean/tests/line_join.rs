@@ -125,14 +125,14 @@ fn exact(g: f64) -> f64 {
     6000.0 + core::f64::consts::PI * R * R * H - segment * H
 }
 
-/// Overlaps up to the resolution (inside the coincidence, a line touch by the 12-12 depth
-/// ruling), exact touches and gaps under it, the cylinder free beside the face: the line is
+/// Overlaps under the resolution (a line touch by the 12-12 depth ruling; from the resolution on
+/// the two cross, row PF6252, `zone_depth.rs`), exact touches and gaps under it, the cylinder free beside the face: the line is
 /// the sole link between the two, so two solids sharing its edge of four fins (D5, PF3404),
 /// nothing removed, the summed volume within the shared lens, in both orders.
 #[test]
 fn a_free_cylinder_within_the_resolution_of_a_face_shares_its_line() {
     let doc = Document::default();
-    for g in [-1e-5, -5e-6, -1e-6, -1e-9, 0.0, 1e-9, 1e-6, 5e-6, 9e-6] {
+    for g in [-9.99e-6, -5e-6, -1e-6, -1e-9, 0.0, 1e-9, 1e-6, 5e-6, 9e-6] {
         let (a, b) = cylplane(g, doc);
         for (x, y, order) in [(&a, &b, "a b"), (&b, &a, "b a")] {
             let what = format!("g {g:e} {order}");
@@ -247,7 +247,8 @@ fn cylplane_r(r: f64, x: f64, h: f64, doc: Document) -> (Brep, Brep) {
 /// mouth's half-width `sqrt(2 r (res - g))`, the line is the sole link between the two, so
 /// the four-fin edge of two solids stays (valid under `Contacts::Radial`; PF3404, where
 /// PF2957 closed the crevice wherever the mouth was wider than the coincidence and the zone
-/// together). At radii 0.1 to 100, and radius 100 at an exact touch.
+/// together). At radii 0.1 to 100, and radius 100 at an exact touch. A gap one step under the
+/// resolution is the resolution, to rounding: the two stay apart (PF10945).
 #[test]
 fn a_free_cylinder_a_hair_under_the_resolution_off_a_face_keeps_its_line() {
     let doc = Document::default();
@@ -271,7 +272,12 @@ fn a_free_cylinder_a_hair_under_the_resolution_off_a_face_keeps_its_line() {
             let want = 12000.0 + pi * r * r * 10.0 - segment * 10.0;
             for (p, q, order) in [(&a, &b, "a b"), (&b, &a, "b a")] {
                 let what = format!("r {r} {label} {order}");
-                assert_at_line(&union(p, q), want, 0.0, &what);
+                let body = union(p, q);
+                if label.starts_with("one step") {
+                    assert_apart(&body, want, &what);
+                } else {
+                    assert_at_line(&body, want, 0.0, &what);
+                }
             }
         }
     }
@@ -363,7 +369,8 @@ fn two_free_cylinders_side_by_side_within_the_resolution_share_their_line() {
 /// half-width `sqrt(2 k (res - g))`, the line is the sole link between the two, so the
 /// four-fin edge of two solids stays (valid under `Contacts::Radial`; PF3356, where
 /// line-join-3 to 13 closed the crevice wherever the mouth was wider than the coincidence
-/// and the zone together). Radius 100 pairs also at an exact touch.
+/// and the zone together). Radius 100 pairs also at an exact touch. A gap one step under the
+/// resolution is the resolution, to rounding: the two stay apart (PF10945).
 #[test]
 fn two_free_cylinders_a_hair_under_the_resolution_apart_keep_their_line() {
     let doc = Document::default();
@@ -395,7 +402,12 @@ fn two_free_cylinders_a_hair_under_the_resolution_apart_keep_their_line() {
             let want = pi * (r1 * r1 * 10.0 + r2 * r2 * 20.0) - shared_area(r1, r2, d) * 10.0;
             for (x, y, order) in [(&a, &b, "a b"), (&b, &a, "b a")] {
                 let what = format!("r {r1}:{r2} {label} {order}");
-                assert_at_line(&union(x, y), want, 0.0, &what);
+                let body = union(x, y);
+                if label.starts_with("one step") {
+                    assert_apart(&body, want, &what);
+                } else {
+                    assert_at_line(&body, want, 0.0, &what);
+                }
             }
         }
     }
@@ -430,6 +442,20 @@ fn assert_at_line(body: &Brep, sum: f64, lens: f64, what: &str) {
     assert!(
         (got - sum).abs() <= lens + 1e-9 * sum,
         "{what}: volume {got} against {sum}, lens {lens}"
+    );
+}
+
+/// Checks a union `body` of two solids the resolution apart, to its rounding: they stay two, whole, with
+/// no edge in common and nothing removed (PF10945, D190: only what is thinner than the resolution goes).
+fn assert_apart(body: &Brep, sum: f64, what: &str) {
+    assert_eq!(body.regions().filter(|r| r.is_solid()).count(), 2, "{what}");
+    assert!(body.edges().all(|e| e.fins().len() == 2), "{what}");
+    contract(body, Contacts::Refused).unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert_neck(body, 0.0, what);
+    let got = volume(body);
+    assert!(
+        (got - sum).abs() <= 1e-9 * sum,
+        "{what}: volume {got} against {sum}"
     );
 }
 
@@ -616,13 +642,13 @@ fn acid_4_s_pair_as_nets_touches_under_the_zone_and_crosses_from_it() {
 
 /// The controls about the zone for acid-4's pair (PF6232): an overlap a hair under the zone
 /// (`0.999` of it), half of it and an exact touch read as one touch (two solids sharing its
-/// line's edge of four fins, D5), as a gap of the zone does; one and a half zones cross. Also
-/// far from the origin.
+/// line's edge of four fins, D5), as a gap a hair under it does; a gap of the zone itself stays (PF10945),
+/// and one and a half zones cross. Also far from the origin.
 #[test]
 fn acid_4_s_overlaps_about_the_resolution_touch_under_it_and_cross_past_it() {
     let doc = Document::default();
     for t in [[0.0; 3], [1000.0, -777.0, 333.0]] {
-        for depth in [0.999e-5, 0.5e-5, 0.0, -1e-5, 1.5e-5] {
+        for depth in [0.999e-5, 0.5e-5, 0.0, -0.999e-5, -1e-5, 1.5e-5] {
             let (xa, xb) = (26.0 + t[0], 36.0 - depth + t[0]);
             let at = |x: f64| {
                 made::cylinder(
@@ -648,6 +674,8 @@ fn acid_4_s_overlaps_about_the_resolution_touch_under_it_and_cross_past_it() {
                 if depth > 1e-5 {
                     let q = ((5.0 - 0.5 * d) * (5.0 + 0.5 * d)).sqrt();
                     assert_crossed(&body, sum - lens, lens, q, &what);
+                } else if depth == -1e-5 {
+                    assert_apart(&body, sum, &what);
                 } else {
                     assert_at_line(&body, sum, lens, &what);
                 }
@@ -2001,37 +2029,45 @@ impl Placed {
     }
 }
 
-/// The cylinder beside the block's face at gaps of the resolution either way, and two
-/// cylinders side by side the resolution apart, offset along their axes, turned and moved far
+/// The cylinder beside the block's face, off it or into it by a hair less than the resolution (from
+/// the resolution on it stands apart, PF10945, or crosses, row PF6252), and two
+/// cylinders side by side as far apart, offset along their axes, turned and moved far
 /// off as in the axis frame: two solids sharing the line's edge of four fins (D5), in both
-/// orders. Far off the contact line stands the resolution plus the copy's rounding (1.6e-11)
-/// off the face that keeps it as a slit, past the writer's reach; it records that certified
-/// distance and is fitted, as a loops writer records any edge it finds off a face within
-/// the coincidence (PF606). Main refused all six `Unsupported(NonManifold)` far off.
+/// orders. At a gap of the resolution itself the two stay apart. Main refused all six
+/// `Unsupported(NonManifold)` far off.
 #[test]
-fn line_contacts_the_resolution_off_share_their_line_far_off() {
+fn line_contacts_under_the_resolution_share_their_line_far_off() {
     for place in [Placed::AXES, Placed::far()] {
-        for g in [-1e-5, 1e-5] {
+        for g in [-9.99e-6, 9.99e-6, 1e-5] {
             let block = place.block([-10.0, -10.0, -10.0], [10.0, 20.0, 30.0]);
             let c = place.cylinder([5.0 + g, 0.0, 0.0], R, H);
             for (x, y, order) in [(&block, &c, "a b"), (&c, &block, "b a")] {
                 let what = format!("{:?} face g {g:e} {order}", place.o);
                 let body = union(x, y);
+                if g == 1e-5 {
+                    assert_apart(&body, exact(0.0), &what);
+                    continue;
+                }
                 assert_at_line(&body, exact(0.0), exact(0.0) - exact(g), &what);
                 assert_line_near(&body, &what);
             }
         }
-        let g = 1e-5;
-        let (a, b) = (
-            place.cylinder([0.0, 0.0, 0.0], R, H),
-            place.cylinder([2.0 * R + g, 0.0, 5.0], R, H),
-        );
-        let sum = 2.0 * core::f64::consts::PI * R * R * H;
-        for (x, y, order) in [(&a, &b, "a b"), (&b, &a, "b a")] {
-            let what = format!("{:?} side by side {order}", place.o);
-            let body = union(x, y);
-            assert_at_line(&body, sum, 0.0, &what);
-            assert_line_near(&body, &what);
+        for g in [9.99e-6, 1e-5] {
+            let (a, b) = (
+                place.cylinder([0.0, 0.0, 0.0], R, H),
+                place.cylinder([2.0 * R + g, 0.0, 5.0], R, H),
+            );
+            let sum = 2.0 * core::f64::consts::PI * R * R * H;
+            for (x, y, order) in [(&a, &b, "a b"), (&b, &a, "b a")] {
+                let what = format!("{:?} side by side g {g:e} {order}", place.o);
+                let body = union(x, y);
+                if g == 1e-5 {
+                    assert_apart(&body, sum, &what);
+                    continue;
+                }
+                assert_at_line(&body, sum, 0.0, &what);
+                assert_line_near(&body, &what);
+            }
         }
     }
 }

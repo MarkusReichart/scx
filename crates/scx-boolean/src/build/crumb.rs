@@ -129,11 +129,23 @@ fn short_edges(
         Some(a != b && p.distance(q) <= 3.0 * own + off)
     };
     let mut out = BTreeSet::new();
+    let mut at = None;
     for e in draft.edges() {
         stop.check()?;
         if near(&e) == Some(true) {
             budget.charge(1)?;
-            if draft.edge_short(e.id(), &doc).is_some() {
+            // No rounding makes the bar longer than at the origin: an edge past it there is long enough.
+            // perf: so the pass over the vertices is for a body with an edge about the resolution long.
+            if draft.edge_short(e.id(), &doc, [0.0; 3]).is_none() {
+                continue;
+            }
+            let at = if let Some(at) = at {
+                at
+            } else {
+                budget.charge(draft.vertices().count() as u64)?;
+                *at.insert(draft.farthest_vertex())
+            };
+            if draft.edge_short(e.id(), &doc, at).is_some() {
                 out.insert(e.id());
             }
         }

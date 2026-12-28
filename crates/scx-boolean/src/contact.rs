@@ -4972,6 +4972,35 @@ fn on_face(
             })
             .collect();
     }
+    // PF9413: a rim's dip into a wall as deep as the zone is the walls' lens, which
+    // crosses the wall twice (`arc_inside`); read at the reach, which holds the rounding of copies
+    // too, a copy far off gives it as one touch. Its crossings are read at half of the zone.
+    // perf: a second closed-form read per circle with one touch on a cylinder.
+    if let (Curve::Circle(_), Surface::Cylinder(_)) = (curve, &*surface)
+        && let &[
+            CurveSurfaceHit::Point {
+                t,
+                contact: HitContact::Tangent,
+                ..
+            },
+        ] = &hits[..]
+        && let Some(half) = Resolution::new(Length::from_mm(0.5 * zone))
+    {
+        let twice =
+            scx_surface::intersect_curve(curve, interval, &surface, &over, half, budget, stop)
+                .map_err(on_surface)?;
+        if let &[
+            CurveSurfaceHit::Point { t: p, .. },
+            CurveSurfaceHit::Point { t: q, .. },
+        ] = &twice[..]
+            && p < t
+            && t < q
+            && let Some(between) = Extent1d::new(p, q)
+            && crate::faceface::arc_inside(ops, ed, between, &surface)
+        {
+            hits = twice;
+        }
+    }
     // PF2882: an end of the edge at a sphere's pole apart from the face (its sphere crosses
     // the face beyond the reach, `pole_apart`) stands for no crossing: the run's root is the
     // crossing, and the end is no hit (a ball's seam from a pole in the band of a shallow
@@ -5270,10 +5299,10 @@ fn on_face(
     // perf: one closed-form root pair per tangent hit of a line on a sphere; for a cylinder,
     // the root pair, and once per edge-face pair with a tangent hit, the pair accuracy and one
     // plane section per plane face of the edge.
-    let line_touches = matches!(
-        (curve, fc.surface()),
-        (Curve::Line(_), Surface::Cylinder(_))
-    ) && hits.iter().any(|h| {
+    // PF6252: the same for a circle edge about a cylinder and a plane face, both as deep as the
+    // zone (a boss over a block's side: the side's section with the boss is its two lines, and the
+    // boss's rim must meet the side where they end).
+    let touched_once = hits.iter().any(|h| {
         matches!(
             h,
             CurveSurfaceHit::Point {
@@ -5282,21 +5311,43 @@ fn on_face(
             }
         )
     });
-    let planes_cross = if let Surface::Cylinder(k) = fc.surface()
-        && line_touches
-    {
+    let round_and_flat = matches!(
+        (curve, fc.surface()),
+        (Curve::Line(_), Surface::Cylinder(_)) | (Curve::Circle(_), Surface::Plane(_))
+    );
+    // The least depth a rim's own dip counts from: the pair's tolerance less the rounding of copies.
+    let mut least = f64::INFINITY;
+    let faces_cross = touched_once && round_and_flat && {
         let mut all = true;
         for fin in ed.fins() {
             let Some(g) = ops.of(side).face(fin.face) else {
                 all = false;
                 break;
             };
-            let (Surface::Plane(p), Some(pe)) = (g.surface(), g.uv_box()) else {
+            let Some(ge) = g.uv_box() else {
                 all = false;
                 break;
             };
-            // The pair's reach, as stage 4 reads the pair ([`pair_accuracy`]); a plane face
-            // stage 2 has not reached is read at its own accuracy.
+            let (k, ke, p, pe) = match (fc.surface(), g.surface()) {
+                (Surface::Cylinder(k), Surface::Plane(p)) => (k, &uv_box, p, &ge),
+                (Surface::Plane(p), Surface::Cylinder(k)) => (k, &ge, p, &uv_box),
+                // The rim's own plane: it crosses the face wherever the rim does.
+                (Surface::Plane(_), Surface::Plane(_)) => continue,
+                // The line lies on this face too, so the face goes as deep into the cylinder as the
+                // line itself does (PF9413: a drill that comes through a bent plate's flange by the
+                // zone, where the flange's edge is the bend's).
+                (Surface::Cylinder(k), _)
+                    if crate::faceface::line_inside(ops, ed, curve, &hits, k) =>
+                {
+                    continue;
+                }
+                _ => {
+                    all = false;
+                    break;
+                }
+            };
+            // The pair's reach, as stage 4 reads the pair ([`pair_accuracy`]); a face stage 2 has
+            // not reached is read at its own accuracy.
             let [pa, pb] = match touched.parts(side, fin.face) {
                 Some(pg) => {
                     let faces = match side {
@@ -5311,15 +5362,24 @@ fn on_face(
                 },
             };
             let tol = Length::from_mm(ops.coincidence(pa, pb));
-            if !scx_ssi::analytic::plane_crosses_cylinder(k, &uv_box, p, &pe, tol) {
+            let pair = match side {
+                Side::A => [g, fc],
+                Side::B => [fc, g],
+            };
+            let touch = ops.touch_for(given.pinch, pair, [pa, pb])?;
+            least = least.min(ops.deep_from(touch));
+            if !scx_ssi::analytic::plane_crosses_cylinder(k, ke, p, pe, tol, touch) {
                 all = false;
                 break;
             }
         }
         all
-    } else {
-        false
     };
+    let line_touches = touched_once
+        && matches!(
+            (curve, fc.surface()),
+            (Curve::Line(_), Surface::Cylinder(_))
+        );
     // PF10947: a cylinder's own seam over the neck of its section with a nearly equal cylinder. The
     // branches pass farther apart there than the reach, so the seam is cut where each crosses it.
     // Read as one touch it ran on uncut through the piece the other body takes away.
@@ -5343,14 +5403,19 @@ fn on_face(
                 )
             })
     };
-    let cylinder_crossings = |t: f64| -> Option<[f64; 2]> {
-        let (Curve::Line(l), Surface::Cylinder(k)) = (curve, fc.surface()) else {
-            return None;
-        };
-        if !planes_cross && !seam_crossed(t) {
+    let dip_crossings = |t: f64| -> Option<[f64; 2]> {
+        if !faces_cross && !seam_crossed(t) {
             return None;
         }
-        crate::faceface::proved_cylinder_crossings(l, *interval, k, t, reach)
+        match (curve, fc.surface()) {
+            (Curve::Line(l), Surface::Cylinder(k)) => {
+                crate::faceface::proved_cylinder_crossings(l, *interval, k, t, reach)
+            }
+            (Curve::Circle(c), Surface::Plane(p)) => {
+                crate::rim_crossings::on_plane(c, *interval, p, t, (least, reach))
+            }
+            _ => None,
+        }
     };
     // PF3434: the same for a line on a NURBS face (not read as an analytic kind): the two
     // crossings either side of the tangent hit, each proved by the curve-net solve
@@ -5533,7 +5598,7 @@ fn on_face(
                 ..
             } if let Some(ts) =
                 crate::faceface::proved_crossings(curve, *interval, fc.surface(), t, reach)
-                    .or_else(|| cylinder_crossings(t)) =>
+                    .or_else(|| dip_crossings(t)) =>
             {
                 ts.into_iter()
                     .filter_map(|t| {
@@ -5541,6 +5606,7 @@ fn on_face(
                         let uv = match fc.surface() {
                             Surface::Sphere(k) => k.invert(point, Some(&over)).foot().at,
                             Surface::Cylinder(k) => k.invert(point, Some(&over)).foot().at,
+                            Surface::Plane(p) => p.invert(point, Some(&over)).foot().at,
                             _ => return None,
                         };
                         Some(CurveSurfaceHit::Point {

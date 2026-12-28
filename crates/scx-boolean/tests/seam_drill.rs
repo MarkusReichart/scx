@@ -237,11 +237,11 @@ fn a_drill_crossing_a_torus_meridian_by_under_three_zones_is_at_the_closed_form(
     }
 }
 
-/// PF3550: at `d` one zone inside either torus seam, the seam's pieces between the wall's two
-/// crossings stand off the wall by at most `|d|`, the zone plus the rounding of `0.49999`
-/// (`1.000000000001e-5`). The loops writer recorded each as the upper end of a bracket a 64th
+/// PF3550: at `d` a thousandth under the zone inside either torus seam (at the zone itself the wall
+/// crosses the seam, PF10945), the seam's pieces between the wall's two
+/// crossings stand off the wall by at most `|d|`. The loops writer recorded each as the upper end of a bracket a 64th
 /// of the zone wide, `Measured` 1.0039e-5. Each is now the gap to the search's own resolution
-/// (under `1e-5 + 1e-10`), certified on the seam's faces and the wall
+/// (under `|d| + 1e-10`), certified on the seam's faces and the wall
 /// (`Claim::CurveOnSurfaces`), and no edge of the body is recorded `Measured`.
 #[test]
 fn a_torus_seam_piece_across_a_drills_dip_records_its_gap_to_the_search_resolution() {
@@ -252,7 +252,7 @@ fn a_torus_seam_piece_across_a_drills_dip_records_its_gap_to_the_search_resoluti
         .unwrap()
         .body;
     for s in [1.0, -1.0] {
-        let off = s * (RD - 1e-5);
+        let off = s * (RD - 0.999 * zone);
         for (seam, yc, zc) in [("meridian", off, 0.6), ("equator", 1.2, off)] {
             let what = format!("torus {seam} side {s}");
             let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
@@ -273,7 +273,7 @@ fn a_torus_seam_piece_across_a_drills_dip_records_its_gap_to_the_search_resoluti
                 if acc < 0.5 * zone {
                     continue;
                 }
-                assert!(acc < zone + 1e-10, "{what}: {:?} {acc:e}", e.id());
+                assert!(acc < 0.999 * zone + 1e-10, "{what}: {:?} {acc:e}", e.id());
                 let Basis::Certified(c) = r.basis else {
                     panic!("{what}: {:?} {r:?}", e.id());
                 };

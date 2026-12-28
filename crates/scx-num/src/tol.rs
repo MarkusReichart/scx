@@ -340,6 +340,24 @@ pub fn least_apart_along(res: Resolution, n: Vec3, at: [f64; 3]) -> Option<Lengt
     (off < zone / 16.0).then(|| Length::from_mm(zone - off))
 }
 
+/// The largest distance at which an operation takes two places on objects of accuracies `a` and `b` for
+/// one: under the resolution by the rounding of copies at `size`, so what stands exactly the resolution
+/// apart is two places, however it is rounded, and only what is thinner is one (Brett's D190, 12-28). One
+/// rounding off, where a check's bar takes two ([`least_apart_along`]): what an operation keeps is no
+/// finding of a check. An object that states an accuracy past that is held to what it states, and so is
+/// every place so far out that the rounding hides the limit, as there ([`coincidence_reach_3d`]).
+#[must_use]
+pub fn one_place_reach_3d(res: Resolution, a: Accuracy, b: Accuracy, size: f64) -> Length {
+    let zone = res.zone().mm();
+    let off = rounding_of_copies(size).mm();
+    let under = zone - off;
+    if 2.0 * off <= zone / 16.0 && a.length().mm().max(b.length().mm()) < under {
+        Length::from_mm(under)
+    } else {
+        coincidence_reach_3d(res, a, b, size)
+    }
+}
+
 /// The largest distance at which two places held to tolerance `zone` are one place: that
 /// tolerance and the rounding of the copies past it, `size` the largest coordinate of either
 /// place. Not upstream. For a site where the body's own tolerances decide, so the contact

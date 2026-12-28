@@ -294,7 +294,7 @@ fn a_ball_about_z_less_a_strip_one_zone_wide_each_side_is_two_caps() {
 
 /// The strips whose walls are more than the reach apart with the poles between them, nearer
 /// one wall than the zone and farther than half of it from both (limits in zones).
-const NEARER: [(f64, f64); 4] = [(-0.99, 0.99), (-0.99, 1.0), (-1.0, 0.99), (-0.51, 0.51)];
+const NEARER: [(f64, f64); 2] = [(-0.99, 0.99), (-0.51, 0.51)];
 
 /// PF6288: such a strip leaves two caps in both frames, each rim keeping its own distance
 /// from the poles: no vertex is moved onto a pole, and no cap is lost (the pin loses one at
@@ -309,9 +309,6 @@ fn a_ball_less_a_strip_nearer_one_wall_than_the_zone_is_two_caps() {
             let cut = strip_leaves_two_caps(i, lo * z, hi * z, 2.0 * R);
             let tag = format!("{} x in [{lo}, {hi}] zones", FRAMES[i].0);
             assert_off_the_poles(&cut, i, 0.5 * z, &tag);
-            if (i, lo) == (0, -1.0) {
-                assert_full_clean(&cut, &tag);
-            }
         }
     }
 }
@@ -330,6 +327,9 @@ fn a_ball_less_a_strip_with_one_wall_by_its_poles_is_two_caps() {
             (0.2, 1.7),
             (-1.7, -0.2),
             (0.7, 2.2),
+            // a wall one zone off is past the reach (D190, PF10945)
+            (-0.99, 1.0),
+            (-1.0, 0.99),
         ] {
             strip_leaves_two_caps(i, lo * z, hi * z, 2.0 * R);
         }
@@ -386,10 +386,10 @@ fn a_ball_less_a_strip_with_a_wall_within_half_the_zone_of_its_poles_is_refused_
 /// (0.6, 0.8, 0)), its walls' planes placed from a corner 1e4 away. The pole's height off
 /// such a wall is read through the plane's frame, whose rounding there is larger than the
 /// margin a sub-zone strip leaves (a wall 9.9999996671e-6 off the pole read 1.0000000076e-5),
-/// so no clearance is claimed off a plane not square to an axis: refused at a pole, never
-/// built on a rounding.
+/// so it was refused at a pole. A pole that far off is past the reach on both sides now (D190,
+/// PF10945), a rounding at that size taken off: two caps at the closed form.
 #[test]
-fn a_ball_about_z_less_a_tilted_strip_placed_from_far_is_refused_at_a_pole() {
+fn a_ball_about_z_less_a_tilted_strip_placed_from_far_is_two_caps() {
     let doc = Document::default();
     let z = 1e-5;
     let n = Vec3::new(0.6, 0.8, 0.0);
@@ -400,22 +400,11 @@ fn a_ball_about_z_less_a_tilted_strip_placed_from_far_is_refused_at_a_pole() {
     let strip = block(&frame, size, &doc).unwrap().body;
     let (_, zz, xx, _) = FRAMES[0];
     let ball = ball(zz, xx, doc);
-    match try_op(&ball, &strip, BooleanOp::Subtract, doc) {
-        Err(scx_boolean::BooleanError::Unsupported(
-            scx_boolean::BooleanUnsupported::PoleBetweenFaces { operand, vertex },
-        )) => {
-            assert_eq!(operand.raw(), 0);
-            let at = ball.vertex(vertex).map(scx_brep::Vertex::point);
-            assert!(
-                at.is_some_and(|q| q.x.abs() < 1e-9
-                    && q.y.abs() < 1e-9
-                    && (q.z.abs() - R).abs() < 1e-9),
-                "refused at {at:?}, not a pole"
-            );
-        }
-        Err(e) => panic!("tilted strip: {e}"),
-        Ok(b) => panic!("tilted strip: built {} faces", b.faces().len()),
-    }
+    let cut = op(&ball, &strip, BooleanOp::Subtract, doc, "tilted strip");
+    assert_eq!(cut.faces().len(), 4);
+    assert_two_solids(&cut, "tilted strip");
+    let (got, want) = (estimate(&cut), caps_beyond(-z, z));
+    assert!((got.value - want).abs() <= 1e-9 * want, "{got:?}, {want}");
 }
 
 /// PF6281: in the frame (Y, Z) the ball's seam (the meridian in `x = 0`) stands the reach
@@ -505,12 +494,11 @@ fn a_ball_about_y_less_a_short_strip_loses_its_volume_or_fails_as_known() {
 }
 
 /// PF6281 review (zzUK): a block's edge is no seam. A block 10 wide less a slab one zone wide
-/// each side of its face `x = lo` or `x = hi`: that face's edges stand the reach between the
+/// each side of its face `x = lo` or `x = hi`: that face's edges stand one zone between the
 /// slab's walls, and each wall's section beside them is on the block's side faces on one side of
 /// it and off them on the other. Read as sections of the faces both ways, the trace failed. The
-/// layer is one zone thick, so the cut is the block, to that layer's volume (the pin's answer
-/// too).
-fn assert_block_stays_whole(lo: f64, hi: f64) {
+/// layer is one zone thick, no thinner, so it goes with the slab (D190, PF10945; the pin leaves it).
+fn assert_block_loses_the_layer(lo: f64, hi: f64) {
     let doc = Document::default();
     let d = 1e-5;
     let slab = cuboid([-d, -20.0, -20.0], [d, 20.0, 20.0], doc);
@@ -520,33 +508,33 @@ fn assert_block_stays_whole(lo: f64, hi: f64) {
     assert_eq!(cut.faces().len(), 6, "{tag}");
     let (got, want) = (volume(&cut), 1000.0 - 100.0 * d);
     assert!(
-        (got - want).abs() <= 100.0 * d * (1.0 + 1e-6),
-        "{tag}: volume {got}, want {want} to the layer"
+        (got - want).abs() <= 1e-9 * want,
+        "{tag}: volume {got}, want {want}"
     );
 }
 
 #[test]
-fn a_block_less_a_slab_one_zone_wide_each_side_of_its_low_face_stays_whole() {
-    assert_block_stays_whole(0.0, 10.0);
+fn a_block_less_a_slab_one_zone_wide_each_side_of_its_low_face_loses_the_layer() {
+    assert_block_loses_the_layer(0.0, 10.0);
 }
 
-/// The layer the same block and slab share is thinner than the resolution, at either face:
-/// refused as that (the pin: empty).
+/// The layer the same block and slab share is the resolution thick, at either face: a plate of six
+/// faces (D190, PF10945; the pin: empty).
 #[test]
-fn a_block_and_a_slab_one_zone_wide_each_side_of_its_face_share_too_thin_a_layer() {
+fn a_block_and_a_slab_one_zone_wide_each_side_of_its_face_share_the_layer() {
     let doc = Document::default();
     let d = 1e-5;
     let slab = cuboid([-d, -20.0, -20.0], [d, 20.0, 20.0], doc);
     for (lo, hi) in [(0.0, 10.0), (-10.0, 0.0)] {
         let tag = format!("block x in [{lo}, {hi}]");
         let block = cuboid([lo, 0.0, 0.0], [hi, 10.0, 10.0], doc);
-        match try_op(&block, &slab, BooleanOp::Intersect, doc) {
-            Err(scx_boolean::BooleanError::Refused(
-                scx_boolean::BooleanRefusal::ThinnerThanResolution { .. },
-            )) => {}
-            Err(e) => panic!("{tag}: {e:?}"),
-            Ok(b) => panic!("{tag}: built {} faces", b.faces().len()),
-        }
+        let plate = op(&block, &slab, BooleanOp::Intersect, doc, &tag);
+        assert_eq!(plate.faces().len(), 6, "{tag}");
+        let (got, want) = (volume(&plate), 100.0 * d);
+        assert!(
+            (got - want).abs() <= 1e-12,
+            "{tag}: volume {got}, want {want}"
+        );
     }
 }
 
@@ -554,6 +542,6 @@ fn a_block_and_a_slab_one_zone_wide_each_side_of_its_face_share_too_thin_a_layer
 /// the seam rule, where the pin builds the block.
 #[test]
 #[ignore = "PF6554: the mirrored cut fails Defect(Build), as before PF6281; the pin builds the block"]
-fn a_block_less_a_slab_one_zone_wide_each_side_of_its_high_face_stays_whole() {
-    assert_block_stays_whole(-10.0, 0.0);
+fn a_block_less_a_slab_one_zone_wide_each_side_of_its_high_face_loses_the_layer() {
+    assert_block_loses_the_layer(-10.0, 0.0);
 }

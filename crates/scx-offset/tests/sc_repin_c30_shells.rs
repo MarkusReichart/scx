@@ -421,8 +421,8 @@ fn rods(seam: f64) -> (Brep, Brep) {
 
 /// Rows PF8251, #37044: a blind hole of radius 2.4, 20 deep, cut from the top of a cylinder of
 /// radius 20, 60 high, its axis `x` off the cylinder's. The wall left beside the hole is `wall`
-/// thick along one line. As thick as the 1e-5 resolution or thinner, it is closed along the line
-/// into an edge of four fins, and said so; a hair thicker, it stands. The top then moves by `d`,
+/// thick along one line. Thinner than the 1e-5 resolution, it is closed along the line into an
+/// edge of four fins, and said so; as thick as it, or a hair thicker, it stands (row PF10945). The top then moves by `d`,
 /// the hole's line with it. The cylinder is solid, or hollow with walls 2.4 thick, which the hole
 /// opens.
 ///
@@ -434,8 +434,10 @@ fn rods(seam: f64) -> (Brep, Brep) {
 fn a_top_moves_over_a_hole_whose_wall_is_as_thick_as_the_resolution() {
     let (rod, hollow) = rods(0.6131);
     for (x, pinched) in [
-        (17.59999, true),
-        (-17.59999, true),
+        (17.59999, false),
+        (-17.59999, false),
+        (17.599_990_1, true),
+        (-17.599_990_1, true),
         (17.599_991, true),
         (17.599_995, true),
         (17.599_988, false),

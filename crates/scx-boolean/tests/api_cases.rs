@@ -632,7 +632,8 @@ fn a_pocket_tangent_to_a_bore_just_past_its_axis_cuts_cases(
             continue;
         };
         let out = &done.body;
-        let absent = s < res;
+        // `26 - 1e-5` lies a rounding of 26 off the resolution
+        let absent = s < res - 1e-12;
         let strip = if absent { taken / 2.0 * s } else { 0.0 };
         holds(
             out,
@@ -694,7 +695,6 @@ fn a_pocket_tangent_to_a_bore_just_past_its_axis_cuts_whole() {
 }
 
 #[test]
-#[ignore = "BO-defect: a pocket exactly the resolution short of the end face ends in Defect(LooseSpan)"]
 fn a_pocket_the_resolution_short_of_the_end_face_keeps_the_strip_whole() {
     a_pocket_tangent_to_a_bore_just_past_its_axis_cuts_cases(true, &[26.0 - 1e-5], (0.0, 0.0));
 }

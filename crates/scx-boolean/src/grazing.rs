@@ -51,7 +51,7 @@ use scx_num::extent2d::Extent2d;
 use scx_num::extent3d::Extent3d;
 use scx_num::frame::{Frame, Sense};
 use scx_num::interval::{Ivl, round_up};
-use scx_num::tol::{coincidence_reach_3d, rounding_of_copies};
+use scx_num::tol::{one_place_reach_3d, rounding_of_copies};
 use scx_num::units::Accuracy;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
@@ -865,12 +865,24 @@ impl Against<'_> {
         }
     }
 
-    /// Whether every distance of `h` is past the reach on that side.
+    /// How far past a point is seen to be: the reach less three roundings of the band's coordinates. A dip
+    /// of exactly the resolution is one rounding past the reach (PF10945), less than its height can be
+    /// enclosed to; so near the reach nothing tells the two sides apart, and it counts as past.
+    fn seen(&self) -> f64 {
+        let (lo, hi) = (self.band.min(), self.band.max());
+        let size = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]
+            .into_iter()
+            .fold(0.0_f64, |m, c| m.max(c.abs()));
+        self.reach - 3.0 * rounding_of_copies(size).mm()
+    }
+
+    /// Whether every distance of `h` is past the reach on that side, as far as that is seen
+    /// ([`Self::seen`]).
     fn beyond(&self, h: Ivl) -> bool {
         if self.past > 0.0 {
-            h.lo > self.reach
+            h.lo > self.seen()
         } else {
-            h.hi < -self.reach
+            h.hi < -self.seen()
         }
     }
 
@@ -896,7 +908,7 @@ impl Against<'_> {
         let mut patch = Patch(self.by.clone());
         let near = round_up(2.0 * h.abs() + off);
         while self.from.widen(&mut patch, p, near, budget, stop)? {}
-        let reach = round_up(self.reach + off);
+        let reach = round_up(self.seen() + off);
         let last = *seen + NEAR_BOXES;
         for &f in &patch.0 {
             let face = self.from.face(f)?;
@@ -1160,7 +1172,7 @@ fn bound_beside(
             // that line either; or past `t`'s own end by more than the reach, where no part
             // holding the point is ever proved.
             if x.height
-                .is_some_and(|h| h * than.past.signum() > than.reach)
+                .is_some_and(|h| h * than.past.signum() > than.seen())
                 && inside()
                 && let Some(point) = Extent2d::from_point(mid).and_then(|m| s.along_form(m))
                 && let Some(got) = near
@@ -1896,7 +1908,7 @@ pub(crate) fn crossing(
             let met = Met {
                 on: &on,
                 tool: &tool,
-                reach: coincidence_reach_3d(cx.doc.resolution(), a, b, size).mm(),
+                reach: one_place_reach_3d(cx.doc.resolution(), a, b, size).mm(),
             };
             let noise = a.sum(b).mm() + rounding_of_copies(size).mm();
             match passes(&met, l, by, sides, noise, budget, stop)? {

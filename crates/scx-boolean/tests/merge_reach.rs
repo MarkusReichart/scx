@@ -97,13 +97,12 @@ fn removed_warnings(done: &Done<NoItems>) -> Vec<Removal> {
         .collect()
 }
 
-/// Under the resolution (the zone, 1e-5, included: the two crossings lie within the reach,
-/// the zone and the rounding of copies) the strip is gone: the triangle's 5 faces, its
+/// Under the resolution the strip is gone: the triangle's 5 faces, its
 /// volume within the recorded bound of the exact one, each removal named (`Collapsed`) and
 /// recorded. Main refused 9e-6 to 1e-5 and built 8.5e-6 and less with no warning.
 #[test]
 fn a_strip_narrower_than_the_resolution_is_gone_with_a_warning() {
-    for w in [1e-5, 9.9e-6, 9.5e-6, 9e-6, 8.6e-6, 8.5e-6, 5e-6, 1e-6] {
+    for w in [9.99e-6, 9.9e-6, 9.5e-6, 9e-6, 8.6e-6, 8.5e-6, 5e-6, 1e-6] {
         let done = strip(w);
         assert_eq!(done.body.faces().count(), 5, "w {w}");
         let names = removed_warnings(&done);
@@ -126,12 +125,12 @@ fn a_strip_narrower_than_the_resolution_is_gone_with_a_warning() {
     }
 }
 
-/// Past the zone the strip is a face of the result: 6 faces, the exact volume, nothing left
+/// From the zone on (D190, PF10945) the strip is a face of the result: 6 faces, the exact volume, nothing left
 /// out. From 1.5e-5 to 1.8e-5 the pin builds a wrong volume (4399.996 at 1.5e-5); at 2e-5 it
 /// refuses.
 #[test]
-fn a_strip_past_the_resolution_is_kept() {
-    for w in [1.0001e-5, 1.1e-5, 1.5e-5, 1.8e-5, 2e-5] {
+fn a_strip_of_the_resolution_or_more_is_kept() {
+    for w in [1e-5, 1.0001e-5, 1.1e-5, 1.5e-5, 1.8e-5, 2e-5] {
         let done = strip(w);
         assert_eq!(done.body.faces().count(), 6, "w {w}");
         assert!(removed_warnings(&done).is_empty(), "w {w}");

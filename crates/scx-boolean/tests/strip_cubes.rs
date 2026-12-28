@@ -189,13 +189,33 @@ fn strip_cases(width: f64, d: f64, regions: usize, lump: bool) -> Vec<String> {
     failed
 }
 
+/// The wedge as thick as the resolution is no thinner than it: the two have it in common, and A less B is
+/// A less it (PF10945, D190; the pin leaves it out).
+#[test]
+fn a_wedge_of_exactly_the_resolution_stays() {
+    let d = 1e-5;
+    for wide in [SIDE, 12.0] {
+        let (a, b) = (a_box(wide), b_box(d));
+        for (op, want) in [
+            (BooleanOp::Intersect, overlap(d)),
+            (BooleanOp::Subtract, volume(&a) - overlap(d)),
+        ] {
+            let got = run(&a, &b, op).unwrap();
+            let v = volume(&got);
+            assert_eq!(solids(&got), 1, "A {wide} {op:?}");
+            assert!(got.removed().is_empty(), "A {wide} {op:?}");
+            assert!((v - want).abs() <= 1e-12, "A {wide} {op:?}: {v}, {want}");
+        }
+    }
+}
+
 /// PF7598: the wedge a wide A (12) and B have in common. The smaller face of a lost pair is B's, 4 by 4,
 /// so its area is read there. A pair of planes square to each other has no height over the first: its
 /// amount is an estimate and says so. With B first the intersection is refused, thinner than the
 /// resolution, so only this order is asked.
 #[test]
 fn a_wedge_lost_beside_a_wider_box_is_read_on_the_smaller_face() {
-    for d in [1e-5, 5e-6, 2.5e-6] {
+    for d in [9.999e-6, 5e-6, 2.5e-6] {
         let (a, b) = (a_box(12.0), b_box(d));
         assert_eq!(wedge_gone(&a, &b, overlap(d)), None, "d {d}");
         let done = intersect(&a, &b).unwrap();
@@ -217,19 +237,19 @@ fn a_wedge_lost_beside_a_wider_box_is_read_on_the_smaller_face() {
     }
 }
 
-/// The narrow A ([-2, 2]) at the pin's offsets from 1e-5 down to 1.2e-6: one solid, the
+/// The narrow A ([-2, 2]) at the pin's offsets from just under 1e-5 (at 1e-5 itself the wedge stays, PF10945) down to 1.2e-6: one solid, the
 /// intersection the wedge gone (the pin: empty), A less B box A
 /// (the pin's
 /// `wr_614_strip_union_is_one_solid_and_intersection_empty_across_offsets`, which takes in
 /// its `wr_614_all_booleans_at_1e5_and_5e6`). The crossing is inside the coincident pair, so
-/// no section. At 9.99e-6 and 1e-5 (the reach itself) the line where B's side face crosses
+/// no section. At 9.99e-6 and a hair under the reach the line where B's side face crosses
 /// A's face y = 20 stands 1.004 d from B's corner edge, which lies on A's face, so a sample
 /// reads it past the reach of that edge; its two ends are that edge's vertices, so it is that
 /// edge (`faceface::line_on_line`, PF1159; was `Defect(Trace)` on A's face y = 20).
 #[test]
 fn a_strip_union_is_one_solid_and_its_intersection_gone_across_offsets() {
     let failed: Vec<String> = [
-        1e-5, 9.99e-6, 9e-6, 7.4e-6, 5e-6, 3e-6, 2e-6, 1.5e-6, 1.2e-6,
+        9.999e-6, 9.99e-6, 9e-6, 7.4e-6, 5e-6, 3e-6, 2e-6, 1.5e-6, 1.2e-6,
     ]
     .into_iter()
     .flat_map(|d| strip_cases(SIDE, d, 1, true))
@@ -281,12 +301,12 @@ fn a_corner_edge_on_the_face_intersects_empty_and_dipped_through_it_is_gone() {
 /// and A less B is box A, at the pin's offsets from 9e-6 down to 2.5e-6
 /// and at 1.5e-6 (the pin's `wr_614_wider_protruding_box_keeps_exit_crossing` and
 /// `wr_614_wider_box_union_is_one_solid_and_intersection_empty_across_offsets`), and at
-/// 9.99e-6 and the reach 1e-5 (PF1159, as the narrow A).
+/// 9.99e-6 and a hair under the reach (PF1159, as the narrow A).
 #[test]
 fn a_wider_box_union_keeps_the_exit_crossing_across_offsets() {
     let mut failed = Vec::new();
     for d in [
-        1e-5, 9.99e-6, 9e-6, 7.45e-6, 7.4e-6, 5e-6, 3e-6, 2.5e-6, 1.5e-6,
+        9.999e-6, 9.99e-6, 9e-6, 7.45e-6, 7.4e-6, 5e-6, 3e-6, 2.5e-6, 1.5e-6,
     ] {
         failed.extend(strip_cases(12.0, d, 1, true));
         match run(&a_box(12.0), &b_box(d), BooleanOp::Union) {
@@ -311,7 +331,7 @@ fn a_wider_box_less_the_strip_names_its_notch_once() {
     };
     let mut failed = Vec::new();
     for d in [
-        1e-5, 9.99e-6, 9e-6, 7.45e-6, 7.4e-6, 5e-6, 3e-6, 2.5e-6, 1.5e-6,
+        9.999e-6, 9.99e-6, 9e-6, 7.45e-6, 7.4e-6, 5e-6, 3e-6, 2.5e-6, 1.5e-6,
     ] {
         let doc = Document::default();
         let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
@@ -412,8 +432,8 @@ fn pocketed_cases(d: f64, cut: (f64, f64), z0: f64, h: f64, ops: &[BooleanOp]) -
 /// loop) and a reentrant notch (its outer loop) each put a straight edge within the reach of
 /// B's face's plane, spanning B's height and facing the crossing, while A's face goes on
 /// past it: the crossing stays (the pin's
-/// `wr_614_wider_box_with_a_hole_or_notch_keeps_exit_crossing`, at 5e-6 and at the pin's
-/// 1e-5, scx's reach itself, PF1159). The intersection is the wedge gone (PF3173; the pin:
+/// `wr_614_wider_box_with_a_hole_or_notch_keeps_exit_crossing`, at 5e-6 and a hair
+/// under the pin's 1e-5, PF1159). The intersection is the wedge gone (PF3173; the pin:
 /// empty) and A less B is one solid
 /// (PF1074: the edge's end beside the crossing on the line where the planes cross is that
 /// crossing, `faceface::on_edge_of`); all three were `Defect(Trace)`.
@@ -422,7 +442,7 @@ fn a_wider_box_with_a_hole_or_notch_keeps_the_exit_crossing() {
     let ops = [BooleanOp::Intersect, BooleanOp::Subtract];
     let failed: Vec<String> = [((0.5, 3.5), 1.0, 2.0), ((2.0, 5.0), 2.5, 1.0)]
         .into_iter()
-        .flat_map(|(cut, z0, h)| [5e-6, 1e-5].map(|d| pocketed_cases(d, cut, z0, h, &ops)))
+        .flat_map(|(cut, z0, h)| [5e-6, 9.999e-6].map(|d| pocketed_cases(d, cut, z0, h, &ops)))
         .flatten()
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));

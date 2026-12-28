@@ -266,10 +266,15 @@ fn covers_after(
     );
 }
 
-/// The thicknesses asked below: half the resolution, one unit under it, itself and one over.
+/// The thicknesses asked below, all under the resolution: one of the resolution itself is no film
+/// (PF10945, D190).
 fn thin() -> [f64; 4] {
-    let zone = Document::default().resolution().zone().mm();
-    [0.5 * zone, zone.next_down(), zone, zone.next_up()]
+    [0.5, 0.9, 0.99, 0.999].map(|k| k * resolution())
+}
+
+/// The resolution a film's bound is read at, whatever the film's own thickness.
+fn resolution() -> f64 {
+    Document::default().resolution().zone().mm()
 }
 
 /// PF7541: the walls beside a film lean, so it is wider on one side than on the other, and the
@@ -303,7 +308,7 @@ fn a_film_between_leaning_walls_is_bounded_over_its_whole_footprint() {
             let tag = format!("web {g} lean {lean}");
             let wide = (40.0 + 2.0 * f64::max(lean, 0.0) * g).next_up();
             let gone = ((10.0 * wide).next_up() * g).next_up();
-            let zone = thin()[2];
+            let zone = resolution();
             covers(
                 &done,
                 Removal::Opened,
@@ -354,7 +359,7 @@ fn a_film_that_ends_in_an_acute_corner_is_bounded_over_its_whole_footprint() {
         // The sections' integral: tan / 2 (5 + lean d / tan)^2 over the depth d.
         let tan = turn.tan();
         let gone = tan / 2.0 * 25.0 * g + 2.5 * lean * g * g;
-        let zone = thin()[2];
+        let zone = resolution();
         // The triangle's area is read as its box's, `25 tan`, twice its own. Its leaning wall is
         // read over all the film can reach, the box of the plate: two zones to each side of the
         // face, `lean` aside a height, along the box's diagonal.
@@ -377,7 +382,7 @@ fn a_film_between_round_walls_is_bounded_over_its_whole_footprint() {
     let doc = Document::default();
     let mm = Length::from_mm;
     let base = boxed([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]);
-    let zone = thin()[2];
+    let zone = resolution();
     for g in thin() {
         let most = (zone / g).max(1.0) * (1.0 + 1e-4);
         for [low, high] in [[5.0, 3.0], [3.0, 5.0], [4.0, 4.0]] {
@@ -466,7 +471,7 @@ fn a_film_on_a_cone_is_bounded_over_its_whole_footprint() {
     use core::f64::consts::{PI, SQRT_2};
     let doc = Document::default();
     let mm = Length::from_mm;
-    let zone = thin()[2];
+    let zone = resolution();
     // From 0.9 of the resolution on this Boolean records no film (its rims are then over the resolution
     // apart); whether that is right is open.
     for g in [0.5 * zone] {
@@ -563,7 +568,7 @@ fn a_mouth_between_leaning_ends_is_bounded_with_them() {
     use scx_testkit::bodies::made::cylinder;
     let doc = Document::default();
     let mm = Length::from_mm;
-    let zone = thin()[2];
+    let zone = resolution();
     let (r, g, long, high) = (2.0_f64, 0.5 * zone, 10.0, 8.0);
     let side = Frame::new(
         Point3::new(0.0, 5.0, 0.0),
@@ -669,7 +674,7 @@ fn a_mouth_under_a_pockets_floor_is_bounded_with_its_leaning_sides() {
     use scx_testkit::bodies::made::cylinder;
     let doc = Document::default();
     let mm = Length::from_mm;
-    let zone = thin()[2];
+    let zone = resolution();
     let (r, g, long, high) = (2.0_f64, 0.5 * zone, 10.0, 15.0);
     let side = Frame::new(
         Point3::new(0.0, 5.0, 0.0),

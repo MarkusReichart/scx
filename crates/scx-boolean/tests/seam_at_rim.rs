@@ -122,7 +122,7 @@ fn cut(
 }
 
 /// `k` is how far the rim runs past the seam, in half resolutions; below 0 it stops short of it.
-/// From 2 on to 3.97 the seam dips through the flat's plane by less than the resolution, and the
+/// From past 2 on to 3.97 the seam dips through the flat's plane by less than the resolution, and the
 /// one vertex made there stood farther than the resolution from the rim: the cut was refused.
 #[test]
 fn a_flat_whose_rim_passes_the_seam_a_little_cuts_it_twice_or_not_at_all() {
@@ -153,9 +153,9 @@ fn a_flat_whose_rim_passes_the_seam_a_little_cuts_it_twice_or_not_at_all() {
                             .unwrap_or_else(|e| panic!("{of}: {e:?}"));
                         assert!((volume - want).abs() <= 1e-8, "{of}: {volume} not {want}");
                         // The seam's parts, the rim's, and a point at each pole.
-                        let parts = if k > 2.0 {
+                        let parts = if k >= 2.0 {
                             6
-                        } else if k < -2.0 {
+                        } else if k <= -2.0 {
                             4
                         } else {
                             5

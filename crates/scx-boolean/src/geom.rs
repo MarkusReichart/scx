@@ -13,7 +13,7 @@ use scx_num::extent3d::Extent3d;
 use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
 use scx_num::interval::Ivl;
-use scx_num::tol::coincidence_reach_3d;
+use scx_num::tol::one_place_reach_3d;
 use scx_num::units::{Accuracy, Length, Resolution};
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::Point3;
@@ -73,26 +73,65 @@ impl<'a> Operands<'a> {
         }
     }
 
-    /// The coincidence reach of two entities of accuracies `p` and `q`, in mm: the largest
-    /// of the operation's resolution and the two (one document, so one resolution), and the
-    /// rounding of the copies past it ([`coincidence_reach_3d`], PF1179), so a distance at
-    /// the tolerance that one site reads a few roundings past it (a boss exactly the contact
-    /// tolerance over a block's edge) is within it at every site, as the pin's
-    /// `within_coincidence_tol` and `within_contact_tol` read it.
+    /// The coincidence reach of two entities of accuracies `p` and `q`, in mm, by the kernel's one limit
+    /// ([`one_place_reach_3d`], row PF10945): the resolution less the rounding of the copies, so what stands
+    /// exactly the resolution apart is two places at every site, a few roundings either way included, and
+    /// only what is thinner is one; an entity recorded past that is held to its record, and the rounding.
     ///
     /// `size` is the largest coordinate either operand reaches ([`Self::size`]), one value
     /// for the whole operation rather than each site's own points: a bound on every place's
-    /// coordinates, so the reach covers the rounding of any copy, and every site that reads
+    /// coordinates, so the reach allows for the rounding of any copy, and every site that reads
     /// one pair of accuracies reads the same reach, so a tie is decided once (a site
     /// measuring at its own points would read a reach of its own, a few roundings apart).
     pub(crate) fn coincidence(self, p: Option<Accuracy>, q: Option<Accuracy>) -> f64 {
-        coincidence_reach_3d(
+        one_place_reach_3d(
             self.a.resolution(),
             p.unwrap_or(Accuracy::ZERO),
             q.unwrap_or(Accuracy::ZERO),
             self.size(),
         )
         .mm()
+    }
+
+    /// The tolerance of two entities of accuracies `p` and `q` alone, [`Self::coincidence`]
+    /// without the rounding of copies: a lens is a touch where its depth is proved under it
+    /// ([`analytic::intersect_lens`], row PF6252).
+    pub(crate) fn touch(self, p: Option<Accuracy>, q: Option<Accuracy>) -> Length {
+        let [p, q] = [p, q].map(|a| a.unwrap_or(Accuracy::ZERO));
+        scx_num::units::coincident(self.a.resolution(), p, q)
+    }
+
+    /// [`Self::touch`] of a pair of faces for the selection `pinch`; where the lens between them would be
+    /// a film of its result ([`crate::mouth::films`], row PF6252), a rounding of copies past the reach,
+    /// by which the closed form holds it to the reach alone. Stages 2 and 4 both ask here, so one
+    /// decision holds for the rims and the section.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::mouth::films`].
+    pub(crate) fn touch_for(
+        self,
+        pinch: Option<crate::mouth::Pinch>,
+        faces: [Face<'_>; 2],
+        [p, q]: [Option<Accuracy>; 2],
+    ) -> Result<Length, BooleanError> {
+        Ok(match pinch {
+            Some(pinch) if crate::mouth::films(self, pinch, faces)? => {
+                let rounding = scx_num::tol::rounding_of_copies(self.size()).mm();
+                Length::from_mm(self.coincidence(p, q) + rounding)
+            }
+            _ => self.touch(p, q),
+        })
+    }
+
+    /// The depth in mm from which a lens is not proved under `touch`, the rounding of copies counted
+    /// against it: from there two faces are two places, not one (row PF6252).
+    pub(crate) fn deep_from(self, touch: Length) -> f64 {
+        if touch <= self.a.resolution().zone() {
+            // One limit with every other site's (row PF10945).
+            return self.coincidence(None, None);
+        }
+        touch.mm() - scx_num::tol::rounding_of_copies(self.size()).mm()
     }
 
     /// The capture distance, in mm: the farthest a merged point holds a place off its own
@@ -155,8 +194,8 @@ impl<'a> Operands<'a> {
             .fold(0.0, |m: f64, x| m.max(x.abs()))
     }
 
-    /// The tolerance the closed form reads two faces at ([`Self::closed_form`]): the
-    /// resolution joined with the pair's coincidence reach for accuracies `p` and `q`.
+    /// The tolerance the closed form reads two faces at ([`Self::closed_form`]): the pair's coincidence
+    /// reach for accuracies `p` and `q`.
     ///
     /// # Errors
     ///
@@ -166,17 +205,26 @@ impl<'a> Operands<'a> {
         p: Option<Accuracy>,
         q: Option<Accuracy>,
     ) -> Result<f64, BooleanError> {
-        let reach = Accuracy::new(Length::from_mm(self.coincidence(p, q)))
-            .ok_or_else(crate::imprint::unbounded)?;
-        Ok(scx_num::units::coincident(self.a.resolution(), reach, reach).mm())
+        Ok(self.reach(p, q)?.length().mm())
+    }
+
+    /// [`Self::coincidence`] as an accuracy, for the closed form.
+    fn reach(self, p: Option<Accuracy>, q: Option<Accuracy>) -> Result<Accuracy, BooleanError> {
+        Accuracy::new(Length::from_mm(self.coincidence(p, q))).ok_or_else(crate::imprint::unbounded)
+    }
+
+    /// [`analytic::Touch`] of a pair read at `reach`, a lens held to `lens`.
+    pub(crate) const fn read_at(reach: Accuracy, lens: Length) -> analytic::Touch {
+        analytic::Touch {
+            lens,
+            one: Some(reach.length()),
+        }
     }
 
     /// Where two faces' surfaces `a` over `ae` and `b` over `be` meet in closed form
     /// ([`analytic::intersect`]), read at the pair's coincidence reach ([`Self::coincidence`]
-    /// of accuracies `p` and `q`, PF1179): the intersector's tolerance is the largest of the
-    /// resolution and the two accuracies it is given, so both are given as that reach, and
-    /// two walls a tie apart (two cylinders overlapping by exactly the contact tolerance) are
-    /// read as the boolean's other sites read them.
+    /// of accuracies `p` and `q`, PF1179), so two walls a tie apart (two cylinders overlapping
+    /// by exactly the contact tolerance) are read as the boolean's other sites read them.
     ///
     /// # Errors
     ///
@@ -223,8 +271,7 @@ impl<'a> Operands<'a> {
         lens: analytic::ThinLens,
         beyond: analytic::Beyond<'_>,
     ) -> Result<Closed<Intersection>, BooleanError> {
-        let reach = Accuracy::new(Length::from_mm(self.coincidence(p, q)))
-            .ok_or_else(crate::imprint::unbounded)?;
+        let reach = self.reach(p, q)?;
         Ok(analytic::intersect_lens(
             a,
             ae,
@@ -232,6 +279,7 @@ impl<'a> Operands<'a> {
             be,
             [reach, reach],
             self.a.resolution(),
+            Self::read_at(reach, self.touch(p, q)),
             rims,
             lens,
             analytic::Places::AsStored,
@@ -258,11 +306,10 @@ impl<'a> Operands<'a> {
         p: Option<Accuracy>,
         q: Option<Accuracy>,
         rims: analytic::Rims,
-        (lens, places): (analytic::ThinLens, analytic::Places),
+        (lens, places, touch): (analytic::ThinLens, analytic::Places, Length),
         beyond: analytic::Beyond<'_>,
     ) -> Result<scx_num::cert::Decision<Closed<Intersection>>, BooleanError> {
-        let reach = Accuracy::new(Length::from_mm(self.coincidence(p, q)))
-            .ok_or_else(crate::imprint::unbounded)?;
+        let reach = self.reach(p, q)?;
         Ok(analytic::intersect_lens_under(
             proofs,
             a,
@@ -271,6 +318,7 @@ impl<'a> Operands<'a> {
             be,
             [reach, reach],
             self.a.resolution(),
+            Self::read_at(reach, touch),
             rims,
             lens,
             places,

@@ -18,7 +18,7 @@
 // The operands' geometry, not code under test.
 #![allow(clippy::disallowed_methods)]
 
-use scx_boolean::{BooleanError, BooleanOp, BooleanRefusal, boolean};
+use scx_boolean::{BooleanError, BooleanOp, boolean};
 use scx_brep::op::{Cx, Done, NoTrace, Removal, Scratch, Settings, WarningKind};
 use scx_brep::{Brep, Document};
 use scx_num::budget::Stop;
@@ -98,21 +98,6 @@ fn empty_and_named(a: &Brep, b: &Brep, exact: f64, what: &str) {
     }
 }
 
-fn refused_thin(a: &Brep, b: &Brep, what: &str) {
-    for (x, y) in [(a, b), (b, a)] {
-        let got = run(x, y, BooleanOp::Intersect).map(|_| ());
-        assert!(
-            matches!(
-                got,
-                Err(BooleanError::Refused(
-                    BooleanRefusal::ThinnerThanResolution { .. }
-                ))
-            ),
-            "{what}: {got:?}"
-        );
-    }
-}
-
 #[test]
 fn a_finger_a_hair_into_its_slot_intersects_to_nothing() {
     for t in [1e-8, 1e-6, 9e-6] {
@@ -137,14 +122,24 @@ fn a_tombstone_round_a_hair_into_the_next_face_intersects_to_nothing() {
         let d = run(&a, &b, BooleanOp::Subtract).unwrap();
         assert_eq!((d.body.faces().count(), solids(&d.body)), (6, 1), "{e}");
     }
-    // The resolution deep, the segment is not proved under it (the ruling's (e)): refused,
-    // as on main.
-    let (a, b) = tombstone(1e-5);
-    refused_thin(&a, &b, "tombstone at the resolution");
-    // A millimetre in, the common part is built.
-    let (a, b) = tombstone(1e-3);
-    let d = run(&a, &b, BooleanOp::Intersect).unwrap();
-    assert_eq!((d.body.faces().count(), solids(&d.body)), (4, 1));
+    // The resolution deep, the segment is not under it and stays (PF10945, D190), as one a
+    // thousandth deep does.
+    for e in [1e-5, 1e-3] {
+        let (a, b) = tombstone(e);
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            let d = run(x, y, BooleanOp::Intersect).unwrap();
+            assert_eq!((d.body.faces().count(), solids(&d.body)), (4, 1), "{e}");
+            assert!(d.body.removed().is_empty(), "{e}");
+            // 10 long over the segment `e` deep, the integral of its chord `2 sqrt(2 r u - u^2)`; the sum
+            // on `u = e s^2`, where the integrand is smooth
+            let n = 2000;
+            let chord = |s: f64| 4.0 * e * s * s * (e * (10.0 - e * s * s)).sqrt();
+            let mid = (0..n).map(|i| chord((f64::from(i) + 0.5) / f64::from(n)));
+            let want = 10.0 * mid.sum::<f64>() / f64::from(n);
+            let v = volume(&d.body);
+            assert!((v - want).abs() <= 1e-6 * want, "{e}: {v}, {want}");
+        }
+    }
 }
 
 /// Apart, touching exactly or a hair apart, the intersection was empty before and stays so,
@@ -160,18 +155,16 @@ fn disjoint_and_touching_parts_intersect_to_the_same_empty_body_unnamed() {
     }
 }
 
-/// At the resolution itself the faces are read coincident, but the slab is not proved
-/// thinner than the resolution: it is not removed (the ruling's (e)) and, as the build cannot
-/// keep it, stays refused as on main (the pin answers empty). Twice the resolution and past
-/// it, the slab is built as before.
+/// At the resolution itself the slab is not thinner than it: it stays (the ruling's (e), D190, PF10945;
+/// the pin answers empty), as one twice as thick does.
 #[test]
-fn a_slab_at_the_resolution_is_refused_and_past_it_built() {
-    let (a, b) = finger(10.0 - 1e-5);
-    refused_thin(&a, &b, "at the resolution");
-    for t in [2e-5, 5e-5] {
+fn a_slab_of_the_resolution_or_more_is_built() {
+    for t in [1e-5, 2e-5, 5e-5] {
         let (a, b) = finger(10.0 - t);
         let d = run(&a, &b, BooleanOp::Intersect).unwrap();
         assert_eq!((d.body.faces().count(), solids(&d.body)), (6, 1), "{t}");
+        let (v, want) = (volume(&d.body), 36.0 * (10.0 - (10.0 - t)));
+        assert!((v - want).abs() <= 1e-12, "{t}: {v}, {want}");
     }
 }
 

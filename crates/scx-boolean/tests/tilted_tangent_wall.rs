@@ -233,37 +233,20 @@ fn a_wall_just_over_the_resolution_stays() {
     }
 }
 
-/// A wall exactly as thick as the resolution (at the origin, where the gap is the one written) is
-/// one place with the side, as a thinner one is: it is gone, named and recorded, and the block is
-/// in two, Full clean, at the closed form's volume.
+/// A wall exactly as thick as the resolution (at the origin, where the gap is the one written) is no
+/// thinner than it: it stays, and the block is one solid, Full clean, nothing removed, at the closed
+/// form's volume (PF10945, D190).
 ///
-/// Changed on purpose (row PF8251): this was refused by name; the pin builds such a wall away
-/// (#37044).
+/// Changed on purpose: this was refused by name, then built away (row PF8251); the pin builds such a wall
+/// away (#37044).
 #[test]
-fn a_wall_exactly_as_thick_as_the_resolution_is_gone() {
+fn a_wall_exactly_as_thick_as_the_resolution_stays() {
     let made = cut(0.0, ZONE, Point3::ORIGIN).unwrap();
     let doc = Document::default();
     let report = check(&made.body, &mut PlainCx::new().cx(&doc), Scope::Full).unwrap();
     assert!(report.is_clean(), "{:?}", report.list);
-    assert_eq!(made.body.regions().filter(|r| r.is_solid()).count(), 2);
-    assert!(
-        made.report
-            .warnings
-            .iter()
-            .any(|w| matches!(w.kind, WarningKind::FeatureRemoved { .. })),
-        "{:?}",
-        made.report.warnings
-    );
-    let [gone] = made.body.removed() else {
-        panic!("{:?}", made.body.removed());
-    };
-    // no thinner than the wall where it is thinnest, and no more than a rounding past it
-    let thick = gone.bound / gone.area;
-    assert!(
-        gone.area > 0.0 && (thick / ZONE - 1.0).abs() < 1e-6,
-        "{thick:e} on {}",
-        gone.area
-    );
+    assert_eq!(made.body.regions().filter(|r| r.is_solid()).count(), 1);
+    assert!(made.body.removed().is_empty(), "{:?}", made.body.removed());
     let volume = scx_mass::volume(
         &made.body,
         RelAccuracy::new(1e-10).unwrap(),

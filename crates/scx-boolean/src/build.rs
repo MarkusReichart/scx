@@ -2098,7 +2098,9 @@ fn selected(
         warnings.extend(named);
     }
     // PF2204: a lens under the coincidence is one edge; a cellular build keeps its walls.
+    let (size, res) = (ops.size(), doc.resolution());
     let (mut raised, collapsed) = if cellular {
+        m.draft.record_rounding(&[ops.a, ops.b], size, res);
         (Vec::new(), BTreeMap::new())
     } else {
         let done = lens::lenses(&mut m, &ff.crossings, doc, budget, stop)?;
@@ -2108,6 +2110,9 @@ fn selected(
             }
         }
         warnings.extend(done.warnings);
+        // An edge exactly the resolution long stays (PF10945): what the operands' size rounds of it is
+        // recorded before anything asks whether it is too short.
+        m.draft.record_rounding(&[ops.a, ops.b], size, res);
         // PF10170: a crumb of a face, with an edge too short for a body to hold, goes to a
         // corner ([`crumb`]).
         let crumbs = crumb::close(&mut m.draft, doc, &done.raised, &mut warnings, budget, stop)?;

@@ -247,22 +247,13 @@ fn a_pin_a_hair_off_its_hole_meets_it_in_the_crescent_or_loses_it() {
                 let got = got.unwrap_or_else(|x| panic!("{e}: {x:?}"));
                 crate::x::gone(&got, common, &format!("{e}"));
             }
-            e if e <= ZONE => assert!(
-                matches!(
-                    got,
-                    Err(BooleanError::Refused(
-                        BooleanRefusal::ThinnerThanResolution { .. }
-                    ))
-                ),
-                "{e}: {:?}",
-                got.map(|b| b.body.faces().count())
-            ),
             e => {
-                let (v, a) = measure(&got.unwrap().body);
-                // Twice the zone: the crescent's tips, past where it is a zone wide, are one
-                // place with the walls (3 sqrt 3 e r of 2 e r: the pin's 6 faces keep them).
-                let tol = if e < 1e-4 { band(a) } else { 1e-6 * common };
-                assert!((v - common).abs() <= tol, "{e}: {v} against {common}");
+                let (v, _) = measure(&got.unwrap().body);
+                // From the zone on the whole crescent is there, its thin tips with it (PF10945).
+                assert!(
+                    (v - common).abs() <= 1e-6 * common,
+                    "{e}: {v} against {common}"
+                );
             }
         }
     }

@@ -150,7 +150,7 @@ fn the_volume_runs_on_from_crossing_walls_to_walls_apart() {
     for (what, made, last) in [
         ("on a plate", on_plate as fn(&Brep, f64) -> Brep, 1.0),
         ("joined", joined, 1.0),
-        ("alone", alone, 1e-5),
+        ("alone", alone, 1e-6),
     ] {
         let mut before = 0.0;
         let mut by_edge = 0;
@@ -187,6 +187,17 @@ fn the_volume_runs_on_from_crossing_walls_to_walls_apart() {
         }
         assert_eq!(by_edge, 5, "{what}");
     }
+    // Exactly the resolution apart they are two bodies (Brett's D190, row PF10945), and nothing is between them.
+    let b = posts([R, R], 2.0 * R + 1e-5, [HIGH, HIGH]);
+    assert_eq!(b.regions().filter(|r| r.is_solid()).count(), 2);
+    assert!(
+        (vol(&b) - 2.0 * core::f64::consts::PI * R * R * HIGH).abs() < 1e-6,
+        "{}",
+        vol(&b)
+    );
+    full_clean(&b, "two posts");
+    let e = run(&b, &[ask(sides(&b, [R, R], 2.0 * R + 1e-5), BALL)]).unwrap_err();
+    assert!(matches!(e, BetweenError::TwoSolids { .. }), "{e:?}");
 }
 
 /// The issue's figures beside the touch: the posts alone while they cross, on a plate and joined

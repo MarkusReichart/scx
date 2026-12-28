@@ -421,6 +421,17 @@
 //! under the allowance is not refused for its net's (`band` module doc, "Framed sweeps", row
 //! `PF2580`), and its pair is refused as before only where a shared edge is left unbanded.
 //!
+//! **Exact walls** (rows PF9413, PF10945). The pair's reach takes in the rounding of copies and the faces'
+//! accuracies, and those their edges' and vertices' records. Two planes that cross at a hair, the gap at
+//! their wide end exactly the resolution, are one place at that reach, though a gap of the resolution is
+//! kept. Two cylinders beside a loose vertex (a screw's shank 2.1 zones off its hole, whose crossing ends
+//! 1.06 zones beside the hole's seam, on the seam's vertex) are a band at it; the trace then answered a
+//! shared region, the pair was read as one surface, and the plate's rim inside the band was a crossing
+//! 0.585 mm deep where the walls stand 0.8 zone apart and never meet. The walls themselves are exact, so
+//! such a pair is asked its closed form again at the distance under which two places are one
+//! ([`Limit::any_way`]): where that is a plain crossing, its curves are where the walls cross, and their
+//! depth is held to the pair's reach as before. Walls that are one place there too are read as before.
+//!
 //! **Coincident surfaces** (two planes, two equal spheres, one cylinder): the faces cross
 //! where one face's boundary runs inside the other, so each face's edges that the pair does
 //! not share are scored against the other face's `sd`. Two faces of one surface whose
@@ -1713,6 +1724,20 @@ fn over_faces(
     acc: [Accuracy; 2],
     res: Resolution,
 ) -> Closed<Intersection> {
+    let touch = coincident(res, acc[0], acc[1]).into();
+    over_faces_at(a, ae, b, be, acc, res, touch)
+}
+
+/// [`over_faces`], one place where they come as near as `touch` says.
+fn over_faces_at(
+    a: &Surface,
+    ae: &Extent2d,
+    b: &Surface,
+    be: &Extent2d,
+    acc: [Accuracy; 2],
+    res: Resolution,
+    touch: analytic::Touch,
+) -> Closed<Intersection> {
     analytic::intersect_lens(
         a,
         ae,
@@ -1720,6 +1745,7 @@ fn over_faces(
         be,
         acc,
         res,
+        touch,
         analytic::Rims::default(),
         analytic::ThinLens::Touch,
         analytic::Places::Stated,
@@ -3487,8 +3513,41 @@ fn pair<'n, 'b: 'n>(
         };
         match met {
             // Partly one surface (an extrusion partly in a plane): the traced answer reads
-            // its crossings and its coincidence together.
-            Closed::Solved(Intersection::Mixed { .. }) => None,
+            // its crossings and its coincidence together. Two planes or two cylinders that are so only at
+            // the pair's reach (rounded up, or widened by the record of an edge or a vertex; the walls are
+            // exact) are asked where the check reads one place, under the resolution (module doc,
+            // "Exact walls").
+            // perf: one closed form more for two such walls found one surface.
+            Closed::Solved(x @ (Intersection::Mixed { .. } | Intersection::Coincident(_))) => {
+                let mixed = matches!(x, Intersection::Mixed { .. });
+                let walls = matches!(
+                    (a.surface(), &*sb),
+                    (Surface::Cylinder(_), Surface::Cylinder(_))
+                        | (Surface::Plane(_), Surface::Plane(_))
+                );
+                let own = walls.then(|| {
+                    let zone = coincident(res, Accuracy::ZERO, Accuracy::ZERO);
+                    let one = Limit::new(zone.mm(), res, &far).any_way(budget);
+                    let touch = analytic::Touch {
+                        lens: zone,
+                        one: Some(Length::from_mm(one)),
+                    };
+                    over_faces_at(
+                        a.surface(),
+                        &ea,
+                        &sb,
+                        &eb_on,
+                        [Accuracy::ZERO; 2],
+                        res,
+                        touch,
+                    )
+                });
+                match own {
+                    Some(Closed::Solved(own @ Intersection::Pieces { .. })) => Some(own),
+                    _ if mixed => None,
+                    _ => Some(x),
+                }
+            }
             Closed::Solved(x) => Some(x),
             _ => None,
         }

@@ -313,20 +313,24 @@ fn the_mitre_is_continuous_through_the_height() {
 /// height. The crease trim's Boolean leaves the front face a strip under the zone wide, whose
 /// ends main built as edges shorter than the resolution and refused (`ShorterThanResolution`,
 /// 9e-6 to 1e-5 short); the strip is gone with a warning now, and the two rounds' `A ∩ B` is
-/// the mitre (7 faces, the closed form), as just within the zone.
+/// the mitre (7 faces, the closed form), as just within the zone. The strip of exactly the zone
+/// stays, a face of its own (row PF10945).
 #[test]
 fn a_mitre_short_of_the_height_by_the_zone_builds_without_the_strip() {
     for d in [-1e-5, -9.9e-6, -9.5e-6, -9e-6, -8.5e-6] {
+        let faces = if d == -1e-5 { 8 } else { 7 };
         let r = H + d;
         let both = round_on(L, H, H, r, Pick::Both);
         let (v, truth) = (volume_of(&both), mitred(r));
         assert!((v - truth).abs() < 1e-6, "r 3{d:+e}: {v} != {truth}");
-        assert_eq!(both.faces().count(), 7, "r 3{d:+e}");
+        assert_eq!(both.faces().count(), faces, "r 3{d:+e}");
+        crate::sc::sound("strip", &both);
         let r = H20 + d;
         let both = round_on(L50, H20, 0.0, r, Pick::Both);
         let (v, truth) = (volume_of(&both), mitred_on(L50, H20, r));
         assert!((v - truth).abs() < 1e-6, "R20{d:+e}: {v} != {truth}");
-        assert_eq!(both.faces().count(), 7, "R20{d:+e}");
+        assert_eq!(both.faces().count(), faces, "R20{d:+e}");
+        crate::sc::sound("strip", &both);
     }
 }
 

@@ -17,7 +17,7 @@
 // The operands' geometry and the truth the test checks against, not code under test.
 #![allow(clippy::disallowed_methods)]
 
-use scx_boolean::{BooleanError, BooleanOp, BooleanRefusal, boolean};
+use scx_boolean::{BooleanError, BooleanOp, boolean};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document};
 use scx_check::Contacts;
@@ -134,8 +134,7 @@ fn box_less(o: [f64; 3], s: [f64; 3], p: [f64; 3], t: [f64; 3]) -> (f64, f64) {
 /// `x - y` for blocks whose difference is `exact` mm³ of slabs at most `thick` thick: under
 /// the resolution it is gone (Brett 12-12, PF3173): empty, named and recorded with a bound no
 /// less than `exact`, as the pin answers empty but unnamed. At or past it (the 12-10 ruling's
-/// (e): nothing at or above the resolution is removed) it stays refused
-/// `ThinnerThanResolution`, its cells all slabs the faces' coincidence reads as one.
+/// (e): nothing at or above the resolution is removed; D190, PF10945) it is built.
 fn difference(x: &Brep, y: &Brep, exact: f64, thick: f64, tag: &str) {
     let doc = Document::default();
     let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
@@ -146,13 +145,15 @@ fn difference(x: &Brep, y: &Brep, exact: f64, thick: f64, tag: &str) {
         let done = got.unwrap_or_else(|e| panic!("{tag} ({thick}): {e:?}"));
         crate::x::gone(&done, exact, tag);
     } else {
-        let e = got.map(|_| ()).unwrap_err();
+        // it stays, less what of it is thinner, which is recorded
+        let done = got.unwrap_or_else(|e| panic!("{tag} ({thick}): {e:?}"));
+        scx_check::contract(&done.body, &mut cx, Contacts::Refused)
+            .unwrap_or_else(|e| panic!("{tag} ({thick}): {e:?}"));
+        let gone: f64 = done.body.removed().iter().map(|r| r.bound).sum();
+        let v = volume(&done.body);
         assert!(
-            matches!(
-                e,
-                BooleanError::Refused(BooleanRefusal::ThinnerThanResolution { .. })
-            ),
-            "{tag} ({thick}): {e:?}"
+            v > 0.0 && (v - exact).abs() <= gone + 1e-12,
+            "{tag} ({thick}): {v} against {exact}, {gone} gone"
         );
     }
 }
@@ -243,13 +244,11 @@ fn blocks_a_hair_apart_unite_and_meet_within_the_resolution() {
 /// ([`difference`], PF3173). solidcore returns the first operand for the union and the
 /// common, within the same bound, and empty differences.
 ///
-/// fc7e (`PF1574`, PF1179): its y faces, 1.0000000000126e-5 apart, are within the one
-/// coincidence reach (the resolution plus the rounding of copies at the blocks' size), so the
-/// pair stage reads them coincident, as b2a6's (before PF1179 they were apart, and one corner
-/// of four was snapped onto its end by rounding: `Trace`). The union and the common in either
+/// fc7e (`PF1574`, PF1179): its y faces, 1.0000000000126e-5 apart, are the resolution
+/// apart, not under it, so they are two planes (PF10945), as b2a6's (one corner
+/// of four was once snapped onto its end by rounding: `Trace`). The union and the common in either
 /// order come back within the resolution over the area of the truth; its differences are
-/// slabs as thick as its y gap, past the resolution by rounding, so not removed: refused
-/// (`ThinnerThanResolution`, [`difference`]).
+/// slabs as thick as its y gap, the resolution to rounding, so not removed ([`difference`]).
 #[test]
 fn blocks_apart_by_the_resolution_itself() {
     let b2a6 = (
@@ -396,8 +395,7 @@ fn a_tool_whose_top_lies_a_hair_under_the_blocks_cuts_an_open_pocket() {
 /// arm's samples read it. Each union, intersection and `b` less `a`, in either order where
 /// the operation allows it, is Full-clean under Prove and Sample alike, the same body in
 /// both, within the resolution over the area of its truth: common 0.99999, union 18.00001,
-/// `b` less `a` 17.00001. (`a` less `b` is the slab itself, refused
-/// `ThinnerThanResolution`, the 1857 ruling's "at the zone" measure, as [`difference`].)
+/// `b` less `a` 17.00001. (`a` less `b` is the slab itself, built as in [`difference`].)
 /// solidcore (6b3886e7c2) builds each valid: common 1.0 (a first) and 0.99999, union
 /// 18.00001 and 18.0, `b` less `a` 17.00001, `a` less `b` empty.
 #[test]
@@ -445,7 +443,11 @@ fn blocks_the_resolution_apart_check_alike_in_both_modes() {
             );
             volumes.push(v);
         }
-        assert_eq!(volumes[0], volumes[1], "{tag}: the modes build one body");
+        // the same planes and corners; the sums may round one bit apart
+        assert!(
+            (volumes[0] - volumes[1]).abs() <= f64::EPSILON * volumes[0],
+            "{tag}: the modes build one body: {volumes:?}"
+        );
     }
     let (v, t) = box_less([0.0; 3], sa, ob, sb);
     difference(&a, &b, v, t, "slab a less b");

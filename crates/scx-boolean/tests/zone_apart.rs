@@ -261,11 +261,12 @@ fn size_of(bodies: &[&Brep]) -> f64 {
 /// PF605 step 1: #22458's shelf (`pf48_49`'s `a_shifted_shelf_joins_across_the_coincidence_window`)
 /// at exactly d = 1e-5, upright and turned, both orders. Each shelf corner on the pocket's
 /// rim reads the verdict of the straight run it ends (the shelf's rim along the wall's, the
-/// shelf's edge along the wall's plane), so the corners of one run answer alike; the pin
-/// builds all four joined (3968, 16 faces). Turned, the corners once read apart and the
+/// shelf's edge along the wall's plane), so the corners of one run answer alike: the gap at its far end
+/// is the resolution, not under it, and stays (PF10945, D190; the pin builds all four without it, 3968,
+/// 16 faces). Turned, the corners once read apart and the
 /// union refused `NearWithoutBoundary`.
 #[test]
-fn a_shelf_at_the_resolution_joins_upright_and_turned() {
+fn a_shelf_at_the_resolution_keeps_its_gap_upright_and_turned() {
     let d = 1e-5;
     for (k, turn) in Turn::all().iter().enumerate() {
         let doc = scx_brep::Document::default();
@@ -281,10 +282,10 @@ fn a_shelf_at_the_resolution_joins_upright_and_turned() {
         for swap in [false, true] {
             let made = union(&pocketed, &shelf, swap);
             let case = format!("turn {k}, swap {swap}");
-            assert_eq!(fault(&made, 3968.0, 36.0 * d), None, "{case}");
+            assert_eq!(fault(&made, 3968.0 - 36.0 * d, 1e-9), None, "{case}");
             let b = made.unwrap();
             let got = [b.faces().count(), b.edges().count(), b.vertices().count()];
-            assert_eq!(got, [16, 36, 24], "{case}");
+            assert_eq!(got, [15, 36, 24], "{case}");
         }
     }
 }

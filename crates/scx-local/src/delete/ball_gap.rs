@@ -31,7 +31,7 @@ use scx_num::extent2d::Extent2d;
 use scx_num::extent3d::Extent3d;
 use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
-use scx_num::tol::rounding_of_copies;
+use scx_num::tol::one_place_reach_3d;
 use scx_num::units::{Accuracy, Length};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
@@ -812,7 +812,8 @@ pub(super) fn close(
         .max(ball_on.o.y.abs())
         .max(ball_on.o.z.abs())
         + ball_on.radius.mm();
-    let reach = body.resolution().contact().mm() + rounding_of_copies(far).mm();
+    // The Boolean's own reach (PF10945): from the resolution on the seam crosses the circle.
+    let reach = one_place_reach_3d(body.resolution(), Accuracy::ZERO, Accuracy::ZERO, far).mm();
     // The seam's meridian, and the poles in the gap.
     let poles = ball_on.poles;
     let in_gap = poles.map(|p| past.off(p, &ball_on) > tol && short.off(p, &ball_on) > -tol);

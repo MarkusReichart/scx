@@ -1161,9 +1161,9 @@ fn foot_chamfer(b: &Brep, at: [f64; 3], c: f64) -> BlendAsk {
 
 /// The pin's `a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`: the
 /// slot's inner wall x = 5 meets its floor in a concave edge, chamfered C at 45 degrees along
-/// the floor ([`slotted_tube_volumes`]). The floor is 1 wide. A chamfer that leaves more of it
-/// than the resolution (1e-5) keeps the floor (7 faces); one that leaves no more, or passes it,
-/// replaces the floor (6 faces). The equal chamfer 1.2 is the same face. Where the part stands
+/// the floor ([`slotted_tube_volumes`]). The floor is 1 wide. A chamfer that leaves the
+/// resolution (1e-5) of it or more keeps the floor (7 faces); one that leaves less, or passes it,
+/// replaces the floor (6 faces; row PF10945). The equal chamfer 1.2 is the same face. Where the part stands
 /// changes nothing (row PF5114): the axis at x = 0 and at 2048, at the boundary and 1e-9 outside
 /// it.
 #[test]
@@ -1175,7 +1175,8 @@ fn a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall() {
             (0.5, 7),
             (0.9999, 7),
             (0.99999 - 1e-9, 7),
-            (0.99999, 6),
+            (0.99999, 7),
+            (0.999_990_1, 6),
             (1.0, 6),
             (1.2, 6),
             (1.5, 6),

@@ -5,10 +5,10 @@
 //! volume 10 · 5 · 5s / 2 = 125 s, 5s thick at its end. The top lies within the reach of the
 //! plane over its whole face at these slopes. A strip is a coincident pair only between an
 //! edge of each face; a face lying in the other plane by itself keeps the crossing, where the
-//! cube's sides meet the plane in curves that end on it (`strip_crossing`). Up to 2e-6 the
-//! wedge is no thicker than a zone: the top and the plane are one place, and the wedge is
-//! gone with a warning, the result empty as the pin returns it (at 2e-6 the wedge is the
-//! zone thick at its end, its faces within the coincidence reach: PF4881). Past it it is
+//! cube's sides meet the plane in curves that end on it (`strip_crossing`). Under 2e-6 the
+//! wedge is thinner than a zone: the top and the plane are one place, and the wedge is
+//! gone with a warning, the result empty as the pin returns it. At 2e-6 it is the zone thick at its
+//! end and stays (PF10945; the pin returns it empty), and from there on it is
 //! built and never refused.
 #![allow(
     clippy::unwrap_used,
@@ -90,9 +90,10 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
             }
         };
         let body = done.body;
-        // Up to 2e-6 the wedge is gone, the result empty and the removal warned, as the pin
-        // returns it empty (Brett 12-12: thinner than the resolution is gone, never refused).
-        if s <= 2e-6 {
+        // Under 2e-6 the wedge is gone, the result empty and the removal warned, as the pin
+        // returns it empty (Brett 12-12: thinner than the resolution is gone, never refused). At 2e-6
+        // it is 1e-5 thick at its end and stays (PF10945, D190).
+        if s < 2e-6 {
             let warned = done.report.warnings.iter().any(|w| {
                 w.kind
                     == WarningKind::FeatureRemoved {

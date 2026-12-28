@@ -121,10 +121,13 @@ const ALL: [f64; 2] = [0.0, 5.0];
 const FULL: [f64; 2] = [0.0, H];
 
 #[test]
-fn a_leaning_gap_under_the_resolution_is_closed_and_one_past_it_stays() {
+fn a_leaning_gap_under_the_resolution_is_closed_and_one_of_it_or_more_stays() {
     // 45 and 11 degrees; at each, gaps whose rims are within the resolution too, then gaps
     // whose rims are not
-    for (k, under) in [(1.0, [0.7, 0.72, 0.9, 1.0]), (0.2, [0.9, 0.98, 0.99, 1.0])] {
+    for (k, under) in [
+        (1.0, [0.7, 0.72, 0.9, 0.999]),
+        (0.2, [0.9, 0.98, 0.99, 0.999]),
+    ] {
         let base = right(k, ALL, FULL);
         for g in under {
             let d = level(k, g);
@@ -132,13 +135,15 @@ fn a_leaning_gap_under_the_resolution_is_closed_and_one_past_it_stays() {
             let what = format!("slope {k} gap {g}");
             closes(&base, &plug, 6, 2.0 * FAR * H * 5.0, 5.0 * H * d, &what);
         }
-        let d = level(k, 1.01);
-        let plug = left(k, [d, d], ALL, FULL);
-        for (p, q) in [(&base, &plug), (&plug, &base)] {
-            let done = unite(p, q, "apart");
-            assert_eq!(done.body.lumps().count(), 2, "slope {k}: lumps");
-            assert_eq!(done.body.faces().count(), 12, "slope {k}: faces");
-            assert_eq!(x::removed_named(&done), 0, "slope {k}: named");
+        for g in [1.0, 1.01] {
+            let d = level(k, g);
+            let plug = left(k, [d, d], ALL, FULL);
+            for (p, q) in [(&base, &plug), (&plug, &base)] {
+                let done = unite(p, q, "apart");
+                assert_eq!(done.body.lumps().count(), 2, "slope {k} gap {g}: lumps");
+                assert_eq!(done.body.faces().count(), 12, "slope {k} gap {g}: faces");
+                assert_eq!(x::removed_named(&done), 0, "slope {k} gap {g}: named");
+            }
         }
     }
 }
@@ -193,15 +198,14 @@ fn a_shoulder_wider_than_the_resolution_stays_beside_a_closed_gap() {
 }
 
 #[test]
-fn a_gap_of_exactly_the_resolution_leaves_no_edge_off_its_face() {
-    // one wall's rim is left on the other, a rounding past the resolution from it: recorded
+fn a_gap_of_exactly_the_resolution_stays() {
+    // nothing thinner than the resolution is there to close (PF10945, D190)
     let doc = Document::default();
     for (name, k, ys, zs) in [
         ("short", 1.05, ALL, [1.0, 2.0]),
         ("shifted", 1.8, [2.0, 7.0], FULL),
         ("a corner", 1.8, [1.0, 7.0], [0.0, 2.0]),
         ("a step", -1.0, ALL, [0.0, 2.0]),
-        // read a rounding short of the resolution, so stated on the use alone (PF8515)
         ("short", 1.005, ALL, [1.0, 2.0]),
         ("short", 10.0, ALL, [1.0, 2.0]),
         ("a step", 10.0, ALL, [0.0, 2.0]),
@@ -213,7 +217,11 @@ fn a_gap_of_exactly_the_resolution_leaves_no_edge_off_its_face() {
             let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
             let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
             let done = boolean(p, q, BooleanOp::Union, &mut cx).unwrap();
-            assert_eq!(done.body.lumps().count(), 1, "{name}: lumps");
+            assert_eq!(done.body.lumps().count(), 2, "{name}: lumps");
+            assert!(done.body.removed().is_empty(), "{name}");
+            // the gap between them stays empty: the two volumes, each a prism's
+            let sum = volume(&a) + volume(&b);
+            assert!((volume(&done.body) - sum).abs() <= 1e-11 * sum, "{name}");
             let found = scx_check::check(&done.body, &mut cx, Scope::Full).unwrap();
             assert!(found.list.is_empty(), "{name}: {:?}", found.list);
             assert!(found.undecided.is_empty(), "{name}: {:?}", found.undecided);
@@ -221,8 +229,9 @@ fn a_gap_of_exactly_the_resolution_leaves_no_edge_off_its_face() {
     }
 }
 
-/// PF8515: a round plug shorter than its hole, the gap between the walls exactly the resolution: the
-/// plug's rims stay on the hole's wall, a rounding past the resolution from it, and record it.
+/// PF8515: a round plug shorter than its hole, the gap between the walls a hair under the resolution: the
+/// plug's rims stay on the hole's wall, that far from it, and record it. A gap of the resolution itself
+/// stays, the plug a solid of its own (PF10945, D190).
 #[test]
 fn a_round_plug_the_resolution_smaller_than_its_hole_leaves_no_rim_open() {
     const SIDE: f64 = 10.0;
@@ -244,7 +253,13 @@ fn a_round_plug_the_resolution_smaller_than_its_hole_leaves_no_rim_open() {
             .body;
         // the plug clear of both ends of the hole, then flush with its foot
         for (z, tall, faces) in [(1.0, 1.0, 10), (0.0, 2.0, 8)] {
-            let small = r - zone();
+            let own = post(r - zone(), z, tall);
+            for (p, q) in [(&holed, &own), (&own, &holed)] {
+                let apart = unite(p, q, "apart");
+                assert_eq!(apart.body.lumps().count(), 2, "radius {r} from {z}: lumps");
+                assert_eq!(x::removed_named(&apart), 0, "radius {r} from {z}: named");
+            }
+            let small = r - 0.999 * zone();
             let solid = 4.0 * SIDE * SIDE * H - PI * r * r * (H - tall);
             let gap = PI * (r * r - small * small) * tall;
             let what = format!("radius {r} from {z}");

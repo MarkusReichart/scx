@@ -113,17 +113,17 @@ fn assert_line_kept(u: &Brep, cx: &mut Cx<'_>, what: &str) {
 }
 
 #[test]
-fn a_block_the_resolution_off_a_cylinder_keeps_its_order_round_their_line_edge() {
+fn a_block_just_under_the_resolution_off_a_cylinder_keeps_its_order_round_their_line_edge() {
     let doc = Document::default();
     let settings = Settings::new();
     let stop = Stop::new();
     let mut scratch = Scratch::new();
     let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
-    let (drum, brick) = pair(-1e-5, doc);
+    let (drum, brick) = pair(-0.999e-5, doc);
     let u = boolean(&drum, &brick, BooleanOp::Union, &mut cx)
         .unwrap()
         .body;
-    assert_line_kept(&u, &mut cx, "d -1e-5");
+    assert_line_kept(&u, &mut cx, "d -0.999e-5");
 }
 
 /// A cone of radii `r0` and `r0 + k h` over the height `h`, and a rod of radius `rr` inside it

@@ -135,7 +135,7 @@ impl Band {
         // the exact route, so the band is used only where a side parts in `(tol, 2 tol]`;
         // where a side parts further (two boxes crossing at a tenth, their strip one side of
         // the crossing and the faces opening wide on the other), the plain crossing stands.
-        if hi - rounding > 2.0 * tol || -lo - rounding > 2.0 * tol {
+        if hi - rounding > tol || -lo - rounding > tol {
             return None;
         }
         // Built so far for one side only: the band runs from its one end line (or a piece

@@ -543,7 +543,8 @@ pub(crate) struct StripCopy {
 /// is not the lump's own bound, the lump goes (the 12-12 sub-resolution rule): a solid lump
 /// left out ([`Removal::Opened`]: a rod's bump over a block's top, united, the top going on),
 /// a void one filled ([`Removal::Closed`]: that bump, intersected, the rod's face going on and
-/// left where it stands, as a dent's is, PF3875). Where both faces go on or neither does,
+/// left where it stands, as a dent's is, PF3875). A void in neither operand is no lump: nothing
+/// is filled there, the solid's own copy stands (PF10945). Where both faces go on or neither does,
 /// `a`'s copy stands, as before. Before PF3958 `a`'s copy always stood: the union dropped the
 /// bump unnamed where the block came first, and the intersection filled it unnamed where the
 /// rod did and cut it where the block did.
@@ -631,7 +632,14 @@ pub(crate) fn strip_copies(
             }
             Ok(false)
         };
-        let a_stands = !goes_on(Side::B, fb, pb)? || goes_on(Side::A, fa, pa)?;
+        // What lies in neither operand is no lump of the result, however thin: only a difference
+        // comes here with one, and its solid's own copy stands (PF10945; a slab less the block it
+        // crosses at a hair was filled down to the block's top where the two part again).
+        let a_stands = if between == Membership::NONE {
+            (s > 0.0) == solid(below)
+        } else {
+            !goes_on(Side::B, fb, pb)? || goes_on(Side::A, fa, pa)?
+        };
         // `a`'s surface at 0, `b`'s at `s`: the lower is `a`'s where `s > 0`. The cell
         // beside the standing copy, away from the lump, is of the lump's kind where the
         // standing copy is not the lump's true bound: the lump goes, left out where solid,

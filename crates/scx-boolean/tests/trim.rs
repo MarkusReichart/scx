@@ -1106,7 +1106,8 @@ fn near(name: &str, got: &[f64], want: &[f64]) {
 /// than the coincidence, does not cut it, whichever is the target and at any size; a deeper
 /// dip cuts at both its lines. A cylinder sheet of radius `r` over y >= 0 against the wall
 /// y = r - d: past the wall by `d` over the angle +-acos(1 - d / r). The pin cuts at the
-/// touch and at a 2e-6 dip (docs/12 `trim-cuts-at-a-touch`).
+/// touch and at a 2e-6 dip (docs/12 `trim-cuts-at-a-touch`). A dip of exactly the coincidence cuts
+/// (PF10945, D190).
 #[test]
 fn a_touch_or_a_dip_within_the_coincidence_does_not_cut() {
     let doc = Document::default();
@@ -1117,7 +1118,8 @@ fn a_touch_or_a_dip_within_the_coincidence_does_not_cut() {
             (0.0, false),
             (2e-6, false),
             (9e-6, false),
-            (1e-5, false),
+            (9.99e-6, false),
+            (1e-5, true),
             (1.1e-5, true),
             (3e-5, true),
             (1e-4, true),

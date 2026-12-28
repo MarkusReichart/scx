@@ -155,14 +155,14 @@ fn a_cavity_that_meets_the_wall_along_an_edge_stays_one() {
 }
 
 /// A cylinder joined with one on top of it that is a hair wider or narrower (issue #809): the two
-/// walls are one within the resolution, so the join is a plain cylinder of three faces, at every
-/// seam and in either order. The walls' own rims stay where they are, so the joined wall keeps one
+/// walls are one under the resolution, so the join is a plain cylinder of three faces, at every
+/// seam and in either order; at the resolution itself the step between them is a face (PF10945). The walls' own rims stay where they are, so the joined wall keeps one
 /// radius over the whole height, and the volume is within the film between the two.
 #[test]
 fn coaxial_walls_a_hair_apart_join_at_every_seam() {
     let mut recorded = 0;
     for r in [0.1, 10.0, 10_000.0] {
-        for step in [-1e-5, -1e-6, 1e-6, 1e-5] {
+        for step in [-1e-5, -0.999e-5, -1e-6, 1e-6, 0.999e-5, 1e-5] {
             for seam in [0.0, 0.3, 0.6131, 2.5, 5.5] {
                 let post = |z: f64, r: f64, h: f64| {
                     let (s, c) = fmath::sin_cos(seam);
@@ -180,8 +180,12 @@ fn coaxial_walls_a_hair_apart_join_at_every_seam() {
                         let body = with(proofs, |cx| boolean(x, y, BooleanOp::Union, cx))
                             .unwrap_or_else(|e| panic!("{what}: {e:?}"))
                             .body;
-                        assert_eq!(body.faces().count(), 3, "{what}");
-                        recorded += rims_recorded(&body, &what);
+                        if step.abs() == 1e-5 {
+                            assert_eq!(body.faces().count(), 5, "{what}");
+                        } else {
+                            assert_eq!(body.faces().count(), 3, "{what}");
+                            recorded += rims_recorded(&body, &what);
+                        }
                         let found =
                             with(Proofs::Prove, |cx| check(&body, cx, Scope::Full)).unwrap();
                         assert!(found.is_clean(), "{what}: {found:?}");
@@ -202,6 +206,11 @@ fn coaxial_walls_a_hair_apart_join_at_every_seam() {
                             v >= least - room && v <= most + room,
                             "{what}: {v} not in {ends:?}"
                         );
+                        if step.abs() == 1e-5 {
+                            // each half its own radius
+                            let want = 0.5 * (ends[0] + ends[1]);
+                            assert!((v - want).abs() <= room, "{what}: {v}, {want}");
+                        }
                     }
                 }
             }
