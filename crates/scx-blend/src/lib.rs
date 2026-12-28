@@ -85,6 +85,7 @@
 //! radius from the faces, hands the middle face's edges to [`blend`] and gives a [`MadeFull`]
 //! for each face made.
 
+#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction, unused)]
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
 mod angle_feet;

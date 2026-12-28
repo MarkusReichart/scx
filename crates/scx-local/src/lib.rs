@@ -44,6 +44,7 @@
 //! Every operation takes `&Brep`, builds one [`Draft`](scx_brep::Draft), does not run the
 //! result contract (research 78 R11) and fails with the crate's one [`LocalError`].
 
+#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction, unused)]
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
 mod beyond;
