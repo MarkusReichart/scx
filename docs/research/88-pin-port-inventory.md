@@ -177051,3 +177051,14 @@ A plane that clips a ring just inside the circle where the ring runs into its ta
 - **Measured:** 74 rounds on wedges (ribs, open grooves, pockets; slanting ends, unequal walls, tips down to a ball of 8.25e-5) against an integral of the cone, all within 3e-8 mm³; rings of five sizes at 17 seam angles, rib and groove, both orders of the walls: 312 of 340 are built and right, the other 28 are the seams below.
 - **Left:** two seams between one and two resolutions apart on the rail are refused by name (`SeamUndecided`, `TooLarge`). The pin builds a ring 10 to 14 with its seams 1.26e-5 mm apart, and refuses the same ring with the seams 0.0006 to 180 degrees apart, all of which scx builds. Leaning walls that run together, middle faces with an opening and rings in parts are refused by name.
 - Tests: `full_wedge_ring.rs`, `full_round.rs`, `full_faces.rs`. sampled: none new. retries: none.
+
+## PF11386 as built (12-28): two rims' rounds that have passed each other
+
+- **The fault.** Both rims of a tube blended in one call, needing about 2e-5 to 4e-5 mm more than the wall holds: a body came out whose flat end had its outside loop within its inside one. Unequal plain rounds, G2 rounds, and a G2 round beside a plain one; any seams.
+- **Why.** `room::swallowed` asks only of loops the blend does not bound. Here it bounds both. Two plain rounds of one size were refused all the same, by the crossing test of their faces.
+- **The rule** (`room::inside_out`). Where new faces bound two loops or more of one face, sixteen points of each edge of such a loop are classed against the region its neighbours bound. One proved outside it, and further than the zone from every rail those run along, refuses the blend: `TooLarge` with the size that fits where the bands' search names one, else `BandsCross` with both edges and the face.
+- **Its limits.** It refuses on a proof and proves nothing by its silence: a place not decided goes on to the face crossing test and the finish, as before. A lens of two rails narrower than the points asked is not seen. Two rounds made in two calls are not its case: there only one loop is the new blend's, and `swallowed` asks the other.
+- **Up to 2e-5 too much** the two rims are one circle, as before, where that was built.
+- **Left, in PF10945 slice 3.** A ring 1e-5 to 2e-5 wide goes beside plain rounds and stays beside chamfers (from 1.5e-5 in the sizes tried) and between G2 rounds, there with the Full check undecided. At 1.99e-5 between G2 rounds made one after the other, under Prove, Full finds two vertices in coincidence: two answers of the table, still wrong.
+- **solidcore:** docs/12, `two-rims-rounds-past-each-other`.
+- Tests: `rim_full_width.rs`, `rounds_that_need_more_than_the_wall_holds_are_refused`; `room.rs`, a plate of 250 and 1,000 holes, for the work. sampled: none new. retries: none.

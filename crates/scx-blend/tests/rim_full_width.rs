@@ -25,7 +25,7 @@
 use core::f64::consts::PI;
 use scx_brep::op::PlainCx;
 
-use scx_blend::{BlendAsk, Blended, Chamfer, Size, blend};
+use scx_blend::{BlendAsk, Blended, Chamfer, InsertError, Size, blend};
 use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape, Origin};
@@ -514,12 +514,7 @@ fn drilled(outer: f64, inner: f64) -> Brep {
     )
 }
 
-fn both_rims(
-    body: &Brep,
-    z: f64,
-    radius: f64,
-    proofs: Proofs,
-) -> Result<Brep, scx_blend::InsertError> {
+fn both_rims(body: &Brep, z: f64, radius: f64, proofs: Proofs) -> Result<Brep, InsertError> {
     let edges: Vec<_> = body
         .edges()
         .filter(|e| {
@@ -580,7 +575,7 @@ fn the_two_rounds_meet_whatever_the_tube_seams() {
         for r in [2.0001, 2.5] {
             let err = both_rims(&body, 10., r, Proofs::Prove).unwrap_err();
             assert!(
-                matches!(err, scx_blend::InsertError::TooLarge { fits, .. } if (fits-2.).abs() < 1e-9),
+                matches!(err, InsertError::TooLarge { fits, .. } if (fits-2.).abs() < 1e-9),
                 "{outer}/{inner}, r={r}: {err:?}"
             );
         }
@@ -820,6 +815,81 @@ fn a_ring_as_wide_as_the_reach_goes_at_turned_seams() {
                     let there = equivariant(&body, &far(), |x, _| Ok(made(x)));
                     assert!(matches!(there, Outcome::Holds), "{what}: {there:?}");
                 }
+            }
+        }
+    }
+}
+
+/// Row `PF11386`: rounds of a tube's two rims that need more than the wall holds, by more than the
+/// 2e-5 within which two rims are one, are refused by name, whatever their sizes, sections and seams
+/// and in either order of the picks. The rails have passed each other: the loop that was outside is
+/// the inside one, and a body came out with nothing between them. A size named as fitting builds. Up
+/// to 2e-5 plain rounds end on one circle, and a wall with room for both keeps its flat ring.
+#[test]
+fn rounds_that_need_more_than_the_wall_holds_are_refused() {
+    let try_both = |body: &Brep, asks: &[BlendAsk], proofs: Proofs| {
+        let (doc, settings) = (Document::default(), Settings::new().with_proofs(proofs));
+        let (mut scratch, stop) = (Scratch::new(), Stop::new());
+        let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+        blend(body, asks, &mut cx)
+    };
+    let c = Section::Circle;
+    for inner in [0., 37.] {
+        let body = drilled(0., inner);
+        // each round takes half of what the two need past the wall's 4 mm
+        let asks = |outer: (f64, Section), bore: (f64, Section), over: f64| {
+            [(14., outer), (10., bore)].map(|(r, (s, section))| BlendAsk {
+                edges: rim(&body, r, 10.),
+                size: Size::Radius(mm(s + over / 2.)),
+                section,
+            })
+        };
+        for (outer, bore) in [
+            ((1.4, c), (2.6, c)),
+            ((2., c), (2., c)),
+            ((2., G2), (2., G2)),
+            ((1.4, G2), (2.6, G2)),
+            ((2., G2), (2., c)),
+        ] {
+            for over in [2.02e-5, 3e-5, 1e-3] {
+                for proofs in [Proofs::Prove, Proofs::Sample] {
+                    for turned in [false, true] {
+                        let mut both = asks(outer, bore, over);
+                        if turned {
+                            both.reverse();
+                        }
+                        let what =
+                            format!("{inner} {outer:?} {bore:?} {over:e} {proofs:?} {turned}");
+                        let named = [both[0].edges[0], both[1].edges[0]];
+                        match try_both(&body, &both, proofs).err() {
+                            Some(InsertError::TooLarge { edge, fits, .. }) => {
+                                assert!((outer.0 - bore.0).abs() < 1e-9, "{what}");
+                                assert!(named.contains(&edge), "{what}");
+                                assert!(fits > 1.9 && fits <= 2. + 1e-9, "{what}: {fits}");
+                                for ask in &mut both {
+                                    ask.size = Size::Radius(mm(fits));
+                                }
+                                let made = try_both(&body, &both, proofs);
+                                sound(&made.expect(&what).done.body);
+                            }
+                            Some(InsertError::BandsCross { edges, .. }) => {
+                                assert!((outer.0 - bore.0).abs() > 1., "{what}");
+                                assert!(named.iter().all(|e| edges.contains(e)), "{what}");
+                            }
+                            other => panic!("{what}: {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+        for (so, si) in [(1.4, 2.6), (2., 2.)] {
+            for (over, faces) in [(2e-5, 5), (-2.02e-5, 6)] {
+                let b = run(&body, &asks((so, c), (si, c), over)).done.body;
+                sound(&b);
+                assert_eq!(b.faces().len(), faces, "{inner} {so} {si} {over:e}");
+                let (so, si) = (so + over / 2., si + over / 2.);
+                let v = 960. * PI - off_rim(14., -1., so, false) - off_rim(10., 1., si, false);
+                close(vol(&b), v);
             }
         }
     }

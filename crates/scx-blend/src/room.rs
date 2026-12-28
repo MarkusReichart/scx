@@ -634,6 +634,137 @@ fn swallowed(
     Ok(false)
 }
 
+/// The refusal of a face two of whose loops, each bounded by faces the blend made (`new`), lie on the
+/// wrong side of each other (row PF11386): a tube's flat end where its two rims' rounds need more
+/// than the wall holds. The rounds' rails have passed each other, the loop that was outside is the
+/// inside one, and nothing is left between them. The rails of a circular round are circles, and the
+/// round then crosses the other in a way [`breaks`] proves; a curvature-continuous one is a net, and
+/// that pair stays undecided there. So the loops are asked themselves, as [`swallowed`] asks one the
+/// blend does not bound.
+///
+/// One point of a loop proved outside what others bound, and further than the zone from every edge
+/// the blend bounds those by, is proof enough to refuse: the face's region is within theirs. No such
+/// point is no proof of the contrary. A place not decided, one within the zone, and a lens of two
+/// rails that lies between the points asked pass on to [`breaks`] and the finish, as before.
+///
+/// A loop is asked against those whose boxes meet its own and the one with the largest box, which may
+/// be the face's outside: a hole's loop bounds nothing where its box does not reach.
+///
+/// # Errors
+///
+/// A spent budget and a stop: each loop read, pair of boxes and point asked is paid for.
+// perf: PF11386: only on a face with two loops or more that the blend bounds: their boxes swept along
+// one axis, then sixteen points of each edge classed
+fn inside_out(
+    face: Face<'_>,
+    made: &[MadeFace],
+    new: &BTreeSet<FaceId>,
+    zone: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<InsertError>, InsertError> {
+    const POINTS: u32 = 16;
+    let by = |l: scx_brep::Loop<'_>| {
+        l.uses().find_map(|u| {
+            let mut fins = u.edge().fins().map(|f| f.face);
+            fins.find(|f| new.contains(f))
+        })
+    };
+    // each loop the blend bounds, the face across it, and its box (`None`: it may be anywhere)
+    let mut loops = Vec::new();
+    for l in face.loops() {
+        budget.charge(1)?;
+        let Some(across) = by(l) else { continue };
+        let boxes: Option<Vec<_>> = l.uses().map(|u| u.edge().bounding_box()).collect();
+        let whole = boxes.and_then(|b| b.into_iter().reduce(scx_num::extent3d::Extent3d::union));
+        loops.push((l, across, whole));
+    }
+    if loops.len() < 2 {
+        return Ok(None);
+    }
+    let from = |b: &Option<scx_num::extent3d::Extent3d>| b.map_or(f64::NEG_INFINITY, |b| b.x_min());
+    let size =
+        |b: &Option<scx_num::extent3d::Extent3d>| b.map_or(f64::INFINITY, |b| b.max_length());
+    loops.sort_by(|a, b| from(&a.2).total_cmp(&from(&b.2)));
+    let largest = (0..loops.len()).max_by(|&a, &b| {
+        let (a, b) = (loops.get(a), loops.get(b));
+        a.map_or(0.0, |a| size(&a.2))
+            .total_cmp(&b.map_or(0.0, |b| size(&b.2)))
+    });
+    let mut near: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); loops.len()];
+    let mut join = |a: usize, b: usize| {
+        for (x, y) in [(a, b), (b, a)] {
+            if let Some(n) = near.get_mut(x) {
+                n.insert(y);
+            }
+        }
+    };
+    for (i, (_, _, a)) in loops.iter().enumerate() {
+        if let Some(o) = largest.filter(|&o| o != i) {
+            join(i, o);
+        }
+        let to = a.map_or(f64::INFINITY, |a| a.x_max()) + zone;
+        for (k, (_, _, b)) in loops.iter().enumerate().skip(i + 1) {
+            budget.charge(1)?;
+            if from(b) > to {
+                break;
+            }
+            if a.zip(*b).is_none_or(|(a, b)| a.min_distance(&b) <= zone) {
+                join(i, k);
+            }
+        }
+    }
+    let rec = face.record();
+    let edge_of = |f: FaceId| made.iter().find(|m| m.face() == f).map(MadeFace::edge);
+    for ((l, across, _), near) in loops.iter().zip(&near) {
+        stop.check().map_err(|_| InsertError::Stopped)?;
+        let others: Vec<_> = near.iter().filter_map(|&k| loops.get(k)).collect();
+        budget.charge(others.len() as u64)?;
+        let bound = FaceRecord::new(
+            rec.surface.clone(),
+            rec.sides,
+            others.iter().map(|o| o.0.record().clone()).collect(),
+        );
+        let beyond: Vec<_> = others.iter().map(|o| o.0).collect();
+        for u in l.uses() {
+            let UseGeom::Pcurve { curve, interval } = &u.record().geom else {
+                continue;
+            };
+            for part in 0..POINTS {
+                budget.charge(1)?;
+                let part = f64::from(part) / f64::from(POINTS);
+                let uv = curve.point(interval.min() + part * interval.length());
+                let uv = held(face.surface(), uv, zone);
+                if bound.contains_uv(uv) != Some(UvSide::Outside) {
+                    continue;
+                }
+                let at = face.surface().point(uv);
+                if beside(at, &beyond, new, zone, budget, stop)? {
+                    continue;
+                }
+                let pair = others
+                    .iter()
+                    .find_map(|o| edge_of(o.1))
+                    .zip(edge_of(*across));
+                return Ok(Some(match pair {
+                    Some((a, b)) => InsertError::BandsCross {
+                        edges: [a.min(b), a.max(b)],
+                        face: face.id(),
+                        at,
+                        past_ends: Vec::new(),
+                        near_ends: Vec::new(),
+                    },
+                    None => InsertError::Consumed {
+                        face: face.id(),
+                        loops: face.loops().len(),
+                    },
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// `at`, a point of a face's own loop, held in the bounded ends of its surface's domain where
 /// that is proved to move it by no more than `zone` in space: a loop along a net's side may stand
 /// past it by a rounding, where every point reads as outside. A point further past, or whose move
@@ -715,6 +846,9 @@ pub(crate) fn room(
                 face: face.id(),
                 loops: face.loops().len(),
             });
+        }
+        if let Some(refused) = inside_out(face, made, &made_ids, zone, budget, cx.stop)? {
+            return Err(refused);
         }
     }
     breaks(out, changes, made, corners, budget, cx)
@@ -1318,6 +1452,64 @@ mod tests {
     use scx_num::frame::Frame;
     use scx_testkit::bodies::made;
     use std::sync::Arc;
+
+    /// Row PF11386: a plate with `n` holes, every loop of its top the blend's: none is refused, what
+    /// it costs grows as the holes do and not as their pairs, and every short grant and a stop end it.
+    #[test]
+    fn a_plate_of_many_rounded_holes_is_asked_at_a_cost_that_grows_as_the_holes_do() {
+        use scx_num::frame::Sense;
+        use scx_planar::{Region, Segment};
+        let doc = Document::default();
+        let plate = |n: u32| {
+            let side = f64::from(n.div_ceil(25)) * 10.0;
+            let q = [[0.0, 0.0], [250.0, 0.0], [250.0, side], [0.0, side]]
+                .map(|[x, y]| Point2::new(x, y));
+            let outline = (0..4)
+                .map(|i| Segment::line(q[i], q[(i + 1) % 4]))
+                .collect();
+            let holes = (0..n).map(|i| {
+                let c = [i % 25, i / 25].map(|k| f64::from(k) * 10.0 + 5.0);
+                let (c, on) = (Point2::new(c[0], c[1]), Point2::new(c[0] + 3.0, c[1]));
+                vec![Segment::circle_seamed_at(c, 3.0, on, Sense::Reversed).unwrap()]
+            });
+            let region = Region::new(outline, holes.collect(), doc.resolution()).unwrap();
+            let span = made::Span::new(Length::from_mm(0.0), Length::from_mm(5.0));
+            made::extrude(&region, &Frame::WORLD, span, &doc)
+                .unwrap()
+                .body
+        };
+        let ask = |body: &Brep, budget: &mut Budget, stop: &Stop| {
+            let top = body
+                .faces()
+                .find(|f| {
+                    f.bounding_box()
+                        .is_some_and(|b| b.z_min() > 4.0 && b.z_max() < 6.0)
+                })
+                .unwrap();
+            let new = body.faces().map(Face::id).filter(|&f| f != top.id());
+            inside_out(top, &[], &new.collect(), 1e-5, budget, stop)
+        };
+        let mut work = Vec::new();
+        for n in [250, 1000] {
+            let body = plate(n);
+            let mut budget = Budget::unlimited();
+            assert!(ask(&body, &mut budget, &Stop::new()).unwrap().is_none());
+            work.push(budget.used());
+            if n == 250 {
+                for part in 0..16 {
+                    let mut short = Budget::new(budget.used() * part / 16);
+                    let ended = ask(&body, &mut short, &Stop::new());
+                    assert!(matches!(ended, Err(InsertError::Exhausted(_))), "{part}");
+                }
+                let stop = Stop::new();
+                stop.set();
+                let ended = ask(&body, &mut Budget::unlimited(), &stop);
+                assert!(matches!(ended, Err(InsertError::Stopped)));
+            }
+        }
+        assert!(work[1] < 5 * work[0], "{work:?}");
+        assert!(work[1] < 200_000, "{work:?}");
+    }
 
     /// Row PF9223: a net 51 long, all but 1 of it over its first 1e-9 of `u`. 6e-15 past its slow
     /// end is 6e-15 in space and is held; past its fast end it is 3e-4, and stays; as does a
