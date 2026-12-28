@@ -156,6 +156,15 @@ text here said coincidence was `resolution + acc₁ + acc₂`; that was wrong. T
 purpose: at the sum, a groove 1.5e-5 deep in a block at a 1e-5 tolerance comes out as no groove
 (pin `docs/booleans.md` §5, §10).
 
+**Exactly the resolution is two places** (Brett's D190, 12-28, row PF10945). A wall, a floor, a gap, a wedge,
+a step or an edge of exactly the resolution stays; only what is thinner goes. It replaces the 12-15 answer on a
+step and D36 on a wedge. The rounding of copies cuts both ways: a contact may reach that far past the
+resolution, and what is drawn exactly the resolution thick may be stored that far under it, along its own thickness. So two entities that
+state no accuracy past the resolution are proved two places from the resolution less the rounding of both
+(`num::tol::least_apart_along`: the coordinates count by their share of the direction the two are parted in). The body check reads vertices, edges, faces and shells that way; a gap only a search
+can measure, and which it cannot tell from that distance, is undecided, not a finding. The operations follow row
+by row: until PF10945's later slices land, a Boolean still opens a floor of exactly the resolution.
+
 **Merged points** take the rule of 01 §4.2: components of "within coincidence", numbered in
 item-index order, taken once per operation from the input positions; an operand vertex is the
 merged point; the spread is a `Measured` accuracy with a warning, never a `Defect`; the vertex ball
