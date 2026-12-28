@@ -115,7 +115,12 @@ impl Corner<'_> {
         let mut hmag = 0.0_f64;
         for (ia, ha) in &qa {
             for (ib, hb) in &qb {
-                let l = super::linear_term_in(na.quads.get(*ia)?.grad, nb.quads.get(*ib)?.grad, x, true);
+                let l = super::linear_term_in(
+                    na.quads.get(*ia)?.grad,
+                    nb.quads.get(*ib)?.grad,
+                    x,
+                    true,
+                );
                 let m = [ha[0] - hb[0], ha[1] - hb[1], ha[2] - hb[2]];
                 let q = m[0] * sq(x[0]) + Ivl::from(2.0) * m[1] * x[0] * x[1] + m[2] * sq(x[1]);
                 pairs.push((l, q));

@@ -96,8 +96,8 @@ use scx_boolean::{
 use scx_brep::op::{Cx, Done, NotHonoured, Proofs, Report, Warning, WarningKind};
 use scx_brep::{
     Brep, Changes, Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse, Entity, FaceId, FaceRecord,
-    FaceSide, Fin, FitCause, FittedUse, LoopRecord, Origin, Origins, PcurveWriteError, RegionId, ShellId,
-    ShellRecord, UseGeom, UvSide, VertexId,
+    FaceSide, Fin, FitCause, FittedUse, LoopRecord, Origin, Origins, PcurveWriteError, RegionId,
+    ShellId, ShellRecord, UseGeom, UvSide, VertexId,
 };
 use scx_curve::Curve;
 use scx_local::{
@@ -2377,12 +2377,18 @@ pub(crate) fn operands_as(mut changes: Changes, as_own: impl Fn(Entity) -> Vec<O
     changes
 }
 
-pub(crate) fn operands_as_new(mut changes: Changes, as_own: impl Fn(Entity) -> Vec<Origin>) -> Changes {
+pub(crate) fn operands_as_new(
+    mut changes: Changes,
+    as_own: impl Fn(Entity) -> Vec<Origin>,
+) -> Changes {
     changes.map_operand_origins(|_, x| as_own(x));
     changes
 }
 
-pub(crate) fn operands_as_old(mut changes: Changes, as_own: impl Fn(Entity) -> Vec<Origin>) -> Changes {
+pub(crate) fn operands_as_old(
+    mut changes: Changes,
+    as_own: impl Fn(Entity) -> Vec<Origin>,
+) -> Changes {
     let own = |os: &mut Origins| {
         if os.iter().any(|o| matches!(o, Origin::Operand(..))) {
             let list = os

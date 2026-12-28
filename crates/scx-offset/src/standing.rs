@@ -34,7 +34,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use scx_bodyq::{BodyqError, Tangency, outward_plane, tangent_all_along};
 use scx_boolean::{BooleanError, BooleanOp};
 use scx_brep::op::{Cx, Done};
-use scx_brep::{Brep, Changes, EdgeId, Entity, EntityChanges, Face, FaceId, FaceSide, Origin, Origins};
+use scx_brep::{
+    Brep, Changes, EdgeId, Entity, EntityChanges, Face, FaceId, FaceSide, Origin, Origins,
+};
 use scx_local::TANGENT_ANGLE;
 use scx_num::budget::{Budget, Stop};
 use scx_num::fmath;

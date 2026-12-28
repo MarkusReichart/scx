@@ -551,10 +551,17 @@ impl Corner<'_> {
         let old = self.clear_in(reach, res);
         AS_MAIN.set(false);
         let new = self.clear_in(reach, res);
-        let key = |c: &[Clear]| c.iter().map(|c| (c.within, c.far, c.hairpin)).collect::<Vec<_>>();
+        let key = |c: &[Clear]| {
+            c.iter()
+                .map(|c| (c.within, c.far, c.hairpin))
+                .collect::<Vec<_>>()
+        };
         let (a, b) = (key(&old), key(&new));
         let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * x.abs().max(y.abs());
-        let same = a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| near(p.0, q.0) && near(p.1, q.1) && p.2 == q.2);
+        let same = a.len() == b.len()
+            && a.iter()
+                .zip(&b)
+                .all(|(p, q)| near(p.0, q.0) && near(p.1, q.1) && p.2 == q.2);
         assert!(same, "CENSUS hairpin {a:?} -> {b:?}");
         new
     }
@@ -1143,7 +1150,14 @@ fn linear_term_in(ga: Vec2, gb: Vec2, x: [Ivl; 2], forms: bool) -> Ivl {
     // The gradients' rounding, a few ulps of their size.
     let round = 64.0 * f64::EPSILON * (ga.length() + gb.length());
     if AS_MAIN.get() {
-        return if forms { l } else { Ivl { lo: l.lo - round, hi: l.hi + round } };
+        return if forms {
+            l
+        } else {
+            Ivl {
+                lo: l.lo - round,
+                hi: l.hi + round,
+            }
+        };
     }
     l + Ivl::new(-round, round)
 }

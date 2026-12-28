@@ -1175,22 +1175,11 @@ impl Inside {
             Origin::Operand(..) => Origin::Free,
             o => o,
         };
-        let fix = |os: &mut scx_brep::Origins| *os = scx_brep::Origins::new(os.iter().map(map).collect());
-        old
-            .faces
-            .created
-            .iter_mut()
-            .for_each(|(_, os)| fix(os));
-        old
-            .edges
-            .created
-            .iter_mut()
-            .for_each(|(_, os)| fix(os));
-        old
-            .vertices
-            .created
-            .iter_mut()
-            .for_each(|(_, os)| fix(os));
+        let fix =
+            |os: &mut scx_brep::Origins| *os = scx_brep::Origins::new(os.iter().map(map).collect());
+        old.faces.created.iter_mut().for_each(|(_, os)| fix(os));
+        old.edges.created.iter_mut().for_each(|(_, os)| fix(os));
+        old.vertices.created.iter_mut().for_each(|(_, os)| fix(os));
         old.faces.coincident.clear();
         old.edges.coincident.clear();
         old.vertices.coincident.clear();
