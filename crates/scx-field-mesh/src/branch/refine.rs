@@ -255,16 +255,31 @@ impl Ray<'_, '_> {
                 b = m;
             }
         }
-        self.search.probe(self.work, self.g, mid(a, b))
+        // The first zero is bracketed, not known exactly. A midpoint
+        // alone can put two parallel sheets in the wrong order. Require
+        // the same strict sign at both ends as well. This is still a
+        // sampling test, since another crossing can lie between samples.
+        let Some(value) = self.search.probe(self.work, self.g, mid(a, b))? else {
+            return Ok(None);
+        };
+        if value == 0. {
+            return Ok(None);
+        }
+        for endpoint in [a, b] {
+            let Some(side) = self.search.probe(self.work, self.g, endpoint)? else {
+                return Ok(None);
+            };
+            if side == 0. || (side < 0.) != (value < 0.) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(value))
     }
 
     fn witness(&mut self) -> Result<Option<[u16; 2]>, MeshError> {
         let Some(first) = self.gap(0, 0)? else {
             return Ok(None);
         };
-        if first == 0. {
-            return Ok(None);
-        }
         let sign = first.signum();
         for (u, v) in [(0, TICKS), (TICKS, 0), (TICKS, TICKS)] {
             if !self.gap(u, v)?.is_some_and(|r| sign * r > 0.) {

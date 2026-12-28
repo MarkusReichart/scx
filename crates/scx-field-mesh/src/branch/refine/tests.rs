@@ -218,3 +218,52 @@ fn a_rounded_endpoint_or_exhausted_grid_index_is_refused() {
         Err(MeshError::Precision)
     ));
 }
+
+#[test]
+fn parallel_planes_closer_than_the_root_bracket_do_not_trade_places() -> Result<(), MeshError> {
+    use super::{Ray, Search, Work};
+    // Let h be the final bracket width. The second plane is always h/8
+    // below the first. At a bracket midpoint the apparent gap instead
+    // changes from -h/8 at all four corners to +3h/8 at the center.
+    struct Tilted(f64);
+    const H: f64 = 1. / ((1u64 << crate::EDGE_BISECTIONS) as f64);
+    impl Field for Tilted {
+        fn sample(&self, [x, _, z]: Vec3) -> Result<f64, Error> {
+            Ok(z - (0.25 + (0.75 + x) * H) + self.0)
+        }
+        fn sample_with(&self, p: Vec3, budget: &mut Budget, stop: &Stop) -> Result<f64, Error> {
+            scx_field::charge(budget, stop, 1)?;
+            self.sample(p)
+        }
+    }
+    let mut budget = Budget::unlimited();
+    let stop = Stop::new();
+    let mut work = Work::Shared(&mut budget, &stop);
+    let mut search = Search::new(10_000);
+    let a = Tilted(0.);
+    let b = Tilted(H / 8.);
+    let far = Tilted(2. * H);
+    let mut ray = Ray {
+        search: &mut search,
+        work: &mut work,
+        f: &a,
+        g: &b,
+        cell: Aabb {
+            min: [0.; 3],
+            max: [1.; 3],
+        },
+        axis: 0,
+    };
+    assert_eq!(ray.witness()?, None);
+    assert_eq!(ray.gap(0, 0)?, None);
+    assert_eq!(ray.gap(TICKS / 2, TICKS / 2)?, None);
+    ray.g = &far;
+    // Two ray endpoints and the bisections, followed by three samples
+    // of the second surface. Running out on the last one proves nothing.
+    ray.search.remaining = crate::EDGE_BISECTIONS + 4;
+    assert_eq!(ray.gap(0, 0)?, None);
+    ray.search.remaining = crate::EDGE_BISECTIONS + 5;
+    assert_eq!(ray.gap(0, 0)?, Some(1.75 * H));
+    assert_eq!(ray.search.remaining, 0);
+    Ok(())
+}
