@@ -275,3 +275,49 @@ fn all_cut_patterns_preserve_the_oriented_boundary() {
         );
     }
 }
+
+#[test]
+fn a_long_removal_chain_only_rechecks_its_front() -> Result<(), MeshError> {
+    use super::{Marks, Pass, Work};
+    use std::collections::BTreeMap;
+    // Consecutive triangles in a zigzag strip share [i+1, i+2].
+    // Isolate scheduling from floating-point fitting. The local screen
+    // rejects a split when the cut on its left has disappeared.
+    let mut triangles = Vec::new();
+    let mut marks = Marks::new();
+    for i in 0..=40 {
+        let mut face = [i, i + 1, i + 2];
+        if i % 2 == 1 {
+            face.reverse();
+        }
+        triangles.push(face);
+        if i != 0 {
+            marks.insert([i, i + 1], [0.; 3]);
+        }
+    }
+    // An unrelated pair stays valid throughout all forty rounds.
+    triangles.extend([[50, 51, 52], [53, 52, 51]]);
+    marks.insert([51, 52], [0.; 3]);
+    let mut visits = BTreeMap::new();
+    let roof = Roof {
+        apex: 0.,
+        slope: 0.,
+    };
+    let mut budget = Budget::unlimited();
+    let mut pass = Pass {
+        field: &roof,
+        probe: PROBE,
+        work: Work::Shared(&mut budget, &Stop::new()),
+    };
+    pass.screen(&triangles, &mut marks, |_, [a, b, c], current| {
+        let i = a.min(b).min(c);
+        *visits.entry(i).or_insert(0) += 1;
+        Ok(i >= 50 || current.contains_key(&[i, i + 1]))
+    })?;
+    assert_eq!(marks.into_keys().collect::<Vec<_>>(), [[51, 52]]);
+    assert_eq!(visits.len(), 43);
+    for (i, count) in visits {
+        assert_eq!(count, if (1..40).contains(&i) { 2 } else { 1 });
+    }
+    Ok(())
+}

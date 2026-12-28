@@ -85,7 +85,10 @@ pub fn refine_with_budget(
     }
     input.check_closed(&mut pass.work)?;
     let mut marks = pass.candidates(input)?;
-    pass.screen(input, &mut marks)?;
+    pass.screen(&input.triangles, &mut marks, |pass, ids, marks| {
+        let before = input.triangle(ids)?;
+        pass.accept(before, &split::children(ids, before, marks))
+    })?;
     // Every inserted point splits two face sides. Each such side adds
     // exactly one triangle, even when all three sides of a face split.
     if marks.len() > (max_triangles - input.triangles.len()) / 2 {
@@ -134,35 +137,52 @@ impl Pass<'_, '_> {
         Ok(marks)
     }
 
-    fn screen(&mut self, input: &Mesh, marks: &mut Marks) -> Result<()> {
-        // Removing one proposal can change the diagonal on an adjacent
-        // face. Recheck every affected face before accepting a fixed point.
-        for _ in 0..24 {
-            if marks.is_empty() {
-                return Ok(());
+    fn screen(
+        &mut self,
+        triangles: &[Face],
+        marks: &mut Marks,
+        mut accept: impl FnMut(&mut Self, Face, &Marks) -> Result<bool>,
+    ) -> Result<()> {
+        if marks.is_empty() {
+            return Ok(());
+        }
+        // Each marked edge has two incident faces on a closed input.
+        let mut incident = BTreeMap::<Edge, Vec<usize>>::new();
+        let mut pending = BTreeSet::new();
+        for (i, &face) in triangles.iter().enumerate() {
+            self.work.step()?;
+            for key in sides(face) {
+                if marks.contains_key(&key) {
+                    incident.entry(key).or_default().push(i);
+                    pending.insert(i);
+                }
             }
+        }
+        // All faces in a round see the same marks. Only a lost cut on
+        // the face itself can change its children. Every further round
+        // consumes at least one mark, and each face can lose at most three.
+        while !pending.is_empty() {
             let mut remove = BTreeSet::new();
-            for &ids in &input.triangles {
+            for i in std::mem::take(&mut pending) {
                 self.work.step()?;
+                let &ids = triangles.get(i).ok_or(MeshError::InvalidInput)?;
                 let keys = sides(ids);
                 if !keys.iter().any(|k| marks.contains_key(k)) {
                     continue;
                 }
-                let before = input.triangle(ids)?;
-                let children = split::children(ids, before, marks);
-                if !self.accept(before, &children)? {
+                if !accept(self, ids, marks)? {
                     remove.extend(keys);
                 }
             }
-            if remove.is_empty() {
-                return Ok(());
-            }
             for k in remove {
                 self.work.step()?;
-                marks.remove(&k);
+                if marks.remove(&k).is_some() {
+                    let pair = incident.remove(&k).ok_or(MeshError::InvalidInput)?;
+                    pending.extend(pair);
+                }
             }
         }
-        Err(MeshError::Field(Error::Unknown))
+        Ok(())
     }
 
     fn emit(&mut self, input: &Mesh, marks: &Marks) -> Result<Mesh> {

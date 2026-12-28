@@ -57,9 +57,10 @@ of the distance) and sign checks at the centroid and near each side.
 Set it below the gap between nearby sheets. A split must keep the local
 orientation and the children together must have no more missed probes
 than the parent. A reversed probe disqualifies the split. Removing one
-point can change the neighboring triangulation, so repeat the checks
-until stable or refuse after 24 passes. The final link and contact
-checks spend from the same work budget.
+point can change the neighboring triangulation, so recheck the two
+incident faces when they still have cuts. Each round that schedules more
+work removes at least one point. The final link and contact checks spend
+from the same work budget.
 
 This is a local fit. It cannot reconstruct an absent wall or distinguish
 all sharp folds from tightly curved surfaces. Nearly opposed normals,
