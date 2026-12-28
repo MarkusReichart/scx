@@ -74,7 +74,9 @@
 //! one. The run goes from one end of an edge to another, both within `same` of the other
 //! edge, and the whole of it is within `same` of the other edge by the certified one-sided
 //! Hausdorff distance (`scx_surface::curve_curve_gap`). `same` is the wider of the two
-//! edges' reaches, not their sum: one edge lies inside the other's own reach. Two edges
+//! edges' reaches, not their sum: one edge lies inside the other's own reach. Two at the resolution
+//! are two (`clearance::Limit`, row `PF10945`): a run is one where every place of it is nearer than that, none where
+//! a place of it is proved to stand that far off, and undecided between. Two edges
 //! further apart than that are two, as two vertices are (a coil whose end stands a hair
 //! past a resolution over its start has such a wall), though neither is proved clear of
 //! the other. It must be longer than [`LONG`]` same`. A run that starts or stops because the edges part is none: a tangent
@@ -134,8 +136,10 @@ use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, UnitVec3, Vec3};
 use scx_nurbs::Approach;
-use scx_surface::{Aim, Bracket, GapError, Short, Surface, curve_curve_gap, point_curve_gap};
+use scx_surface::{Aim, Bracket, GapError, Short, Surface, curve_curve_gap};
 
+use crate::clearance::{Extent, Limit, Place};
+use crate::cross::off_curve;
 use crate::error::CheckError;
 use crate::findings::{Finding, Undecided, Why};
 use crate::gaps::{Found, NEAR, reach, stated};
@@ -155,6 +159,18 @@ const PIECES: u32 = 4096;
 /// The most times one piece is halved.
 const CUTS: u32 = 40;
 
+/// How often the stretch about the widest place of a run in doubt is cut by a third: past this its gap moves by
+/// less than its rounding.
+const THIRDS: u32 = 30;
+
+/// What the feet found for that cost ([`Bound::foot`], at most some seventy places of the edge each, sixty-four a
+/// unit).
+const FEET: u64 = (9 + 2 * THIRDS as u64) * 70 / 64;
+
+/// The most pieces of an edge one place is held against ([`Pair::all_off`]): two a halving about the nearest place, a
+/// few times over.
+const OFFS: u32 = 8 * CUTS;
+
 /// The boundary goes on without a turn where the recorded directions differ by no more than
 /// this sine: the parallel tolerance the makers use (`scx_make::sweep_solid::PARALLEL`).
 const PARALLEL: f64 = 1e-9;
@@ -170,15 +186,16 @@ const FRAME: f64 = 1e-12;
 pub(crate) fn run(body: &Brep, budget: &mut Budget, stop: &Stop) -> Result<Found, CheckError> {
     let mut out = Found::default();
     let n = body.faces().len();
-    let mut read = Read::new();
+    let (mut read, far) = (Read::new(), Extent::of(body, stop));
     for (i, f) in body.faces().enumerate() {
         stop.check().map_err(|_| CheckError::Cancelled)?;
         let share = budget.remaining() / (n - i).max(1) as u64;
         let mut sub = Budget::new(share);
-        face(body, f, &mut read, &mut sub, stop, &mut out)?;
+        face((body, &far), f, &mut read, &mut sub, stop, &mut out)?;
         // A share is at most what is left, so this charge fits.
         budget.record(sub.used().min(share));
     }
+    stop.check().map_err(|_| CheckError::Cancelled)?;
     Ok(out)
 }
 
@@ -297,16 +314,32 @@ impl Bound<'_> {
                 (best, s) = (d, t);
             }
         }
-        for _ in 0..24 {
-            let j = self.curve.jet::<1>(s, Approach::Above);
-            let [d] = j.d;
-            let next = (s + (p - j.point).dot(d) / d.dot(d)).clamp(lo, hi);
-            if next.is_nan() || (next - s).abs() <= 1e-15 * w {
-                break;
+        let steps = |mut s: f64| {
+            for _ in 0..24 {
+                let j = self.curve.jet::<1>(s, Approach::Above);
+                let [d] = j.d;
+                let next = (s + (p - j.point).dot(d) / d.dot(d)).clamp(lo, hi);
+                if next.is_nan() || (next - s).abs() <= 1e-15 * w {
+                    break;
+                }
+                s = next;
             }
-            s = next;
+            s
+        };
+        let found = steps(s);
+        // Where an edge closes on itself its two ends are one place, and the nearest may lie past the end the steps
+        // were held at: on from the other one.
+        let far = if found <= lo { hi } else { lo };
+        if found > lo && found < hi {
+            return found;
         }
-        s
+        let off = |t: f64| self.curve.point(t).distance_squared(p);
+        let again = steps(far);
+        if off(again) < off(found) {
+            again
+        } else {
+            found
+        }
     }
 
     /// The direction the edge is gone along at `t`, on the side `i` of it (0: the piece that
@@ -976,6 +1009,8 @@ struct Pair<'a, 'b> {
     allowed: f64,
     /// What an overlap's edges lie within: the wider reach.
     same: f64,
+    /// When two places of the edges are one, at `same`.
+    limit: Limit<'b>,
     /// The allowance at an edge's end: a shared vertex's own reach is added on both sides.
     end: f64,
     /// The sum of the two edges' recorded accuracies, for a tangent departure from a vertex
@@ -1656,7 +1691,11 @@ impl<'a, 'b> Pair<'a, 'b> {
                 continue;
             }
             let t = onto.foot(p);
-            if onto.curve.point(t).distance(p) > self.same {
+            let q = onto.curve.point(t);
+            // Past twice the reach the foot, a guess, is taken for one; about it a place is let go only where
+            // it is proved to stand off.
+            if q.distance(p) > 2.0 * self.same || self.stands(p, onto, budget, stop)? == Place::Two
+            {
                 continue;
             }
             let own = from.end(i);
@@ -1678,11 +1717,17 @@ impl<'a, 'b> Pair<'a, 'b> {
         let (Some((p, q)), Some((u, v))) = (far(|m| m.0), far(|m| m.1)) else {
             return Ok(Lies::Off);
         };
+        // A run that may be one, along either.
+        let mut open = None;
         for (on, other, (lo, hi), (from, to), shared) in [
             (a, b, (p.0, q.0), (p.1, q.1), [p.2, q.2]),
             (b, a, (u.1, v.1), (u.0, v.0), [u.2, v.2]),
         ] {
-            if let Some((length, gap)) = self.run_along(on, other, lo, hi, budget, stop)? {
+            if let Some((length, gap, untold)) = self.run_along(on, other, lo, hi, budget, stop)? {
+                if let Some(why) = untold {
+                    open = open.or_else(|| Some((on.curve.point(lo.midpoint(hi)), why)));
+                    continue;
+                }
                 let joints = shared == [true; 2];
                 let ends = [(lo, from, shared[0]), (hi, to, shared[1])];
                 match self.past(on, other, ends, budget) {
@@ -1698,7 +1743,7 @@ impl<'a, 'b> Pair<'a, 'b> {
                 }));
             }
         }
-        Ok(Lies::Off)
+        Ok(open.map_or(Lies::Off, |(at, why)| Lies::Open(at, why)))
     }
 
     /// Reads a run of `on` along `other` on past each of its ends (the parameter on either edge,
@@ -1820,7 +1865,7 @@ impl<'a, 'b> Pair<'a, 'b> {
             if over.to_bits() == q_end.to_bits() {
                 to = p.e.foot_in(q.e.curve.point(q_end), [p.at, to]);
             }
-            match self.part(p, q, to, over) {
+            match self.part(p, q, to, over, budget) {
                 Some(true) => return Onward::Parts,
                 Some(false) => {
                     (p.at, q.at) = (to, over);
@@ -1838,10 +1883,17 @@ impl<'a, 'b> Pair<'a, 'b> {
     ///
     /// The gap is read as two graphs over one `x`: `D` across the edges in the surface and `H`
     /// along its normal. They part where either has a slope clear of zero, away from it, and at
-    /// the far end is past `same` from the whole of the other piece. They lie within `same`
+    /// the far end is two places from the whole of the other piece, read the way the gap is. They lie within `same`
     /// where the two enclosures together do. A stretch of one piece past the other's `x`, `u`
     /// long, is `u` further along and `u` times its slope further off.
-    fn part(&self, p: Strand<'_, '_>, q: Strand<'_, '_>, to: f64, over: f64) -> Option<bool> {
+    fn part(
+        &self,
+        p: Strand<'_, '_>,
+        q: Strand<'_, '_>,
+        to: f64,
+        over: f64,
+        budget: &mut Budget,
+    ) -> Option<bool> {
         let f = Frame::new(self.surface, p.e, p.at, q.e, q.at)?;
         let read = |f: Frame| {
             let (a, b) = (piece(p.e, [p.at, to], f)?, piece(q.e, [q.at, over], f)?);
@@ -1856,12 +1908,14 @@ impl<'a, 'b> Pair<'a, 'b> {
         };
         let (d, ahead, u) = read(f)?;
         let (h, _, _) = read(f.across())?;
-        let leaves = |w: &Window| {
+        let mut leaves = |w: &Window, n: Vec3| {
             let far = if ahead { w.right.0 } else { w.left.0 };
             let grows = clear(w.slope) && (((w.slope.lo > 0.0) == ahead) == (far.lo > 0.0));
-            grows && clear(far) && w.apart(far) > self.same
+            grows
+                && clear(far)
+                && self.limit.read([w.apart(far), f64::INFINITY], n, budget) == Place::Two
         };
-        if leaves(&d) || leaves(&h) {
+        if leaves(&d, f.n) || leaves(&h, f.up) {
             return Some(true);
         }
         let most = |w: &Window| Ivl::from(round_up(w.all.mag() + round_up(w.steep * u)));
@@ -1964,8 +2018,74 @@ impl<'a, 'b> Pair<'a, 'b> {
             && uses.all(|(p, all)| all.iter().all(|q| apart(p, q)))
     }
 
-    /// The length and gap of `on` over `[lo, hi]` along `other`, when it is proved within
-    /// `same` all the way and long enough.
+    /// Whether the place `p` is one with some place of `other`, or two with every one of them: the first by the foot
+    /// found, which is a place of it, the second only by a proved lower bound, since the foot is a guess. That is the
+    /// closed form's, read the way the nearest place stands, or [`Self::all_off`]'s.
+    fn stands(
+        &self,
+        p: Point3,
+        other: &Bound<'_>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Place, CheckError> {
+        let q = other.curve.point(other.foot(p));
+        if self.limit.points(p, q, budget) == Place::One {
+            return Ok(Place::One);
+        }
+        if let Some((lo, n)) = off_curve(p, other.curve)
+            && self.limit.read([lo, f64::INFINITY], n, budget) == Place::Two
+        {
+            return Ok(Place::Two);
+        }
+        Ok(if self.all_off(p, q - p, other, budget, stop)? {
+            Place::Two
+        } else {
+            Place::Open
+        })
+    }
+
+    /// Whether every place of `other` is proved to be two with `p`: `other` halved until each piece's box stands far
+    /// enough off `p` whichever way, or far enough along `n`. Along `n` a coordinate counts by its share, so where
+    /// two edges are parted along z, x's rounding two metres out takes nothing off it. Any `n` is sound: every place
+    /// of a piece is no nearer than its range along `n`.
+    fn all_off(
+        &self,
+        p: Point3,
+        n: Vec3,
+        other: &Bound<'_>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<bool, CheckError> {
+        let at = Point3::new(Ivl::from(p.x), Ivl::from(p.y), Ivl::from(p.z));
+        let size = Vec3::new(Ivl::from(n.x), Ivl::from(n.y), Ivl::from(n.z)).norm();
+        let mut left = vec![(other.lo, other.hi, 0)];
+        for _ in 0..OFFS {
+            let Some((lo, hi, cuts)) = left.pop() else {
+                return Ok(true);
+            };
+            stop.check().map_err(|_| CheckError::Cancelled)?;
+            if budget.charge(1).is_err() {
+                return Ok(false);
+            }
+            let q = other.spans.jet(lo, hi).point;
+            if self.limit.clears(gap(&at, &q), budget) {
+                continue;
+            }
+            let way = along(n, Vec3::new(q.x - at.x, q.y - at.y, q.z - at.z)) / size;
+            if way.lo > 0.0 && self.limit.read([way.lo, f64::INFINITY], n, budget) == Place::Two {
+                continue;
+            }
+            let m = lo.midpoint(hi);
+            if cuts >= CUTS || m <= lo || m >= hi {
+                return Ok(false);
+            }
+            left.extend([(lo, m, cuts + 1), (m, hi, cuts + 1)]);
+        }
+        Ok(false)
+    }
+
+    /// The length and gap of `on` over `[lo, hi]` along `other`, where it is long enough and no place of it is
+    /// proved to be two with `other`; and why it is not told that it is one with it all along, where it is not.
     fn run_along(
         &self,
         on: &Bound<'_>,
@@ -1974,7 +2094,7 @@ impl<'a, 'b> Pair<'a, 'b> {
         hi: f64,
         budget: &mut Budget,
         stop: &Stop,
-    ) -> Result<Option<(Bracket, Bracket)>, CheckError> {
+    ) -> Result<Option<(Bracket, Bracket, Option<Why>)>, CheckError> {
         const PARTS: u32 = 8;
         let at = |k: u32| {
             on.curve
@@ -1994,38 +2114,75 @@ impl<'a, 'b> Pair<'a, 'b> {
         else {
             return Ok(None);
         };
-        let aim = Aim::Decide {
-            allowance: self.same,
-            width: NEAR * self.same,
-        };
         // A few points first: a chain's neighbours and a lens's two sides are out at once.
         for k in [PARTS / 2, 1, PARTS - 1] {
-            let p = at(k);
-            if other.curve.point(other.foot(p)).distance(p) <= self.same {
-                continue;
-            }
-            match point_curve_gap(p, other.curve, &range, aim, budget, stop) {
-                Ok(g) if g.exceeds(self.same) == Some(false) => {}
-                Err(GapError::Undecided {
-                    why: Short::Stopped,
-                    ..
-                }) => return Err(CheckError::Cancelled),
-                _ => return Ok(None),
+            if self.stands(at(k), other, budget, stop)? == Place::Two {
+                return Ok(None);
             }
         }
-        match curve_curve_gap(on.curve, &over, other.curve, &range, aim, budget, stop) {
-            Ok(g) if g.exceeds(self.same) == Some(false) => {
-                let j = on.spans.jet(lo, hi);
-                let [d] = j.d;
-                let most = round_up(d.norm().hi * round_up(hi - lo)).max(length);
-                Ok(Bracket::new(length, most).map(|l| (l, g)))
+        // Within this all along the two are one, whichever way they are parted at each place.
+        let one = self.limit.one_any_way(budget);
+        let allowance = one.unwrap_or(self.same);
+        let aim = Aim::Decide {
+            allowance,
+            width: NEAR * allowance,
+        };
+        let (g, why) =
+            match curve_curve_gap(on.curve, &over, other.curve, &range, aim, budget, stop) {
+                Ok(g) if one.is_some() && g.exceeds(allowance) == Some(false) => (g, None),
+                Ok(g) => (g, Some(Why::Precision)),
+                Err(GapError::Undecided { reached, why }) => match why {
+                    Short::Stopped => return Err(CheckError::Cancelled),
+                    Short::Exhausted(_) => (reached, Some(Why::Exhausted)),
+                    _ => (reached, Some(Why::Precision)),
+                },
+                Err(_) => return Ok(None),
+            };
+        if why.is_some() {
+            // No run only where some place of it is proved off.
+            if self.limit.clears(g.lower(), budget) {
+                return Ok(None);
             }
-            Err(GapError::Undecided {
-                why: Short::Stopped,
-                ..
-            }) => Err(CheckError::Cancelled),
-            _ => Ok(None),
+            // Where they stand widest, found by steps: a guess of the place, the proof is [`Self::stands`]'s.
+            let part = (hi - lo) / f64::from(PARTS);
+            let off = |t: f64| {
+                let p = on.curve.point(t);
+                other.curve.point(other.foot(p)).distance(p)
+            };
+            if budget.charge(FEET).is_err() {
+                return Ok(Bracket::new(length, length).map(|l| (l, g, Some(Why::Exhausted))));
+            }
+            let places: Vec<(f64, f64)> = (0..=PARTS)
+                .map(|k| lo + part * f64::from(k))
+                .map(|t| (off(t), t))
+                .collect();
+            // Two edges fitted the resolution apart waver about it by more than its rounding, so any of these may
+            // be the one that is told.
+            let bar = self.limit.any_way(budget);
+            for &(_, t) in places.iter().filter(|x| x.0 >= bar) {
+                if self.stands(on.curve.point(t), other, budget, stop)? == Place::Two {
+                    return Ok(None);
+                }
+            }
+            if let Some(&(_, t)) = places.iter().max_by(|x, y| x.0.total_cmp(&y.0)) {
+                let (mut a, mut b) = ((t - part).max(lo), (t + part).min(hi));
+                for _ in 0..THIRDS {
+                    let third = (b - a) / 3.0;
+                    if off(a + third) < off(b - third) {
+                        a += third;
+                    } else {
+                        b -= third;
+                    }
+                }
+                if self.stands(on.curve.point(a.midpoint(b)), other, budget, stop)? == Place::Two {
+                    return Ok(None);
+                }
+            }
         }
+        let j = on.spans.jet(lo, hi);
+        let [d] = j.d;
+        let most = round_up(d.norm().hi * round_up(hi - lo)).max(length);
+        Ok(Bracket::new(length, most).map(|l| (l, g, why)))
     }
 }
 
@@ -2155,7 +2312,7 @@ fn bounds<'a>(body: &Brep, f: Face<'a>, read: &mut Read<'a>) -> Result<Vec<Bound
 
 /// The face's pairs (see the module doc).
 fn face<'a>(
-    body: &Brep,
+    (body, far): (&Brep, &Extent<'_>),
     f: Face<'a>,
     read: &mut Read<'a>,
     budget: &mut Budget,
@@ -2201,9 +2358,9 @@ fn face<'a>(
         let share = budget.remaining() / (n - k).max(1) as u64;
         let mut sub = Budget::new(share);
         if i == j {
-            own(body, f, a, &mut sub, stop, out)?;
+            own((body, far), f, a, &mut sub, stop, out)?;
         } else {
-            two(body, f, [a, b], &edges, &mut sub, stop, out)?;
+            two((body, far), f, [a, b], &edges, &mut sub, stop, out)?;
         }
         // The pair's entry keeps its first reason; that its share ran out is told here.
         out.short |= sub.used() > share;
@@ -2214,7 +2371,7 @@ fn face<'a>(
 
 /// One pair of different edges of the face's `edges`.
 fn two<'a>(
-    body: &Brep,
+    (body, far): (&Brep, &Extent<'_>),
     f: Face<'a>,
     [a, b]: [&Bound<'a>; 2],
     edges: &[Bound<'a>],
@@ -2240,6 +2397,7 @@ fn two<'a>(
         joint,
         allowed,
         same: a.reach.max(b.reach),
+        limit: Limit::new(a.reach.max(b.reach), body.resolution(), far).drawn(&[a.curve, b.curve]),
         end: 2.0 * wide + allowed,
         slack: Some(round_up(a.stated + b.stated)),
     };
@@ -2363,7 +2521,8 @@ pub fn loops_crossed(
     for _ in face.uses() {
         step(budget, 1)?;
     }
-    let mut read = Read::new();
+    let (mut read, far) = (Read::new(), Extent::of(body, stop));
+    let far = &far;
     let Ok(edges) = bounds(body, face, &mut read) else {
         return Ok(None);
     };
@@ -2399,6 +2558,8 @@ pub fn loops_crossed(
                 joint: [[false; 2]; 2],
                 allowed,
                 same: a.reach.max(b.reach),
+                limit: Limit::new(a.reach.max(b.reach), body.resolution(), far)
+                    .drawn(&[a.curve, b.curve]),
                 end: allowed,
                 slack: Some(round_up(a.stated + b.stated)),
             };
@@ -2521,7 +2682,7 @@ fn report(f: Face<'_>, pair: &Pair<'_, '_>, told: Told, out: &mut Found) {
 /// A NURBS edge against itself: cut until each piece moves one way along an axis (and so
 /// does not cross itself), each cut's two sides searched as two edges that share the cut.
 fn own(
-    body: &Brep,
+    (body, far): (&Brep, &Extent<'_>),
     f: Face<'_>,
     e: &Bound<'_>,
     budget: &mut Budget,
@@ -2571,6 +2732,7 @@ fn own(
             joint: [[false, closed], [true, false]],
             allowed,
             same: e.reach,
+            limit: Limit::new(e.reach, body.resolution(), far).drawn(&[e.curve]),
             end: if closed {
                 2.0 * wide + allowed
             } else {

@@ -744,6 +744,15 @@
 //! surfaces do not meet. The allowance carries both faces' accuracies once. A bracket closed
 //! to [`NEAR`]` allowed` still holding the allowance is undecided.
 //!
+//! *Exactly the resolution* (row `PF10945`). Two faces that stand the resolution apart are two
+//! places, and a wall, a floor or a gap that thick is no fault (Brett's D190). The pair's allowance
+//! holds the rounding of copies past the resolution, so that nothing within it reads as a crossing; whether two
+//! places are one is read at the resolution less their rounding along their own difference
+//! ([`least_apart_along`](scx_num::tol::least_apart_along)), where neither face states a wider accuracy. Two faces
+//! with no vertex in common that are proved that far apart (module `apart`) neither lie on each other nor
+//! touch, whatever tolerance found them one surface; a gap the search has to find is clear from the resolution
+//! on, a touch under that distance along its own witness, and left undecided between.
+//!
 //! *A shared vertex*: every item the crossing scored, its contact curves (tangent curves, and
 //! a traced branch bound only to the surfaces) and its isolated points (tangent points, short
 //! crossings, touches) are scored by `t(p) = min(sd_a(p), sd_b(p), |p - v| - r_v)` over the
@@ -838,15 +847,19 @@ use scx_surface::{
     point_curve_gap, recognize_kinds,
 };
 
+use crate::clearance::{Extent, Limit, Place};
 use crate::error::CheckError;
 use crate::findings::{Finding, Undecided, VanishingTouch, Why};
 use crate::gaps::{Found, Lifts, NEAR};
 use crate::{Fold, fold};
 
+use self::apart::stand_apart;
 use self::band::crease::halves::{self, HalvesEnd, halves_clean};
 use self::conic_at::ConicAt;
 use self::corner::Local;
 
+mod apart;
+pub(crate) use apart::off_curve;
 mod asks;
 mod balls;
 mod band;
@@ -3040,6 +3053,13 @@ fn pair<'n, 'b: 'n>(
     });
     let allowed = coincidence_reach_3d(res, accs[0], accs[1], size).mm();
     out.asked.allowed = allowed;
+    // What stands the resolution apart is two places, though the reach holds the rounding past it
+    // (module doc, "Exactly the resolution").
+    let far = Extent::known(body.bounding_box().map_or([0.0; 3], |e| {
+        let (p, q) = (e.min(), e.max());
+        [(p.x, q.x), (p.y, q.y), (p.z, q.z)].map(|(a, b)| a.abs().max(b.abs()))
+    }));
+    let limit = Limit::new(coincident(res, accs[0], accs[1]).mm(), res, &far);
     let open = |why| Undecided::FacesCross {
         a: ia,
         b: ib,
@@ -3174,10 +3194,10 @@ fn pair<'n, 'b: 'n>(
         ruling::near_trim(a, b, &shared, allowed, share, stop)
     }) {
         Ok(true) if by_distance => {
-            return near_touch(body, [a, b], (allowed, size), budget, stop, out);
+            return near_touch(body, [a, b], (limit, size), budget, stop, out);
         }
         Ok(true) if check_contact => {
-            let (rims, at) = ([&**ba, &**bb], [allowed, size]);
+            let (rims, at) = ([&**ba, &**bb], (allowed, size, limit));
             return rims_touch(body, [a, b], rims, corners_of(), at, budget, stop, out);
         }
         Ok(true) => return Ok(()),
@@ -3657,7 +3677,7 @@ fn pair<'n, 'b: 'n>(
                 // A face wholly within its strips (or its narrow ends) scores within them
                 // everywhere.
                 if check_contact {
-                    let (rims, at) = ([&**ba, &**bb], [allowed, size]);
+                    let (rims, at) = ([&**ba, &**bb], (allowed, size, limit));
                     return rims_touch(body, [a, b], rims, corners_of(), at, budget, stop, out);
                 }
                 return Ok(());
@@ -4638,6 +4658,19 @@ fn pair<'n, 'b: 'n>(
     }
     coincident |= traced.iter().any(|t| t.coincident.iter().any(wide));
     let before = items.len();
+    // Two faces the closed forms' tolerance reads as one surface may stand the resolution apart
+    // (module doc, "Exactly the resolution").
+    if coincident && shared.is_empty() && corners_of().is_empty() {
+        match stand_apart([a, b], limit, budget, stop) {
+            Ok(Place::Two) => return Ok(()),
+            Ok(Place::Open) => {
+                out.undecided.push(open(Why::Precision));
+                return Ok(());
+            }
+            Ok(Place::One) => {}
+            Err(h) => return halt(h, open, out),
+        }
+    }
     if coincident {
         for (k, other) in [(0, 1), (1, 0)] {
             let mine = pair.bounds.get(k).map_or(&[][..], |v| &v[..]);
@@ -4728,7 +4761,7 @@ fn pair<'n, 'b: 'n>(
         }
     }
     if by_distance {
-        return near_touch(body, [a, b], (allowed, size), budget, stop, out);
+        return near_touch(body, [a, b], (limit, size), budget, stop, out);
     }
     let Some(touch) = touch else {
         return Ok(());
@@ -4745,7 +4778,7 @@ fn pair<'n, 'b: 'n>(
     let asked = if closed.is_some() {
         None
     } else {
-        let (rims, at) = (edges.each_ref().map(|b| &***b), [allowed, size]);
+        let (rims, at) = (edges.each_ref().map(|b| &***b), (allowed, size, limit));
         match rims::ask(body, [a, b], rims, corners_of(), at, budget, stop) {
             Ok(r) => Some(r),
             Err(h) => return halt(h, touch_open, out),
@@ -4793,7 +4826,10 @@ fn pair<'n, 'b: 'n>(
     // leave at a small angle: the rims say whether they leave (module doc, "Shells touching").
     // perf: PF6547: the rims' search on a pair whose closed form does not clear it of a touch.
     let asked = if asked.is_none() && !matches!(touched, Outcome::Clean) {
-        let (rims, at) = (pair.bounds.each_ref().map(|b| &***b), [allowed, size]);
+        let (rims, at) = (
+            pair.bounds.each_ref().map(|b| &***b),
+            (allowed, size, limit),
+        );
         match rims::ask(body, [a, b], rims, corners_of(), at, budget, stop) {
             Ok(r) => {
                 if matches!(r, rims::Rims::Clear) {
@@ -5049,19 +5085,19 @@ fn rims_touch(
     [a, b]: [Face<'_>; 2],
     bounds: [&[Bound<'_>]; 2],
     corners: &[Corner],
-    [allowed, size]: [f64; 2],
+    at: (f64, f64, Limit<'_>),
     budget: &mut Budget,
     stop: &Stop,
     out: &mut Found,
 ) -> Result<(), CheckError> {
-    let (ia, ib, reach) = (a.id(), b.id(), Length::from_mm(allowed));
+    let (ia, ib, reach) = (a.id(), b.id(), Length::from_mm(at.0));
     let open = |why| Undecided::ShellsTouch {
         a: ia,
         b: ib,
         allowed: reach,
         why,
     };
-    match rims::ask(body, [a, b], bounds, corners, [allowed, size], budget, stop) {
+    match rims::ask(body, [a, b], bounds, corners, at, budget, stop) {
         Ok(rims::Rims::Clear) => {}
         Ok(rims::Rims::Touch(witness)) => out.list.push(Finding::ShellsTouch {
             a: ia,
@@ -5076,27 +5112,34 @@ fn rims_touch(
 }
 
 /// Whether two faces of shells apart that share no vertex, and do not cross, touch: whether
-/// their least distance, as closed trimmed faces, is within `allowed` (module doc, shells
+/// their least distance, as closed trimmed faces, is under the limit (module doc, shells
 /// touching). The witness is the pair's point on the first face.
 // perf: one certified distance search ([`faces_contact`]) on each such pair whose boxes meet,
 // in place of the scores of the pair's intersection.
 fn near_touch(
     body: &Brep,
     [a, b]: [Face<'_>; 2],
-    (allowed, size): (f64, f64),
+    (limit, size): (Limit<'_>, f64),
     budget: &mut Budget,
     stop: &Stop,
     out: &mut Found,
 ) -> Result<(), CheckError> {
+    // Clear only where no two places can be nearer than two are, whichever way they are parted.
+    let bar = limit.any_way(budget);
     // The body's largest coordinate, whose rounding floors the bracket's width.
-    let aim = Aim::near_at(allowed, size);
-    let (ia, ib, reach) = (a.id(), b.id(), Length::from_mm(allowed));
+    let aim = Aim::near_at(bar, size);
+    let (ia, ib, reach) = (a.id(), b.id(), Length::from_mm(limit.reach()));
     let open = |why| Undecided::ShellsTouch {
         a: ia,
         b: ib,
         allowed: reach,
         why,
     };
+    match stand_apart([a, b], limit, budget, stop) {
+        Ok(Place::Two) => return Ok(()),
+        Ok(_) => {}
+        Err(h) => return halt(h, open, out),
+    }
     let (near, why) = match faces_contact(body, &[ia], body, &[ib], aim, budget, stop) {
         Ok(near) => (near, Why::AtAllowance),
         Err(ContactError::Short { reached, why }) => match why {
@@ -5107,14 +5150,16 @@ fn near_touch(
         },
         Err(ContactError::Query(e)) => return halt(e.into(), open, out),
     };
-    match (near.gap.exceeds(allowed), near.witness) {
+    match (near.gap.exceeds(bar), near.witness) {
         (Some(true), _) => {}
-        (Some(false), Some(at)) => out.list.push(Finding::ShellsTouch {
-            a: ia,
-            b: ib,
-            witness: at.a.point,
-            allowed: reach,
-        }),
+        (Some(false), Some(at)) if limit.touches(near.gap, at.a.point, at.b.point, budget) => {
+            out.list.push(Finding::ShellsTouch {
+                a: ia,
+                b: ib,
+                witness: at.a.point,
+                allowed: reach,
+            });
+        }
         _ => out.undecided.push(open(why)),
     }
     Ok(())
