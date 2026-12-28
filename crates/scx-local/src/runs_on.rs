@@ -197,6 +197,14 @@ fn refuse_spent<K>(
         if left {
             continue;
         }
+        let read = match &went {
+            Some(w) => w,
+            None => &*went.insert(Went::of(&made.changes.faces, meter)?),
+        };
+        if let Some(beside) = end.passes_beside(picks, &made.body, read, meter)? {
+            let faces = vec![*id, beside];
+            return Err(MoveRefusal::PassesEnd { faces }.into());
+        }
         let mut ways = Vec::new();
         for post in spent {
             ways.extend(end.flat(post, meter)?.map(|x| x.1));
@@ -336,14 +344,18 @@ struct Went<'a> {
     changes: &'a EntityChanges<FaceId>,
     absorbed: BTreeSet<FaceId>,
     into: BTreeMap<FaceId, BTreeSet<FaceId>>,
+    /// The faces that others were merged into.
+    joined: BTreeSet<FaceId>,
 }
 
 impl<'a> Went<'a> {
     fn of(changes: &'a EntityChanges<FaceId>, meter: &mut Meter<'_>) -> Result<Self, LocalError> {
         let mut absorbed = BTreeSet::new();
         let mut into: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
+        let mut joined = BTreeSet::new();
         for m in &changes.merged {
             meter.spend(1)?;
+            joined.insert(m.survivor);
             for &gone in &m.absorbed {
                 meter.spend(1)?;
                 absorbed.insert(gone);
@@ -374,6 +386,7 @@ impl<'a> Went<'a> {
             changes,
             absorbed,
             into,
+            joined,
         })
     }
 
@@ -497,6 +510,25 @@ enum Told {
     Unread,
     /// It ran on past the face, and nothing is left of the faces it stood along.
     Spent,
+}
+
+/// The face that comes after a neighbour of the end along the outline of a wall.
+#[derive(Clone, Copy)]
+struct Next {
+    face: FaceId,
+    /// That neighbour. `None` where the face itself comes first along the outline and shares no edge with the
+    /// end: the end only touches it at a corner, and has still to meet it.
+    after: Option<FaceId>,
+    /// Whether it closes the notch: its edge with the wall does not bend away, as at a mouth.
+    closes: bool,
+}
+
+/// How a face stands in the finished body to a plane that it stood on one side of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Over {
+    No,
+    Part,
+    Whole,
 }
 
 /// A held face and another neighbour of the end, at the corner `from` of the end.
@@ -1124,6 +1156,187 @@ impl<'a> End<'a> {
             }
         }
         Ok(false)
+    }
+
+    /// The face that the end ran on past where it should have met it on its way (rows PF11338, PF11339). The end
+    /// draws back along a wall between two neighbours. Where one of those ends short of the wall's far side, the
+    /// next face along the wall's outline bounds the end from there on; moved in one step the end keeps the
+    /// neighbour it had. With nothing left of the wall, it stands past the next faces at both its sides, which look
+    /// different ways, and it stands across one of them or past one that closes the notch.
+    ///
+    /// So too where it stands past a neighbour that goes on to the mouth: that one was used up on the way, and
+    /// the end came out wider than the notch.
+    ///
+    /// Where the two look one way, or the end is past both with all its corners, it has left by the mouth, whole.
+    /// A round face at the mouth is not told: the flat one at the other side decides then.
+    ///
+    /// The faces are read off the body given, as the result may have none of them left.
+    fn passes_beside(
+        &mut self,
+        picks: &BTreeSet<FaceId>,
+        made: &Brep,
+        went: &Went<'_>,
+        meter: &mut Meter<'_>,
+    ) -> Result<Option<FaceId>, LocalError> {
+        let mut read = BTreeSet::new();
+        for u in self.face.uses() {
+            let e = u.edge();
+            meter.spend(1 + e.fins().len())?;
+            for wall in e.fins().map(|x| x.face) {
+                if wall == self.face.id()
+                    || picks.contains(&wall)
+                    || self.bends_away(e, meter)? != Some(false)
+                    || !read.insert(wall)
+                    || self.left_but(wall, None, meter)?
+                {
+                    continue;
+                }
+                for next in self.next_along(wall, meter)? {
+                    // A neighbour that ends at the mouth bounds the end all the way there.
+                    for after in next.iter().filter(|x| !x.closes).filter_map(|x| x.after) {
+                        if !picks.contains(&after)
+                            && let Some(plane) = self.flat(after, meter)?
+                            && self.went_over(plane, wall, made, went, meter)? != Over::No
+                        {
+                            return Ok(Some(after));
+                        }
+                    }
+                    let [a, b] = next;
+                    if a.face == b.face || next.iter().any(|x| picks.contains(&x.face)) {
+                        continue;
+                    }
+                    let planes = [self.flat(a.face, meter)?, self.flat(b.face, meter)?];
+                    if let [Some((_, m)), Some((_, n))] = planes
+                        && !two_ways(&[m], &[n], meter)?
+                    {
+                        continue;
+                    }
+                    let mut beside = None;
+                    let mut all = true;
+                    for (x, plane) in next.iter().zip(planes) {
+                        let over = match plane {
+                            Some(plane) => self.went_over(plane, wall, made, went, meter)?,
+                            // Nothing is left of the wall, so the end is past a round face that closes it.
+                            None if x.closes => Over::Whole,
+                            None => continue,
+                        };
+                        all &= over != Over::No;
+                        if over == Over::Part || (x.closes && over == Over::Whole) {
+                            // One that closes the notch is the one it should have met.
+                            beside = beside.filter(|_| !x.closes).or(Some(x.face));
+                        }
+                    }
+                    if all && beside.is_some() {
+                        return Ok(beside);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// For each stretch of the outline of `wall` that the end takes up, the faces that come after its
+    /// neighbours there, one to each side. What goes on in a neighbour's plane counts as the neighbour.
+    fn next_along(
+        &mut self,
+        wall: FaceId,
+        meter: &mut Meter<'_>,
+    ) -> Result<Vec<[Next; 2]>, LocalError> {
+        let end = self.face.id();
+        let mut out = Vec::new();
+        for l in self.body.face(wall).into_iter().flat_map(Face::loops) {
+            let mut sides: Vec<(FaceId, Edge<'a>)> = Vec::new();
+            for u in l.uses() {
+                let e = u.edge();
+                meter.spend(1 + e.fins().len())?;
+                sides.extend(
+                    e.fins()
+                        .map(|x| x.face)
+                        .find(|&f| f != wall)
+                        .map(|f| (f, e)),
+                );
+            }
+            let n = sides.len();
+            let at = |k: usize| sides.get(k % n.max(1)).copied();
+            let ends = |k: usize| at(k).is_some_and(|x| x.0 == end);
+            for k in (0..n).filter(|&k| ends(k) && !ends(k + 1)) {
+                let mut next = [None; 2];
+                // On from the stretch's last edge, and back over it from there.
+                for (to, step) in next.iter_mut().zip([1, n - 1]) {
+                    let mut beside = None;
+                    for (f, e) in (1..n).filter_map(|i| at(k + i * step)) {
+                        meter.spend(1)?;
+                        if f == end {
+                            continue;
+                        }
+                        if beside.is_none() && !self.neighbours(meter)?.contains(&f) {
+                            let closes = self.bends_away(e, meter)? != Some(true);
+                            *to = Some(Next {
+                                face: f,
+                                after: None,
+                                closes,
+                            });
+                            break;
+                        }
+                        let known = *beside.get_or_insert(f);
+                        if !self.level(f, known, meter)? {
+                            let closes = self.bends_away(e, meter)? != Some(true);
+                            *to = Some(Next {
+                                face: f,
+                                after: Some(known),
+                                closes,
+                            });
+                            break;
+                        }
+                    }
+                }
+                if let [Some(a), Some(b)] = next {
+                    out.push([a, b]);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the end, which stood on one side of the plane at `q`, comes further over to the other side in the
+    /// finished body. Where nothing is left of the end, as it went out through a wall, `wall` is read, which it
+    /// drew out with it.
+    fn went_over(
+        &self,
+        (q, m): (Point3, Vec3),
+        wall: FaceId,
+        made: &Brep,
+        went: &Went<'_>,
+        meter: &mut Meter<'_>,
+    ) -> Result<Over, LocalError> {
+        let (lo, hi) = extent(self.face, q, m, meter)?.unwrap_or_default();
+        let over = match (lo < -self.zone, hi > self.zone) {
+            (true, true) => return Ok(Over::No),
+            (false, true) => -m,
+            _ => m,
+        };
+        let id = self.face.id();
+        let gone = !went.pieces(id).any(|f| made.face(f).is_some());
+        let of = if gone { wall } else { id };
+        let mut was = 0_f64;
+        for f in [Some(self.face), self.body.face(of)].into_iter().flatten() {
+            was = extent(f, q, over, meter)?.map_or(was, |x| was.max(x.1));
+        }
+        let (mut under, mut past) = (false, false);
+        // A piece that is one face with another, as an end that lands in the front's plane is, tells how far that
+        // one goes and not how far the end does.
+        let own = went.pieces(of).filter(|f| !went.joined.contains(f));
+        for f in own.filter_map(|f| made.face(f)) {
+            if let Some((lo, hi)) = extent(f, q, over, meter)? {
+                under |= lo < -self.zone;
+                past |= hi > was + self.zone;
+            }
+        }
+        Ok(match (past, under) {
+            (false, _) => Over::No,
+            (true, true) => Over::Part,
+            (true, false) => Over::Whole,
+        })
     }
 
     /// Tells `each` of every face the end may have come to run on past what the finished body says. Gives

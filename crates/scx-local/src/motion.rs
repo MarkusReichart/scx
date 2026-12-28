@@ -252,7 +252,7 @@ pub enum MoveRefusal {
     /// floor would be left as a step over the moved face, or a pit over the boss. So too where faces
     /// move to different sides and a boss on one comes out past its edge ([`crate::without_cut_open`]).
     PassesEnd {
-        /// The faces moved.
+        /// The faces moved. After the end of a notch, the face that it should have met on its way.
         faces: Vec<FaceId>,
     },
     /// A moved face, or one beside it, is a net, the move passes other faces, and geometry promotion is

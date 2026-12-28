@@ -106,7 +106,7 @@ fn each(
                         Err(OffsetError::Local(LocalError::Refused(LocalRefusal::Move(
                             MoveRefusal::PassesEnd { faces },
                         )))) => {
-                            assert_eq!(faces, [end], "{what}");
+                            assert_eq!(faces.first(), Some(&end), "{what}");
                             told(&what, on, d, side, None);
                         }
                         Err(e) => panic!("{what}: {e:?}"),
@@ -162,13 +162,103 @@ fn an_end_wholly_past_the_other_face_is_past_a_second_stop() {
             let asks = [(end, mm(-3.99))];
             let made = with_cx(proofs, |cx| offset_faces(&body, &asks, Join::Extend, cx));
             let refused = matches!(&made, Err(OffsetError::Local(LocalError::Refused(
-                LocalRefusal::Move(MoveRefusal::PassesEnd { faces })))) if faces == &[end]);
+                LocalRefusal::Move(MoveRefusal::PassesEnd { faces })))) if faces.first() == Some(&end));
             assert!(
                 refused,
                 "{on:?}, {proofs:?}: {:?}",
                 made.map(|d| d.report.warnings)
             );
         }
+    }
+}
+
+/// The section of a step as wide as the block, and of one whose roof rises from 0.15 to 0.3.
+const WIDE: [(f64, f64); 4] = [(-21.0, -1.0), (1.0, -1.0), (1.0, 0.3), (-21.0, 0.3)];
+const ROOFED: [(f64, f64); 4] = [(-0.5, -1.0), (1.0, -1.0), (1.0, 0.6), (-0.5, 0.15)];
+
+/// The step with its inner corner cut off from (-0.5, 0.1) to (-0.3, 0.3).
+const CUT: [(f64, f64); 5] = [
+    (-0.5, -1.0),
+    (1.0, -1.0),
+    (1.0, 0.3),
+    (-0.3, 0.3),
+    (-0.5, 0.1),
+];
+
+/// The section of a notch, the plane of its end, and how far that end is moved.
+type Case = (&'static [(f64, f64)], [f64; 3], &'static [f64]);
+
+/// Ends that the side y = 0 cuts short of the step's wall x = -0.5 or of the side x = 0. Moved in one step they
+/// kept y = 0 as their bound and ran past that wall or side: by 0.02 mm3 for the first at 2.97, by 24,700 for
+/// the third at 8.98. The fifth only touches the slanted
+/// wall at a corner. The last starts across the whole notch and outlives its wall, under the slanted roof.
+/// Refused in both modes, on the block and in the tray, by itself and picked with the top in either order;
+/// the direct move makes no such body either.
+#[test]
+fn an_end_does_not_run_past_a_face_it_should_have_met() {
+    let ends: [Case; 6] = [
+        (&STEP, [-0.3, 0.0, -0.09], &[2.97, 3.87, 8.87]),
+        (&STEP, [0.3, 0.0, 0.06], &[8.86]),
+        (&STEP, [0.05, 0.1, 0.01], &[4.98, 8.98]),
+        (&STEP, [-0.3, -0.1, 0.0], &[8.86]),
+        (&CUT, [-0.3, 0.0, -0.09], &[2.98, 5.0, 9.0]),
+        (&ROOFED, [-0.3, 0.0, -0.9], &[3.16, 4.16]),
+    ];
+    for (ring, on, by) in ends {
+        for tray in [false, true] {
+            let (body, end) = block(ring, on, tray);
+            let up = |f: scx_brep::Face<'_>| {
+                Some((f.id(), f.outward_flat().filter(|x| x.1.z > 0.9)?.0.z))
+            };
+            let top = body
+                .faces()
+                .filter_map(up)
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            let top = top.unwrap().0;
+            for &d in by {
+                let way = mm(if tray { -d } else { d });
+                for proofs in [Proofs::Prove, Proofs::Sample] {
+                    let what = format!("{on:?} out {d}, tray {tray}, {proofs:?}");
+                    let far = (top, mm(0.25));
+                    for asks in [
+                        vec![(end, way)],
+                        vec![(end, way), far],
+                        vec![far, (end, way)],
+                    ] {
+                        let made =
+                            with_cx(proofs, |cx| offset_faces(&body, &asks, Join::Extend, cx));
+                        assert!(made.is_err(), "{what}: {asks:?}");
+                    }
+                    let motion = Motion::Offset(way);
+                    let made = with_cx(proofs, |cx| direct::move_faces(&body, &[end], motion, cx));
+                    assert!(made.is_err(), "{what}, moved");
+                }
+            }
+        }
+    }
+}
+
+/// The first of those ends, stopped inside the notch, is right as it is: the space it goes through is put in.
+/// So is the end of a step as wide as the block that goes out whole through the side x = 0, between the front and
+/// the side y = 0: each of its lines along x goes on by the way along x, over 3 by 0.3.
+#[test]
+fn an_end_that_should_meet_no_other_face_stands() {
+    for proofs in [Proofs::Prove, Proofs::Sample] {
+        let (body, end) = block(&WIDE, [0.3, 0.0, 0.06], false);
+        let asks = [(end, mm(3.87))];
+        let made = with_cx(proofs, |cx| offset_faces(&body, &asks, Join::Extend, cx)).unwrap();
+        let gain = clean_volume(&made.body, "wide") - clean_volume(&body, "wide");
+        let along = 3.87 * 1.09_f64.sqrt() / 0.3;
+        assert!((gain - 3.0 * 0.3 * along).abs() < 1e-7, "{gain}");
+
+        let (body, end) = block(&STEP, [-0.3, 0.0, -0.09], false);
+        let asks = [(end, mm(1.5))];
+        let made = with_cx(proofs, |cx| offset_faces(&body, &asks, Join::Extend, cx)).unwrap();
+        let gain = clean_volume(&made.body, "inside") - clean_volume(&body, "inside");
+        // Over x -0.5 to 0 from y = min(0, -0.3 x - 0.09) to that plane moved by the way along y; the plane is
+        // over y = 0 on a triangle 0.2 by 0.06.
+        let filled = 0.3 * (0.5 * 1.5 * 1.09_f64.sqrt() - 0.2 * 0.06 / 2.0);
+        assert!((gain - filled).abs() < 1e-7, "{gain} for {filled}");
     }
 }
 
@@ -264,7 +354,7 @@ fn a_costly_pick_does_not_hide_a_fin() {
             offset_faces(&body, &asks, Join::Extend, cx).map(|d| d.report.warnings)
         });
         let refused = matches!(&made, Err(OffsetError::Local(LocalError::Refused(
-            LocalRefusal::Move(MoveRefusal::PassesEnd { faces })))) if faces == &[end]);
+            LocalRefusal::Move(MoveRefusal::PassesEnd { faces })))) if faces.first() == Some(&end));
         assert!(refused, "{made:?}");
     }
 }
