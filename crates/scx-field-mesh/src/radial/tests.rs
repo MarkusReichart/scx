@@ -89,6 +89,29 @@ fn hollow_and_disconnected_sources_are_refused() {
     );
 }
 #[test]
+fn thin_reentry_between_samples_can_leave_a_clean_but_incomplete_preview() {
+    // On every ray the shell lies strictly between samples 10 and 11 of 16.
+    let mut cfg = settings();
+    cfg.limits.ray_intervals = 16;
+    let shell = |r: f64| (r - 1.3125).abs() - 0.001;
+    let value = |p| sphere(p).min(shell(length(p)));
+    assert!(value([1.25, 0., 0.]) > 0.);
+    assert!(value([1.3125, 0., 0.]) < 0.);
+    assert!(value([1.375, 0., 0.]) > 0.);
+
+    let field = Fun(value);
+    let preview = run(&field, cfg).unwrap();
+    clean(&preview);
+    // The probe checks cover only the surface that was actually found.
+    let ball = run(&Fun(sphere), cfg).unwrap();
+    assert_eq!(preview.geometry.vertices, ball.geometry.vertices);
+    assert_eq!(preview.geometry.triangles, ball.geometry.triangles);
+
+    // Now sample the midpoint of that interval, inside the shell.
+    cfg.limits.ray_intervals = 32;
+    assert_eq!(run(&field, cfg).unwrap_err(), Refusal::Reentry);
+}
+#[test]
 fn touching_spheres_and_zero_intervals_refuse() {
     let cfg = settings();
     let pinched = Fun(|p| (length(p) - 0.5).min(length(sub(p, [1., 0., 0.])) - 0.5));
