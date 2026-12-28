@@ -1,6 +1,7 @@
 // Written for solidcorex.
 //! Use field signs for projection and screening, with no distance assumption.
-use super::{MeshError, Pass, Result, Vec3, dot, norm, normal, split::Vertex, sub, unit};
+use super::split::{Vertex, child_direction};
+use super::{MeshError, Pass, Result, Vec3, dot, norm, normal, sub, unit};
 
 fn offset([x, y, z]: Vec3, [a, b, c]: Vec3, t: f64) -> Vec3 {
     [x + t * a, y + t * b, z + t * c]
@@ -175,10 +176,9 @@ impl Pass<'_, '_> {
         for tri in children {
             let after = tri.map(|v| v.p);
             let m = normal(after);
-            let Some(dir) = unit(m) else { return Ok(false) };
-            if dot(dir, axis) <= 0.05 || dot(m, axis) <= 1e-5 * norm(n) {
+            let Some(dir) = child_direction(m, axis, norm(n)) else {
                 return Ok(false);
-            }
+            };
             let (num, back) = self.misses(after, dir)?;
             count += num;
             if back || count > limit {

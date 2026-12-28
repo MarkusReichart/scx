@@ -1,6 +1,6 @@
 // Written for solidcorex.
 //! Keep the segment between inserts on a two-cut triangle as an edge.
-use super::{Edge, Face, Marks, Vec3, dot, norm, normal, sides, sub};
+use super::{Edge, Face, Marks, Vec3, dot, norm, normal, sides, sub, unit};
 
 #[derive(Clone, Copy)]
 pub(super) struct Vertex {
@@ -10,14 +10,25 @@ pub(super) struct Vertex {
 
 type Triangle = [Vertex; 3];
 
-fn quality(t: Triangle) -> f64 {
+// Use the same orientation and projected area limits when ranking a
+// diagonal as when screening its children against the field.
+pub(super) fn child_direction(m: Vec3, axis: Vec3, area: f64) -> Option<Vec3> {
+    let dir = unit(m)?;
+    (dot(dir, axis) > 0.05 && dot(m, axis) > 1e-5 * area).then_some(dir)
+}
+
+fn quality(t: Triangle, axis: Vec3, area: f64) -> f64 {
     let p = t.map(|v| v.p);
+    let m = normal(p);
+    if child_direction(m, axis, area).is_none() {
+        return 0.;
+    }
     let [a, b, c] = p;
     let sum = [sub(a, b), sub(b, c), sub(c, a)]
         .map(|v| dot(v, v))
         .into_iter()
         .sum::<f64>();
-    norm(normal(p)) / sum
+    norm(m) / sum
 }
 
 pub(super) fn children(ids: Face, points: [Vec3; 3], marks: &Marks) -> Vec<Triangle> {
@@ -43,7 +54,10 @@ pub(super) fn children(ids: Face, points: [Vec3; 3], marks: &Marks) -> Vec<Trian
         [Some(p), Some(q), None] => {
             let first = [[a, p, q], [a, q, c]];
             let second = [[a, p, c], [p, q, c]];
-            let worse = |[x, y]: [Triangle; 2]| quality(x).min(quality(y));
+            let n = normal(points);
+            let area = norm(n);
+            let axis = unit(n).unwrap_or([0.; 3]);
+            let worse = |[x, y]: [Triangle; 2]| quality(x, axis, area).min(quality(y, axis, area));
             let [x, y] = if worse(first) >= worse(second) {
                 first
             } else {

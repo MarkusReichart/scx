@@ -314,6 +314,26 @@ fn provider_failure_does_not_fall_back_to_the_input() {
 }
 
 #[test]
+fn a_two_cut_face_uses_the_diagonal_that_keeps_its_orientation() {
+    use super::{Marks, normal, split, unit};
+
+    let face = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    // The rounder pair would have a child pointing almost sideways
+    // (cosine 0.032) or backwards. The other diagonal avoids both.
+    for y in [0.20, 0.22] {
+        let marks = Marks::from([([0, 1], [0.6, y, 0.25]), ([1, 2], [0.7, 0.25, -0.2])]);
+        for ids in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+            let children = split::children(ids, ids.map(|i| face[i as usize]), &marks);
+            assert_eq!(children.len(), 3);
+            for tri in children {
+                let n = normal(tri.map(|v| v.p));
+                assert!(unit(n).is_some_and(|[_, _, z]| z > 0.05));
+            }
+        }
+    }
+}
+
+#[test]
 fn all_cut_patterns_preserve_the_oriented_boundary() {
     use super::{Marks, sides, split};
     use std::collections::BTreeMap;
