@@ -221,7 +221,13 @@ impl Build<'_, '_> {
                 break;
             };
             let [i, a, b] = ids;
+            // A fully restored face has no orientation change to undo.
+            // Even if its squared area underflows, it must still query
+            // the tree for other moving faces after a partner retreats.
             let other = if first == 0
+                && ids
+                    .into_iter()
+                    .any(|id| self.mesh.vertices.get(id as usize) != original.get(id as usize))
                 && !aligned(
                     original,
                     &self.mesh.vertices,
@@ -284,4 +290,55 @@ impl Build<'_, '_> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn stationary_tiny_face_still_checks_its_second_partner() -> Result<(), MeshError> {
+    use super::{Aabb, BTreeMap, Budget, Mesh, Settings, Stop, Work};
+    use crate::embedding::Contact;
+
+    // The stationary face has a subnormal squared area. The two larger
+    // faces slide in from opposite sides and both cross its interior.
+    let s = 1e-80;
+    let mut mesh = Mesh::default();
+    mesh.vertices.extend([[0.; 3], [s, 0., 0.], [0., s, 0.]]);
+    mesh.triangles.push([0, 1, 2]);
+    for x in [0.25 * s, 0.6 * s] {
+        let v = mesh.vertices.len() as u32;
+        mesh.vertices
+            .extend([[x, -1., -1.], [x, 1., -1.], [x, 0., 1.]]);
+        mesh.triangles.push([v, v + 1, v + 2]);
+    }
+    let mut original = mesh.vertices.clone();
+    let mut fans = vec![Vec::new(); original.len()];
+    for (k, &[i, j, h]) in mesh.triangles.iter().enumerate() {
+        for [a, b, c] in [[i, j, h], [j, h, i], [h, i, j]] {
+            fans[a as usize].push([b, c]);
+            if k != 0 {
+                original[a as usize][0] = if k == 1 { -s } else { 2. * s };
+            }
+        }
+    }
+    assert!(mesh.pair_contact([0, 1, 2], [3, 4, 5])?);
+    assert!(mesh.pair_contact([0, 1, 2], [6, 7, 8])?);
+    let mut budget = Budget::unlimited();
+    let stop = Stop::new();
+    let mut build = Build {
+        fields: &[],
+        program: &[],
+        work: Work::Shared(&mut budget, &stop),
+        domain: Aabb {
+            min: [-2.; 3],
+            max: [2.; 3],
+        },
+        settings: Settings {
+            tolerance: 1.,
+            max_cells: 1,
+        },
+        mesh,
+        index: BTreeMap::new(),
+    };
+    build.guard_seams(&original, &[1; 9], &fans)?;
+    assert_eq!(build.mesh.self_contact(usize::MAX)?, Contact::Clear);
+    Ok(())
 }
