@@ -1656,6 +1656,53 @@ mod tests {
         Surface::Plane(Plane::new(Frame::WORLD))
     }
 
+    /// Temporary: near-tangent corners as main reads them and as the shared term does.
+    #[test]
+    #[allow(clippy::print_stdout)]
+    fn near_tangent_corner_table() {
+        // `sum of c |x| + a1 |x| + b1 x + k x^2` and `a2 |y| + b2 y + k y^2` about `at`, biquadratic
+        // with a crease along each axis.
+        let net = |at: f64, c: f64, [a1, b1, a2, b2, k]: [f64; 5]| {
+            let knots = || KnotVector::new(2, vec![0., 0., 0., 0.5, 0.5, 1., 1., 1.]).unwrap();
+            let pairs = [(-1., -1.), (-1., 0.), (0., 0.), (0., 1.), (1., 1.)];
+            let part = |(p, q): (f64, f64), a: f64, b: f64| 0.5 * a * (p.abs() + q.abs()) + 0.5 * b * (p + q) + k * p * q;
+            let mut pts = Vec::new();
+            for u in pairs {
+                for v in pairs {
+                    pts.push([at + 0.5 * (u.0 + u.1), at + 0.5 * (v.0 + v.1), part(u, c + a1, b1) + part(v, a2, b2)]);
+                }
+            }
+            Surface::Nurbs(Arc::new(NurbsSurface::new(knots(), knots(), Net::new(5, 5, pts).unwrap(), None).unwrap()))
+        };
+        let uv = [Point2::new(0.5, 0.5); 2];
+        let (mut n, mut with, mut differ) = (0, 0, 0);
+        for at in [0.0, 100.0] {
+            for c in [0.0, 1.0, 20.0] {
+                for k in [-1.0, -0.1, 0.1, 1.0] {
+                    for e in 1..=17 {
+                        for m in [1.0, 3.0] {
+                            let d = m * 10f64.powi(-e);
+                            for f in [[2.0 * d, 0.0, 0.0, -d, k], [d, 0.3 * d, -d, 0.0, k], [0.5 * d, d, 0.0, d, k]] {
+                                let (a, b) = (net(at, c, [0.0; 5]), net(at, c, f));
+                                let Some(corner) = Corner::new([&a, &b], uv) else { continue };
+                                for reach in [1e-3, 1e-2, 1e-1, 0.5] {
+                                    let [old, new] = corner.both(reach, RES);
+                                    n += 1;
+                                    with += usize::from(!old.is_empty());
+                                    let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * x.abs().max(y.abs());
+                                    let same = old.len() == new.len() && old.iter().zip(&new).all(|(p, q)| near(p.0, q.0) && near(p.1, q.1) && p.2 == q.2);
+                                    if !same { differ += 1; println!("DIFF at {at} c {c} k {k} d {d:e} {f:?} reach {reach}: {old:?} -> {new:?}"); }
+                                    else if !old.is_empty() && at == 100.0 && c == 1.0 && k == -1.0 && m == 1.0 && reach == 0.5 { println!("same d {d:e} {f:?}: {old:?}"); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("{n} corners read, {with} with a clear wedge on main, {differ} differ");
+    }
+
     fn plane_extent() -> Extent2d {
         Extent2d::from_bounds(-5.0, -5.0, 5.0, 5.0).unwrap()
     }

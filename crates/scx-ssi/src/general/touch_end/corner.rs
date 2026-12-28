@@ -559,6 +559,16 @@ impl Corner<'_> {
         new
     }
 
+    #[cfg(test)]
+    pub(super) fn both(&self, reach: f64, res: f64) -> [Vec<(f64, f64, Hairpin)>; 2] {
+        [true, false].map(|as_main| {
+            AS_MAIN.set(as_main);
+            let out = self.clear_in(reach, res);
+            AS_MAIN.set(false);
+            out.iter().map(|c| (c.within, c.far, c.hairpin)).collect()
+        })
+    }
+
     fn clear_in(&self, reach: f64, res: f64) -> Vec<Clear> {
         let [e1, e2, n] = self.frame;
         let mut arms: Vec<f64> = self
