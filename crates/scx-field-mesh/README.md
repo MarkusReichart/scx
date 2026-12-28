@@ -64,9 +64,17 @@ With `branch::fitted_with_budget`, three sweeps redistribute vertices along
 their patches or creases and project onto up to three active zero surfaces.
 Each move stays within 0.45 cell diagonals of the original vertex and
 preserves the local orientation relative to the original triangles. A
-singular solve or unavailable gradient skips that move. The mesh keeps its
-connectivity and unresolved cells. This does not exclude self-intersection
-or guarantee error bounds or survival under coordinate rounding.
+singular solve or unavailable gradient skips that move. At seams the
+projection has up to eight iterations and can retry without sliding.
+A contact between triangles sharing a seam vertex triggers a local
+recheck. First shorten or discard the fitted displacements of ordinary
+patch vertices, then those of the shared crease if needed. Check the
+affected orientations and seam fans again after each adjustment.
+
+This preserves connectivity and unresolved cells. Contacts away from the
+checked fans can remain or arise during fitting. Use an independent
+contact audit on the result. The fit gives no error bound or guarantee
+of survival under coordinate rounding.
 
 Use `branch::mesh_with_budget` when the separate scalar fields are available.
 Pass the fields in order, plus a postfix program of `branch::Op`. For example,

@@ -105,8 +105,9 @@ pub fn mesh_with_budget(
 /// Clip as in [`mesh_with_budget`], then fit the resulting vertices to
 /// the active zero surfaces. All patches share one position per vertex
 /// throughout three fitting sweeps. Missing gradients, ill-conditioned
-/// constraints or a triangle reversal skip the proposed move. This local
-/// adjustment does not certify residuals or rule out new contacts.
+/// constraints or a triangle reversal skip the proposed move. At shared
+/// seams, a local triangle contact check can shorten or discard moves.
+/// It does not certify residuals or rule out contacts between patches.
 ///
 /// # Errors
 ///
