@@ -65,10 +65,12 @@ fn native_sphere_beyond_unit_translation_resolution() {
 #[test]
 fn native_sphere_with_large_faces() {
     check_native_sphere([0.; 3], 1e100, 5e99);
+    check_native_sphere([0.; 3], 1e200, 5e199);
 }
 #[test]
 fn native_sphere_with_small_faces() {
     check_native_sphere([0.; 3], 1e-100, 5e-101);
+    check_native_sphere([0.; 3], 1e-200, 5e-201);
 }
 fn check_native_sphere(center: Vec3, radius: f64, probe: f64) {
     let cfg = Settings {
