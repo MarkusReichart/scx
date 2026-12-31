@@ -39,6 +39,10 @@ use crate::error::BooleanError;
 use crate::imprint::on_loop;
 use crate::pinch;
 
+/// How many edges are passed over for one unit: a look at the kind of an edge's curve and of its two
+/// faces. An edge of a cylinder is paid for by itself.
+const BLOCK: usize = 64;
+
 /// A wall, the same for each piece of it: its kind, axis or normal, a point of it and its radius,
 /// to the bit.
 type Wall = [u64; 7];
@@ -155,8 +159,10 @@ fn lines(
     stop: &Stop,
 ) -> Result<BTreeMap<VertexId, Vec<Beside>>, BooleanError> {
     let mut out: BTreeMap<VertexId, Vec<Beside>> = BTreeMap::new();
-    for e in draft.edges() {
-        step(budget, stop)?;
+    for (i, e) in draft.edges().enumerate() {
+        if i % BLOCK == 0 {
+            step(budget, stop)?;
+        }
         let Some(EdgeShape::Curve {
             curve: Curve::Line(line),
             interval,
@@ -171,8 +177,13 @@ fn lines(
         let (Some(f), Some(g)) = (draft.face(f), draft.face(g)) else {
             continue;
         };
+        let pair = [f.surface(), g.surface()];
+        if !pair.iter().any(|s| matches!(s, Surface::Cylinder(_))) {
+            continue;
+        }
+        step(budget, stop)?;
         let along = line.direction() * interval.length();
-        let Some((walls, at, across)) = touch([f.surface(), g.surface()], along, zone) else {
+        let Some((walls, at, across)) = touch(pair, along, zone) else {
             continue;
         };
         let off = (line.point(interval.mid()) - at).dot(across);
