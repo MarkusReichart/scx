@@ -9,12 +9,16 @@
 //!
 //! Two faces that the change moves apart are a step's ([`super::step`]).
 
-use scx_brep::{Brep, EdgeId, EdgeShape, FaceId, Vertex};
+use std::collections::BTreeSet;
+
+use scx_brep::{EdgeId, EdgeShape, FaceId};
 use scx_num::vector3d::Point3;
 use scx_surface::Surface;
 
 use super::Work;
 use super::flip::plane;
+use crate::crevice::Halted;
+use crate::error::LocalError;
 
 /// The two faces of an edge at a crevice's end and the wall it runs along.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,36 +42,48 @@ fn off(s: &Surface, p: Point3) -> Option<f64> {
     }
 }
 
-/// The wall among the faces round both `ends` that `at`, points of an edge, are nearest to, where
-/// they are within `zone` of it.
-fn wall_along(
-    body: &Brep,
-    ends: [Vertex<'_>; 2],
-    not: [FaceId; 2],
-    at: [Point3; 3],
-    zone: f64,
-) -> Option<FaceId> {
-    let round = |v: Vertex<'_>| -> Vec<FaceId> {
-        (v.edges().flat_map(|e| e.fins().map(|f| f.face)))
-            .filter(|f| !not.contains(f))
-            .collect()
-    };
-    let [first, last] = ends.map(round);
-    (first.into_iter().filter(|f| last.contains(f)))
-        .filter_map(|f| {
-            let s = body.face(f)?.surface();
-            let far = at.map(|p| off(s, p));
-            let far = far.into_iter().try_fold(0.0, |m: f64, d| Some(m.max(d?)))?;
-            (far <= zone).then_some((f, far))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
-        .map(|(f, _)| f)
-}
-
 impl Work<'_, '_> {
     /// `e` as the edge at a closed crevice's end, its two faces one plane before the change and
-    /// after it (module docs).
-    pub(super) fn crevice_end(&self, e: EdgeId) -> Option<CreviceEnd> {
+    /// after it (module docs). Each edge round its ends is paid for before it is read.
+    pub(super) fn crevice_end(&mut self, e: EdgeId) -> Result<Option<CreviceEnd>, LocalError> {
+        self.pay_one()?;
+        let Some((faces, at)) = self.in_one_plane(e) else {
+            return Ok(None);
+        };
+        let (body, zone) = (self.body, self.res.zone().mm());
+        let Some(edge) = body.edge(e) else {
+            return Ok(None);
+        };
+        // the wall round both ends the edge is nearest to, within the zone
+        let mut round = [BTreeSet::new(), BTreeSet::new()];
+        for (v, round) in [edge.start(), edge.end()].into_iter().zip(&mut round) {
+            for x in v.edges() {
+                self.pay_one()?;
+                round.extend(x.fins().map(|f| f.face).filter(|f| !faces.contains(f)));
+            }
+        }
+        let [first, last] = round;
+        let far = |f: FaceId| {
+            let s = body.face(f)?.surface();
+            let mut each = at.into_iter().map(|p| off(s, p));
+            each.try_fold(0.0, |m: f64, d| Some(m.max(d?)))
+        };
+        Ok((first.intersection(&last))
+            .filter_map(|&f| Some((f, far(f)?)))
+            .filter(|&(_, d)| d <= zone)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(wall, _)| CreviceEnd { faces, wall }))
+    }
+
+    /// One unit, before what it pays for.
+    fn pay_one(&mut self) -> Result<(), Halted> {
+        self.stop.check()?;
+        Ok(self.budget.charge(1)?)
+    }
+
+    /// The two faces of `e` where they are one plane before the change and after it, and the edge's
+    /// first point, middle and last.
+    fn in_one_plane(&self, e: EdgeId) -> Option<([FaceId; 2], [Point3; 3])> {
         let edge = self.body.edge(e)?;
         let mut fins = edge.fins().map(|f| f.face);
         let (a, b, None) = (fins.next()?, fins.next()?, fins.next()) else {
@@ -82,19 +98,11 @@ impl Work<'_, '_> {
         let EdgeShape::Curve { curve, interval } = edge.shape() else {
             return None;
         };
-        let at = [interval.min(), interval.max()].map(|t| curve.point(t));
+        let at = [interval.min(), interval.mid(), interval.max()].map(|t| curve.point(t));
+        let ends = [at[0], at[2]];
         // the old ends, gone with the first face's plane
-        let gone = at.map(|p| p - new[0].1 * (p - new[0].0).dot(new[0].1));
-        if !self.one_plane(old[0], old[1], at) || !self.one_plane(new[0], new[1], gone) {
-            return None;
-        }
-        let [first, last] = at;
-        let at = [first, curve.point(interval.mid()), last];
-        let ends = [edge.start(), edge.end()];
-        let wall = wall_along(self.body, ends, [a, b], at, self.res.zone().mm())?;
-        Some(CreviceEnd {
-            faces: [a, b],
-            wall,
-        })
+        let gone = ends.map(|p| p - new[0].1 * (p - new[0].0).dot(new[0].1));
+        let one = self.one_plane(old[0], old[1], ends) && self.one_plane(new[0], new[1], gone);
+        one.then_some(([a, b], at))
     }
 }

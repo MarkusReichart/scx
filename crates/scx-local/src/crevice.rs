@@ -411,6 +411,13 @@ impl Crevice {
                     return None;
                 };
                 let ends = e.geometry().ends;
+                // a cut from the one line to the other (#3608)
+                let straight = matches!(curve, Curve::Line(_));
+                if straight && ends.iter().all(|v| at.contains_key(v)) {
+                    look()?;
+                    shut.insert(id);
+                    continue;
+                }
                 let mut t = [interval.min(), interval.max()];
                 let mut to = ends;
                 for ((t, to), end) in t.iter_mut().zip(to.iter_mut()).zip(ends) {
@@ -454,6 +461,7 @@ impl Crevice {
         let mut faces: BTreeSet<FaceId> = self.faces.iter().copied().collect();
         for &e in &shut {
             for f in body.edge(e)?.fins().map(|x| x.face) {
+                look()?;
                 draft.edit_face(f, |rec| {
                     for lp in &mut rec.loops {
                         lp.uses.retain(|u| u.edge != e);

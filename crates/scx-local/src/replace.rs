@@ -4374,10 +4374,12 @@ impl Work<'_, '_> {
         }
         // perf: a look at the surfaces of each touched edge's faces, and a section where both are one
         // plane beside a common wall.
-        let crevice_ends: Vec<(EdgeId, crevice_end::CreviceEnd)> = (touched.iter())
-            .filter(|e| !curves.contains_key(e) && !collapsed.contains(e))
-            .filter_map(|&e| Some((e, self.crevice_end(e)?)))
-            .collect();
+        let mut crevice_ends: Vec<(EdgeId, crevice_end::CreviceEnd)> = Vec::new();
+        for &e in &touched {
+            if !curves.contains_key(&e) && !collapsed.contains(&e) {
+                crevice_ends.extend(self.crevice_end(e)?.map(|end| (e, end)));
+            }
+        }
         let needs_box = !crevice_ends.is_empty()
             || changed
                 .iter()
@@ -6322,19 +6324,23 @@ impl Work<'_, '_> {
         self.doubted.clear();
         let mut faces: BTreeSet<FaceId> = BTreeSet::new();
         // a seam laid again on its ball places nothing
-        let mut round: Vec<scx_brep::Edge<'_>> =
-            vx.edges().filter(|e| !self.lifts(e.id())).collect();
-        for e in &round {
-            faces.extend(self.around(e.id())?);
-        }
         // nor does the edge at a closed crevice's end, whose two faces are one plane
-        round.retain(|e| {
-            let end = self.crevice_end(e.id());
-            if let Some(end) = end {
-                faces.remove(&end.faces[1]);
+        let mut round: Vec<scx_brep::Edge<'_>> = Vec::new();
+        let mut twins: Vec<FaceId> = Vec::new();
+        for e in vx
+            .edges()
+            .filter(|e| !self.lifts(e.id()))
+            .collect::<Vec<_>>()
+        {
+            faces.extend(self.around(e.id())?);
+            match self.crevice_end(e.id())? {
+                Some(end) => twins.push(end.faces[1]),
+                None => round.push(e),
             }
-            end.is_none()
-        });
+        }
+        for f in twins {
+            faces.remove(&f);
+        }
         // Two hits as far from the old point as each other (a line cutting a circle either
         // side of its old tangent point) go to the round's side: the one nearer the vertices
         // of the curved faces around the vertex. Those may lie evenly about the point (a half
