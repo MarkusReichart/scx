@@ -53,7 +53,7 @@ impl Work<'_, '_> {
     /// `e` as the edge at a closed crevice's end, its two faces one plane before the change
     /// (module docs). Each edge round its ends is paid for before it is read.
     pub(super) fn crevice_end(&mut self, e: EdgeId) -> Result<Option<CreviceEnd>, LocalError> {
-        self.pay_one()?;
+        // a comparison of two planes, as the walk over the edges round it makes of their faces
         let Some((faces, at, together)) = self.in_one_plane(e) else {
             return Ok(None);
         };
