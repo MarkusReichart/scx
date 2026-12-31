@@ -116,9 +116,9 @@ fn level(b: &Brep, f: &Frame, z: f64) -> Vec<f64> {
 }
 
 /// A union closes the gap beside a touch where the two walls stand within the resolution, 1e-5, of
-/// each other: under `2 sqrt(3e-5) x 1e-5 = 1.1e-7` of a top.
+/// each other: under `2 sqrt(3e-5) x 1e-5 = 1.1e-7` of a top, 1.7e-7 for the rod in the bore.
 fn same(got: &[f64], want: &[f64], what: &str) {
-    let near = |(g, w): (&f64, &f64)| (g - w).abs() <= 1.1e-7;
+    let near = |(g, w): (&f64, &f64)| (g - w).abs() <= 1.7e-7;
     assert!(
         got.len() == want.len() && got.iter().zip(want).all(near),
         "{what}: {got:?}, not {want:?}"
@@ -342,6 +342,131 @@ fn the_common_part_of_a_slab_and_two_rods_that_touch_has_two_tops() {
             sound(&body, 4.0 * TOP, &what);
         }
     }
+}
+
+/// The finished part cut and shared later, across the gap the union closed: the plate with its two
+/// bosses cut at z = 4, a slab taken off its foot, what a slab from 1 to 3 has in common with it, and
+/// with a round hole in a far corner. The sections of a rod in a bore and of a boss at a rib alike.
+#[test]
+fn a_cut_across_touching_bosses_leaves_two_tops() {
+    for (i, f) in places().iter().enumerate() {
+        let boss = |x: f64| prism(f, disc([x, 0.0], R), [-1.0, 5.0]);
+        let slab = |z: [f64; 2]| prism(f, rect([-11.0; 2], [11.0; 2]), z);
+        let whole = op(&op(&plate(f, 2.0), &boss(-R), OR), &boss(R), OR);
+        let hole = prism(f, disc([8.0, 8.0], 1.0), [-3.0, 1.0]);
+        let holed = op(&whole, &hole, SUB);
+        let foot = 800.0 - 2.0 * PI;
+        for (how, body, z, volume) in [
+            (
+                "cut",
+                op(&whole, &slab([4.0, 6.0]), SUB),
+                4.0,
+                800.0 + 8.0 * TOP,
+            ),
+            (
+                "holed, cut",
+                op(&holed, &slab([4.0, 6.0]), SUB),
+                4.0,
+                foot + 8.0 * TOP,
+            ),
+            (
+                "off its foot",
+                op(&whole, &slab([-3.0, 1.0]), SUB),
+                1.0,
+                8.0 * TOP,
+            ),
+            ("common", op(&whole, &slab([1.0, 3.0]), AND), 3.0, 4.0 * TOP),
+            (
+                "common, foot",
+                op(&slab([1.0, 3.0]), &whole, AND),
+                1.0,
+                4.0 * TOP,
+            ),
+        ] {
+            let what = format!("place {i}, {how}");
+            same(&level(&body, f, z), &[TOP; 2], &what);
+            sound(&body, volume, &what);
+        }
+        let bored = op(
+            &plate(f, 2.0),
+            &prism(f, disc([0.0; 2], 5.0), [-1.0, 1.0]),
+            SUB,
+        );
+        let rod = op(&bored, &prism(f, disc([3.0, 0.0], 2.0), [-1.5, 0.0]), OR);
+        let lower = op(&rod, &slab([-0.5, 1.0]), SUB);
+        same(
+            &level(&lower, f, -0.5),
+            &[4.0 * PI, 400.0 - 25.0 * PI],
+            &format!("place {i}, a rod cut"),
+        );
+        let rib = prism(f, rect([-10.0, -4.0], [10.0, 0.0]), [-1.0, 5.0]);
+        let boss = prism(f, disc([1.0, R], R), [-1.0, 5.0]);
+        let beside = op(&op(&plate(f, 2.0), &rib, OR), &boss, OR);
+        let lower = op(&beside, &slab([4.0, 6.0]), SUB);
+        same(
+            &level(&lower, f, 4.0),
+            &[TOP, 80.0],
+            &format!("place {i}, a rib cut"),
+        );
+    }
+}
+
+/// Cut later by a curved face: a crown of radius 50 along the two bosses or across them, a dome of
+/// radius 50, a groove of radius 10 along both and a hole of radius 1 between them leave a face on
+/// each. The crown and the dome are 4
+/// high over the plate in the middle. By symmetry the two are alike.
+#[test]
+fn a_curved_cut_across_touching_bosses_leaves_a_face_on_each() {
+    let f = &places()[0];
+    let doc = Document::default();
+    let boss = |x: f64| prism(f, disc([x, 0.0], R), [-1.0, 5.0]);
+    let whole = op(&op(&plate(f, 2.0), &boss(-R), OR), &boss(R), OR);
+    let lying = |along: Vec3, z: f64, r: f64| {
+        let foot = Point3::new(0.0, 0.0, z) - along * 20.0;
+        let on = Frame::new(foot, along, Vec3::Z).unwrap();
+        let [r, long] = [r, 40.0].map(Length::from_mm);
+        made::cylinder(&on, r, long, &doc).unwrap().body
+    };
+    // its seam over the touch, as the crowns' and the groove's
+    let on = Frame::new(Point3::new(0.0, 0.0, -46.0), Vec3::Y, Vec3::Z).unwrap();
+    let dome = made::sphere(&on, Length::from_mm(50.0), &doc).unwrap().body;
+    for (what, tool, how, r) in [
+        ("a crown along", lying(Vec3::X, -46.0, 50.0), AND, 50.0),
+        ("a crown across", lying(Vec3::Y, -46.0, 50.0), AND, 50.0),
+        ("a groove", lying(Vec3::X, 14.0, 10.0), SUB, 10.0),
+        ("a hole", lying(Vec3::Y, 3.0, 1.0), SUB, 1.0),
+        ("a dome", dome, AND, 50.0),
+    ] {
+        let body = op(&whole, &tool, how);
+        let of_tool = |x: &Face<'_>| match x.surface() {
+            Surface::Cylinder(k) => (k.radius().mm() - r).abs() < 1e-9,
+            Surface::Sphere(k) => (k.radius().mm() - r).abs() < 1e-9,
+            _ => false,
+        };
+        let two = areas(&body, of_tool);
+        assert_eq!(two.len(), 2, "{what}: {two:?}");
+        assert!((two[1] - two[0]).abs() < 1e-6, "{what}: {two:?}");
+        let r = scx_check::check(&body, &mut PlainCx::new().cx(&doc), Scope::Full).unwrap();
+        assert!(r.is_clean() && r.class == Class::Solid, "{what}: {r:?}");
+    }
+}
+
+/// Four bosses in a square, each touching the next two, are four tops, as they are and cut lower.
+#[test]
+fn four_bosses_in_a_ring_have_four_tops() {
+    let f = &places()[0];
+    let mut body = plate(f, 2.0);
+    for at in [[-R, -R], [R, -R], [R, R], [-R, R]] {
+        body = op(&body, &prism(f, disc(at, R), [-1.0, 5.0]), OR);
+    }
+    same(&level(&body, f, 5.0), &[TOP; 4], "as they are");
+    let lower = op(
+        &body,
+        &prism(f, rect([-11.0; 2], [11.0; 2]), [4.0, 6.0]),
+        SUB,
+    );
+    same(&level(&lower, f, 4.0), &[TOP; 4], "cut lower");
+    sound(&lower, 800.0 + 16.0 * TOP, "cut lower");
 }
 
 /// Holes of radius 3 through the plate. Two that touch leave its top whole: a way round them stays.
