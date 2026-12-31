@@ -192,6 +192,23 @@ fn touching_pins_moved_rigidly_keep_their_closed_crevice() {
     up_to_closed("asym", &made, 16.0 + 0.14 * (disc(0.07) + disc(0.2)));
 }
 
+/// The ends of two touching pins in one plane are two faces (#3608), and both move together.
+#[test]
+fn the_two_ends_of_touching_pins_move_together() {
+    let r = 0.07;
+    let b = pins(&[(-r, r), (r, r)], 0.14);
+    let low = |f: &scx_brep::Face<'_>| {
+        let at = f.uses().next().map(|u| u.start().point().z);
+        matches!(f.surface(), Surface::Plane(_)) && at.is_some_and(|z| (z + 0.14).abs() < 1e-9)
+    };
+    let ends: Vec<FaceId> = b.faces().filter(low).map(scx_brep::Face::id).collect();
+    assert_eq!(ends.len(), 2);
+    for d in [0.05, -0.05] {
+        let made = moved(&b, &ends, Motion::Offset(mm(d)));
+        up_to_closed("both ends", &made, 16.0 + 2.0 * (0.14 + d) * disc(r));
+    }
+}
+
 /// A rod r 0.1 standing in a blind bore r 0.3, touching its wall: the union closes the
 /// crevice, and a move that parts rod and wall opens it (both faces bend the same way at each
 /// way out of the touch, the rod more; the rod's end is a face of its own again).

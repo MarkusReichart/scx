@@ -163,6 +163,7 @@ mod circle_cut_tests;
 mod closure_tests;
 pub(crate) mod cone_pair;
 mod continued;
+mod crevice_end;
 mod ends_short;
 mod flip;
 mod grown;
@@ -4371,9 +4372,16 @@ impl Work<'_, '_> {
         for s in &steps {
             curves.insert(s.edge, NewCurve::Given(s.curve()?));
         }
-        let needs_box = changed
-            .iter()
-            .any(|e| !curves.contains_key(e) && !seams.contains(e) && !collapsed.contains(e))
+        // perf: a look at the surfaces of each touched edge's faces, and a section where both are one
+        // plane beside a common wall.
+        let crevice_ends: Vec<(EdgeId, crevice_end::CreviceEnd)> = (touched.iter())
+            .filter(|e| !curves.contains_key(e) && !collapsed.contains(e))
+            .filter_map(|&e| Some((e, self.crevice_end(e)?)))
+            .collect();
+        let needs_box = !crevice_ends.is_empty()
+            || changed
+                .iter()
+                .any(|e| !curves.contains_key(e) && !seams.contains(e) && !collapsed.contains(e))
             || placing
                 .values()
                 .any(|p| matches!(p, Placing::Hit | Placing::Off(..)));
@@ -4383,6 +4391,11 @@ impl Work<'_, '_> {
             None
         };
         let boxed = |c: &Option<[Point3; 8]>| c.ok_or(LocalError::from(LocalDefect::NoBox));
+        // An edge at a closed crevice's end is the wall's section with the plane of its two faces.
+        for (e, end) in crevice_ends {
+            let c = self.edge_section(e, end.faces[0], end.wall, &boxed(&corners)?)?;
+            curves.insert(e, c);
+        }
         // The traced sections, by pair of faces.
         let mut traced: BTreeMap<[FaceId; 2], NewCurve> = BTreeMap::new();
         for &e in &changed {
@@ -6309,10 +6322,19 @@ impl Work<'_, '_> {
         self.doubted.clear();
         let mut faces: BTreeSet<FaceId> = BTreeSet::new();
         // a seam laid again on its ball places nothing
-        let round: Vec<scx_brep::Edge<'_>> = vx.edges().filter(|e| !self.lifts(e.id())).collect();
+        let mut round: Vec<scx_brep::Edge<'_>> =
+            vx.edges().filter(|e| !self.lifts(e.id())).collect();
         for e in &round {
             faces.extend(self.around(e.id())?);
         }
+        // nor does the edge at a closed crevice's end, whose two faces are one plane
+        round.retain(|e| {
+            let end = self.crevice_end(e.id());
+            if let Some(end) = end {
+                faces.remove(&end.faces[1]);
+            }
+            end.is_none()
+        });
         // Two hits as far from the old point as each other (a line cutting a circle either
         // side of its old tangent point) go to the round's side: the one nearer the vertices
         // of the curved faces around the vertex. Those may lie evenly about the point (a half
