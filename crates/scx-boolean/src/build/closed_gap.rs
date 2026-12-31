@@ -92,15 +92,15 @@ pub(super) fn part(
             }
             continue;
         };
-        let (surface, sides) = {
+        let (surface, sides, over) = {
             let rec = draft.face(f).ok_or_else(defect)?.record();
-            (rec.surface.clone(), rec.sides)
+            (rec.surface.clone(), rec.sides, rec.made_box())
         };
         draft
             .edit_face(f, |r| r.loops.clone_from(first))
             .ok_or_else(defect)?;
         for loops in rest {
-            let rec = FaceRecord::new(surface.clone(), sides, loops.clone());
+            let rec = FaceRecord::new(surface.clone(), sides, loops.clone()).made_on(over);
             made.push((f, draft.add_face(rec).map_err(|_| defect())?));
             // a use that goes to another face is the last of its edge's: about a touch they are ordered
             for e in loops.iter().flat_map(|l| &l.uses).map(|u| u.edge) {
