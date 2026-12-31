@@ -131,6 +131,7 @@ impl scx_brep::Located for ReplaceRefusal {
             | Self::LoopsUnchecked { face }
             | Self::TurnedOver { face } => face.loci(),
             Self::ClosesBand { faces } => faces.loci(),
+            Self::GapEndsPart { faces } => faces.iter().flat_map(|f| f.loci()).collect(),
             Self::GapDoesNotClose { faces, cause } => [faces.loci(), cause.loci()].concat(),
             Self::SeamPassed { vertex } => vertex.loci(),
             Self::EndsPassed { edge } => edge.loci(),
@@ -363,6 +364,13 @@ pub enum ReplaceRefusal {
     SeamPassed {
         /// The seam's end.
         vertex: VertexId,
+    },
+    /// Two faces in one plane on either side of a gap that a union closed, the tops of two bosses that
+    /// touch, would part: they share the short edge at the gap's end, and one alone would leave a step
+    /// there, which a replacement does not build yet. Moved together they go.
+    GapEndsPart {
+        /// The two faces, the one asked first.
+        faces: [FaceId; 2],
     },
     /// The new ends of an arc passed each other: the stretch of its rim between them is
     /// consumed, as where two notches grow into each other (PF1747, the pin's `Winds`). The
@@ -4377,7 +4385,16 @@ impl Work<'_, '_> {
         let mut crevice_ends: Vec<(EdgeId, crevice_end::CreviceEnd)> = Vec::new();
         for &e in &touched {
             if !curves.contains_key(&e) && !collapsed.contains(&e) {
-                crevice_ends.extend(self.crevice_end(e)?.map(|end| (e, end)));
+                match self.crevice_end(e)? {
+                    Some(end) if end.together => crevice_ends.push((e, end)),
+                    Some(end) => {
+                        let [a, b] = end.faces;
+                        let asked = self.new.contains_key(&a);
+                        let faces = if asked { [a, b] } else { [b, a] };
+                        return Err(ReplaceRefusal::GapEndsPart { faces }.into());
+                    }
+                    None => {}
+                }
             }
         }
         let needs_box = !crevice_ends.is_empty()

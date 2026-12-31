@@ -8,7 +8,8 @@
 //! wall moves, or both faces together, the edge is that section between its new ends. It places no
 //! vertex: the walls' other edges do, and its two faces count there as the one plane they are.
 //!
-//! Two faces that the change moves apart are a step's ([`super::step`]).
+//! Two faces that the change moves apart would leave a step at the edge ([`super::step`] builds none
+//! there): refused, naming both ([`super::ReplaceRefusal::GapEndsPart`]).
 
 use std::collections::BTreeSet;
 
@@ -27,6 +28,8 @@ use crate::error::LocalError;
 pub(super) struct CreviceEnd {
     pub(super) faces: [FaceId; 2],
     pub(super) wall: FaceId,
+    /// Whether the two faces are one plane after the change too.
+    pub(super) together: bool,
 }
 
 /// Where `p` goes on `s`, a plane or a cylinder, by the shortest way.
@@ -47,11 +50,11 @@ fn foot(s: &Surface, p: Point3) -> Option<Point3> {
 }
 
 impl Work<'_, '_> {
-    /// `e` as the edge at a closed crevice's end, its two faces one plane before the change and
-    /// after it (module docs). Each edge round its ends is paid for before it is read.
+    /// `e` as the edge at a closed crevice's end, its two faces one plane before the change
+    /// (module docs). Each edge round its ends is paid for before it is read.
     pub(super) fn crevice_end(&mut self, e: EdgeId) -> Result<Option<CreviceEnd>, LocalError> {
         self.pay_one()?;
-        let Some((faces, at)) = self.in_one_plane(e) else {
+        let Some((faces, at, together)) = self.in_one_plane(e) else {
             return Ok(None);
         };
         let (body, zone) = (self.body, self.res.zone().mm());
@@ -100,7 +103,11 @@ impl Work<'_, '_> {
                 }
             }
         }
-        Ok(best.map(|(_, wall)| CreviceEnd { faces, wall }))
+        Ok(best.map(|(_, wall)| CreviceEnd {
+            faces,
+            wall,
+            together,
+        }))
     }
 
     /// One unit, before what it pays for.
@@ -109,9 +116,9 @@ impl Work<'_, '_> {
         Ok(self.budget.charge(1)?)
     }
 
-    /// The two faces of `e` where they are one plane before the change and after it, and the edge's
-    /// first point, middle and last.
-    fn in_one_plane(&self, e: EdgeId) -> Option<([FaceId; 2], [Point3; 3])> {
+    /// The two faces of `e` where they are one plane before the change, the edge's first point, middle
+    /// and last, and whether they are one after it.
+    fn in_one_plane(&self, e: EdgeId) -> Option<([FaceId; 2], [Point3; 3], bool)> {
         let edge = self.body.edge(e)?;
         let mut fins = edge.fins().map(|f| f.face);
         let (a, b, None) = (fins.next()?, fins.next()?, fins.next()) else {
@@ -130,7 +137,7 @@ impl Work<'_, '_> {
         let ends = [at[0], at[2]];
         // the old ends, gone with the first face's plane
         let gone = ends.map(|p| p - new[0].1 * (p - new[0].0).dot(new[0].1));
-        let one = self.one_plane(old[0], old[1], ends) && self.one_plane(new[0], new[1], gone);
-        one.then_some(([a, b], at))
+        let together = self.one_plane(new[0], new[1], gone);
+        (self.one_plane(old[0], old[1], ends)).then_some(([a, b], at, together))
     }
 }

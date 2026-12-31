@@ -14,7 +14,7 @@ use scx_brep::record::EdgeShape;
 use scx_brep::{Brep, Document, FaceId};
 use scx_check::{Class, Scope};
 use scx_curve::Curve;
-use scx_local::{Motion, move_faces, replace_faces};
+use scx_local::{LocalError, LocalRefusal, Motion, ReplaceRefusal, move_faces, replace_faces};
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
 use scx_num::error::ErrorKind;
@@ -207,6 +207,48 @@ fn the_two_ends_of_touching_pins_move_together() {
     for d in [0.05, -0.05] {
         let made = moved(&b, &ends, Motion::Offset(mm(d)));
         up_to_closed("both ends", &made, 16.0 + 2.0 * (0.14 + d) * disc(r));
+    }
+}
+
+/// The part of #3608: both tops moved together give what 0.8.0 gave for the one face they were, up and
+/// down, and one alone is refused, naming the two.
+#[test]
+fn both_tops_of_touching_bosses_move_and_one_alone_names_the_other() {
+    let plate = block_on(&up([-10.0, -10.0, -2.0]), [20.0, 20.0, 2.0]);
+    let boss = |x: f64| cyl([x, 0.0, -1.0], 3.0, 6.0);
+    let b = op(
+        &op(&plate, &boss(-3.0), BooleanOp::Union),
+        &boss(3.0),
+        BooleanOp::Union,
+    );
+    let top = |f: &scx_brep::Face<'_>| {
+        matches!(f.surface(), Surface::Plane(_)) && f.uses().all(|u| u.start().point().z > 4.0)
+    };
+    let tops: Vec<FaceId> = b.faces().filter(top).map(scx_brep::Face::id).collect();
+    let &[one, other] = &tops[..] else {
+        panic!("{tops:?}");
+    };
+    // 0.8.0's own volumes for its one top, 1111.017673 and 1054.469005, by hand
+    for (d, on_0_8) in [(0.5, 1_111.017_673), (-0.5, 1_054.469_005)] {
+        let want = 800.0 + 2.0 * (5.0 + d) * disc(3.0);
+        assert!((want - on_0_8).abs() < 1e-6, "{want}");
+        up_to_closed("moved", &moved(&b, &tops, Motion::Offset(mm(d))), want);
+        up_to_closed("offset", &offset(&b, &[(one, d), (other, d)]), want);
+        let along = Motion::Translate(Vec3::new(0.0, 0.0, d));
+        up_to_closed("translated", &moved(&b, &tops, along), want);
+        for faces in [[one, other], [other, one]] {
+            let alone = with_cx(|cx| move_faces(&b, &faces[..1], Motion::Offset(mm(d)), cx));
+            let e = alone.map(|m| m.body).unwrap_err();
+            let refusal = LocalRefusal::Replace(ReplaceRefusal::GapEndsPart { faces });
+            assert_eq!(e, LocalError::Refused(refusal), "{d}");
+            let by = [(faces[0], mm(d))];
+            let alone = with_cx(|cx| offset_faces(&b, &by, Join::Extend, cx));
+            let e = format!("{:?}", alone.map(|m| m.body).unwrap_err());
+            assert!(
+                e.contains(&format!("GapEndsPart {{ faces: {faces:?} }}")),
+                "{d}: {e}"
+            );
+        }
     }
 }
 
