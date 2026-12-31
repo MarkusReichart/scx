@@ -83,6 +83,7 @@ use crate::standing;
 
 mod bystander;
 mod caps;
+mod closed_gap;
 mod crumb;
 mod cusp;
 mod frame;
@@ -2408,6 +2409,13 @@ fn selected(
     // Before the shells, whose nesting reads a finished copy of the draft: a face's loops
     // passing one vertex are one loop there already.
     one_loop(&mut m, &mut kept, ops.a.resolution().zone(), budget, stop)?;
+    // #3608: a flat face over both sides of a gap that a union closed is one on each side.
+    if !cellular {
+        let zone = ops.a.resolution().zone();
+        for (f, made) in closed_gap::part(&mut m.draft, zone, budget, stop)? {
+            piece_of(&mut m, &mut kept, f, made)?;
+        }
+    }
     // PF3434: a wafer under the resolution is closed with its lid's neighbour's plane
     // continued ([`wafer`]); a cellular build keeps its walls.
     if !cellular {
@@ -5647,19 +5655,11 @@ fn one_loop(
                 .flatten()
                 .ok_or_else(defect)??;
             if let Some((sides, loops)) = split {
-                let k = *kept.get(&f).ok_or_else(defect)?;
                 let new = m
                     .draft
                     .add_face(FaceRecord::new(surface, sides, loops))
                     .map_err(|_| defect())?;
-                // A piece of `b`'s takes the lineage of the piece it is split from, which is
-                // `b`'s face and, where it stands for a strip, `a`'s face too (PF3958).
-                let from = match k.side {
-                    Side::A => Origin::Operand(k.side.operand(), Entity::Face(k.of)),
-                    Side::B => Origin::Face(f),
-                };
-                m.draft.derive(new, from).map_err(|_| defect())?;
-                kept.insert(new, k);
+                piece_of(m, kept, f, new)?;
             } else if !shared.is_empty() {
                 // PF3805: an edge the two loops shared, used once by each a period apart (a
                 // seam piece between the two pieces of the face in uv), lies at one place
@@ -5675,6 +5675,25 @@ fn one_loop(
     if freed {
         vertices(m);
     }
+    Ok(())
+}
+
+/// Names the new face `made`, a piece of the kept face `f`, and keeps it as `f` is.
+fn piece_of(
+    m: &mut Imprint,
+    kept: &mut BTreeMap<FaceId, Kept>,
+    f: FaceId,
+    made: FaceId,
+) -> Result<(), BooleanError> {
+    let k = *kept.get(&f).ok_or_else(defect)?;
+    // A piece of `b`'s takes the lineage of the piece it is split from, which is
+    // `b`'s face and, where it stands for a strip, `a`'s face too (PF3958).
+    let from = match k.side {
+        Side::A => Origin::Operand(k.side.operand(), Entity::Face(k.of)),
+        Side::B => Origin::Face(f),
+    };
+    m.draft.derive(made, from).map_err(|_| defect())?;
+    kept.insert(made, k);
     Ok(())
 }
 
