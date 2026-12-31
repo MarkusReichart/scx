@@ -141,3 +141,75 @@ impl Work<'_, '_> {
         (self.one_plane(old[0], old[1], ends)).then_some(([a, b], at, together))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use std::collections::BTreeMap;
+
+    use scx_boolean::{BooleanOp, boolean};
+    use scx_brep::op::PlainCx;
+    use scx_brep::{Brep, Document};
+    use scx_num::budget::{Budget, Stop};
+    use scx_num::error::ErrorKind;
+    use scx_num::frame::Frame;
+    use scx_num::units::Length;
+    use scx_num::vector3d::Vec3;
+    use scx_testkit::bodies::made;
+
+    use super::super::reach_extent_tests::beside_open;
+    use super::*;
+
+    /// A plate with two bosses of radius 3 that touch, and the edge between their tops.
+    fn touching() -> (Brep, EdgeId) {
+        let doc = Document::default();
+        let at =
+            |x: f64, y: f64, z: f64| Frame::new(Point3::new(x, y, z), Vec3::Z, Vec3::X).unwrap();
+        let size = [20.0, 20.0, 2.0].map(Length::from_mm);
+        let mut body = made::block(&at(-10.0, -10.0, -2.0), size, &doc)
+            .unwrap()
+            .body;
+        for x in [-3.0, 3.0] {
+            let [r, h] = [3.0, 6.0].map(Length::from_mm);
+            let boss = made::cylinder(&at(x, 0.0, -1.0), r, h, &doc).unwrap().body;
+            let mut plain = PlainCx::new();
+            let one = boolean(&body, &boss, BooleanOp::Union, &mut plain.cx(&doc));
+            body = one.unwrap().body;
+        }
+        let flat = |f: FaceId| plane(body.face(f).unwrap().surface()).is_some();
+        let mut between = (body.edges())
+            .filter(|e| e.start().point().z > 4.0 && e.fins().all(|f| flat(f.face)))
+            .map(scx_brep::Edge::id);
+        let e = between.next().unwrap();
+        assert_eq!(between.next(), None);
+        (body, e)
+    }
+
+    /// What is read of the edge `e` with a grant of `units`, and what it took.
+    fn read(
+        (body, e): &(Brep, EdgeId),
+        units: u64,
+        stop: &Stop,
+    ) -> (Result<Option<CreviceEnd>, ErrorKind>, u64) {
+        let mut budget = Budget::new(units);
+        let first = body.faces().next().unwrap().id();
+        let mut work = beside_open(body, BTreeMap::new(), first, &mut budget, stop);
+        let end = work.crevice_end(*e).map_err(|e| e.kind());
+        (end, budget.used())
+    }
+
+    #[test]
+    fn nothing_is_read_without_a_grant_or_past_a_stop() {
+        let part = touching();
+        let (end, all) = read(&part, u64::MAX, &Stop::new());
+        let end = end.unwrap().unwrap();
+        assert!(end.together && end.faces[0] != end.faces[1]);
+        for units in 0..all {
+            let (short, _) = read(&part, units, &Stop::new());
+            assert_eq!(short, Err(ErrorKind::Exhausted), "{units} of {all}");
+        }
+        let stop = Stop::new();
+        stop.set();
+        assert_eq!(read(&part, u64::MAX, &stop), (Err(ErrorKind::Cancelled), 0));
+    }
+}
