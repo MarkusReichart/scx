@@ -1,0 +1,414 @@
+// Written for solidcorex. Apache-2.0.
+//! Parts of one surface that only points join are faces of their own (#3608): nobody can walk from
+//! one to the other inside the face. Two upright bosses on a plate that touch along a line have two
+//! tops; a square cut by two notches that meet in a point is two faces. Parts that overlap by more
+//! than the resolution are one face, and so is a face that two holes touching in it do not part.
+//!
+//! Every area and volume is a closed form of the drawing.
+
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
+use std::f64::consts::PI;
+
+use scx_boolean::{BooleanOp, boolean, boolean_all};
+use scx_brep::op::{PlainCx, Scratch};
+use scx_brep::{Brep, Document, EdgeShape, Entity, Face, FaceId, Operand, Origin, Use};
+use scx_check::{Class, Scope};
+use scx_mass::RelAccuracy;
+use scx_num::budget::{Budget, Stop};
+use scx_num::fmath::{acos, cos, sin};
+use scx_num::frame::Frame;
+use scx_num::units::Length;
+use scx_num::vector2d::Point2;
+use scx_num::vector3d::{Point3, Vec3};
+use scx_planar::{Region, Segment, Sense};
+use scx_surface::Surface;
+use scx_testkit::bodies::made::{self, Span};
+
+const OR: BooleanOp = BooleanOp::Union;
+const SUB: BooleanOp = BooleanOp::Subtract;
+const AND: BooleanOp = BooleanOp::Intersect;
+
+/// The radius of the bosses and rods.
+const R: f64 = 3.0;
+/// The area of one boss's top.
+const TOP: f64 = PI * R * R;
+
+/// Where the part stands: as drawn, and turned about a slanted axis away from the origin.
+fn places() -> [Frame; 2] {
+    let slanted = (Vec3::new(2.0, -1.0, 2.0), Vec3::new(1.0, 2.0, 0.0));
+    [
+        Frame::new(Point3::ORIGIN, Vec3::Z, Vec3::X).unwrap(),
+        Frame::new(Point3::new(30.0, -40.0, 50.0), slanted.0, slanted.1).unwrap(),
+    ]
+}
+
+fn polygon(at: &[[f64; 2]]) -> Vec<Segment> {
+    let p = |i: usize| Point2::new(at[i % at.len()][0], at[i % at.len()][1]);
+    (0..at.len())
+        .map(|i| Segment::line(p(i), p(i + 1)))
+        .collect()
+}
+
+fn rect([x0, y0]: [f64; 2], [x1, y1]: [f64; 2]) -> Vec<Segment> {
+    polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+}
+
+fn disc([x, y]: [f64; 2], r: f64) -> Vec<Segment> {
+    vec![Segment::circle(Point2::new(x, y), r, Sense::Forward)]
+}
+
+/// `outline` in the plane of `f`, extruded from the height `z[0]` to `z[1]`.
+fn prism(f: &Frame, outline: Vec<Segment>, z: [f64; 2]) -> Brep {
+    let doc = Document::default();
+    let region = Region::new(outline, vec![], doc.resolution()).unwrap();
+    let span = Span::new(Length::from_mm(z[0]), Length::from_mm(z[1]));
+    made::extrude(&region, f, span, &doc).unwrap().body
+}
+
+/// The plate 20 x 20, its top at z = 0, `deep` thick.
+fn plate(f: &Frame, deep: f64) -> Brep {
+    prism(f, rect([-10.0, -10.0], [10.0, 10.0]), [-deep, 0.0])
+}
+
+fn op(a: &Brep, b: &Brep, how: BooleanOp) -> Brep {
+    boolean(a, b, how, &mut PlainCx::new().cx(&Document::default()))
+        .unwrap_or_else(|e| panic!("{how:?}: {e:?}"))
+        .body
+}
+
+fn all(list: &[&Brep]) -> Brep {
+    let mut plain = PlainCx::new();
+    let doc = Document::default();
+    boolean_all(list[0], &list[1..], OR, &mut plain.cx(&doc))
+        .unwrap_or_else(|e| panic!("all: {e:?}"))
+        .body
+}
+
+fn volume(b: &Brep) -> f64 {
+    let (accuracy, budget) = (RelAccuracy::new(1e-12).unwrap(), &mut Budget::unlimited());
+    scx_mass::volume(b, accuracy, &mut Scratch::new(), budget, &Stop::new())
+        .unwrap()
+        .value
+}
+
+/// The areas of the faces of `b` that `on` picks, ascending.
+fn areas(b: &Brep, on: impl Fn(&Face<'_>) -> bool) -> Vec<f64> {
+    let (accuracy, budget) = (RelAccuracy::new(1e-12).unwrap(), &mut Budget::unlimited());
+    let mut list: Vec<f64> = (b.faces().filter(|f| on(f)))
+        .map(|f| scx_mass::face_area(f, accuracy, &mut Scratch::new(), budget, &Stop::new()))
+        .map(|a| a.unwrap().value)
+        .collect();
+    list.sort_by(f64::total_cmp);
+    list
+}
+
+/// The areas of the faces at the height `z` over the plane of `f`, ascending.
+fn level(b: &Brep, f: &Frame, z: f64) -> Vec<f64> {
+    let up = f.z().as_vec();
+    areas(b, |x| {
+        let Surface::Plane(p) = x.surface() else {
+            return false;
+        };
+        let (o, n) = (p.frame().origin(), p.frame().z().as_vec());
+        n.dot(up).abs() > 1.0 - 1e-9 && ((o - f.origin()).dot(up) - z).abs() < 1e-6
+    })
+}
+
+/// A union closes the gap beside a touch where the two walls stand within the resolution, 1e-5, of
+/// each other: under `2 sqrt(3e-5) x 1e-5 = 1.1e-7` of a top.
+fn same(got: &[f64], want: &[f64], what: &str) {
+    let near = |(g, w): (&f64, &f64)| (g - w).abs() <= 1.1e-7;
+    assert!(
+        got.len() == want.len() && got.iter().zip(want).all(near),
+        "{what}: {got:?}, not {want:?}"
+    );
+}
+
+/// `b` is a solid of the volume `want` with nothing for the full check to find.
+fn sound(b: &Brep, want: f64, what: &str) {
+    let v = volume(b);
+    assert!((v - want).abs() <= 1e-9 * want, "{what}: {v}, not {want}");
+    let r = scx_check::check(b, &mut PlainCx::new().cx(&Document::default()), Scope::Full).unwrap();
+    assert!(r.is_clean() && r.class == Class::Solid, "{what}: {r:?}");
+}
+
+/// Every way to unite the three: one after the other in each order, and all at once.
+fn united(three: [&Brep; 3]) -> Vec<(String, Brep)> {
+    let orders = [
+        [0, 1, 2],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 1, 0],
+        [0, 2, 1],
+        [2, 0, 1],
+    ];
+    let mut out = Vec::new();
+    for o in orders {
+        let [a, b, c] = o.map(|i| three[i]);
+        out.push((format!("{o:?} in turn"), op(&op(a, b, OR), c, OR)));
+        out.push((format!("{o:?} last first"), op(c, &op(a, b, OR), OR)));
+        out.push((format!("{o:?} at once"), all(&[a, b, c])));
+    }
+    out
+}
+
+/// The area two circles of radius `r` and `s` share, their centres `d` apart.
+fn lens(r: f64, s: f64, d: f64) -> f64 {
+    let x = (d * d + r * r - s * s) / (2.0 * d);
+    let y = (r * r - x * x).sqrt();
+    r * r * acos(x / r) + s * s * acos((d - x) / s) - d * y
+}
+
+/// The issue's part: a plate 20 x 20 x 2 and two bosses of radius 3 about (-3, 0) and (3, 0) from
+/// z = -1 to 5. They touch along the line x = y = 0, their tops in one point. Volume:
+/// `800 + 2 x 5 x 9 pi`.
+#[test]
+fn two_bosses_that_touch_have_two_tops() {
+    for (i, f) in places().iter().enumerate() {
+        let boss = |x: f64| prism(f, disc([x, 0.0], R), [-1.0, 5.0]);
+        let (plate, left, right) = (plate(f, 2.0), boss(-R), boss(R));
+        for (how, body) in united([&plate, &left, &right]) {
+            let what = format!("place {i}, {how}");
+            same(&level(&body, f, 5.0), &[TOP; 2], &what);
+            same(&level(&body, f, 0.0), &[400.0 - 2.0 * TOP], &what);
+            sound(&body, 800.0 + 10.0 * TOP, &what);
+        }
+    }
+}
+
+/// Bosses a little apart have two tops, and so do bosses that part or overlap by half the resolution;
+/// bosses that overlap by more than it have one, of the two discs less the lens they share.
+#[test]
+fn bosses_just_apart_have_two_tops_and_just_overlapping_one() {
+    let f = &places()[0];
+    let plate = plate(f, 2.0);
+    for gap in [0.1, 1e-3, 5e-6, 0.0, -5e-6, -1e-3, -0.1] {
+        let boss = |x: f64| prism(f, disc([x, 0.0], R), [-1.0, 5.0]);
+        let (left, right) = (boss(-R - gap / 2.0), boss(R + gap / 2.0));
+        let shared = if gap < 0.0 {
+            lens(R, R, 2.0 * R + gap)
+        } else {
+            0.0
+        };
+        let tops = if gap < -1e-5 {
+            vec![2.0 * TOP - shared]
+        } else {
+            vec![TOP; 2]
+        };
+        for (how, body) in united([&plate, &left, &right]) {
+            let what = format!("gap {gap}, {how}");
+            same(&level(&body, f, 5.0), &tops, &what);
+            sound(&body, 800.0 + 5.0 * (2.0 * TOP - shared), &what);
+        }
+    }
+}
+
+/// Each top keeps its own origin: the first boss's is the face it was, taken into nothing, and the
+/// second's comes from its boss's top alone.
+#[test]
+fn each_top_keeps_its_own_origin() {
+    let f = &places()[0];
+    let boss = |x: f64| prism(f, disc([x, 0.0], R), [-1.0, 5.0]);
+    let first = op(&plate(f, 2.0), &boss(-R), OR);
+    let second = boss(R);
+    // the face at z = 5 whose rim comes to this side of the touch
+    let top = |b: &Brep, side: f64| -> FaceId {
+        let rim = |t: &Face<'_>| -> Vec<Point3> {
+            (t.uses().map(Use::edge))
+                .filter_map(|e| match e.shape() {
+                    EdgeShape::Curve { curve, interval } => Some((curve, interval)),
+                    EdgeShape::Collapsed => None,
+                })
+                .flat_map(|(c, i)| [0.25, 0.5, 0.75].map(|k| c.point(i.min() + k * i.length())))
+                .collect()
+        };
+        let on = |t: &Face<'_>| {
+            let at = rim(t);
+            at.iter().all(|p| (p.z - 5.0).abs() < 1e-9) && at.iter().any(|p| p.x * side > 1.0)
+        };
+        let found: Vec<FaceId> = b.faces().filter(on).map(Face::id).collect();
+        assert_eq!(found.len(), 1);
+        found[0]
+    };
+    let done = boolean(
+        &first,
+        &second,
+        OR,
+        &mut PlainCx::new().cx(&Document::default()),
+    )
+    .unwrap();
+    let (left, right) = (top(&done.body, -1.0), top(&done.body, 1.0));
+    let faces = &done.changes.faces;
+    assert_eq!(left, top(&first, -1.0));
+    assert!(
+        faces
+            .merged
+            .iter()
+            .all(|m| m.survivor != left && m.survivor != right)
+    );
+    let of = Origin::Operand(Operand::from_raw(1), Entity::Face(top(&second, 1.0)));
+    assert_eq!(faces.origins(right).unwrap().as_slice(), &[of]);
+}
+
+/// The same beside a flat wall and in a bore: a boss that touches a rib (its top 20 x 4) as high as
+/// it, and a rod of radius 2 that touches the wall of the bore of radius 5 it stands in, its end in
+/// the plate's top.
+#[test]
+fn a_boss_beside_a_rib_and_a_rod_in_a_bore_have_tops_of_their_own() {
+    for (i, f) in places().iter().enumerate() {
+        let rib = prism(f, rect([-10.0, -4.0], [10.0, 0.0]), [-1.0, 5.0]);
+        let boss = prism(f, disc([1.0, R], R), [-1.0, 5.0]);
+        for (how, body) in united([&plate(f, 2.0), &rib, &boss]) {
+            let what = format!("place {i}, a rib, {how}");
+            same(&level(&body, f, 5.0), &[TOP, 80.0], &what);
+            sound(&body, 800.0 + 5.0 * (80.0 + TOP), &what);
+        }
+        let bore = prism(f, disc([0.0; 2], 5.0), [-1.0, 1.0]);
+        let bored = op(&plate(f, 2.0), &bore, SUB);
+        let rod = prism(f, disc([3.0, 0.0], 2.0), [-1.5, 0.0]);
+        for (how, body) in [
+            ("first", op(&bored, &rod, OR)),
+            ("last", op(&rod, &bored, OR)),
+        ] {
+            let what = format!("place {i}, a rod, the plate {how}");
+            let tops = [4.0 * PI, 400.0 - 25.0 * PI];
+            same(&level(&body, f, 0.0), &tops, &what);
+            sound(&body, 800.0 - 21.0 * PI, &what);
+        }
+    }
+}
+
+/// A third boss of radius 1 over the touch joins the two tops to one: `18 pi + pi` less what it
+/// shares with each.
+#[test]
+fn a_boss_over_the_touch_makes_the_two_tops_one() {
+    let f = &places()[0];
+    let boss = |x: f64, r: f64| prism(f, disc([x, 0.0], r), [-1.0, 5.0]);
+    let two = op(&op(&plate(f, 2.0), &boss(-R, R), OR), &boss(R, R), OR);
+    let top = 2.0 * TOP + PI - 2.0 * lens(R, 1.0, R);
+    for (how, body) in [
+        ("last", op(&two, &boss(0.0, 1.0), OR)),
+        ("first", op(&boss(0.0, 1.0), &two, OR)),
+    ] {
+        same(&level(&body, f, 5.0), &[top], how);
+        sound(&body, 800.0 + 5.0 * top, how);
+    }
+}
+
+/// A square cut by two notches that meet in its middle: two square notches corner to corner leave two
+/// squares of 100, two V notches tip to tip (8 wide at the side, 10 deep: 40 each) two halves of 160.
+#[test]
+fn a_square_cut_by_two_notches_that_meet_in_a_point_is_two_faces() {
+    for (i, f) in places().iter().enumerate() {
+        let notch = |at: &[[f64; 2]]| prism(f, polygon(at), [-3.0, 1.0]);
+        let square = plate(f, 2.0);
+        let corners = [
+            notch(&[[0.0, 0.0], [12.0, 0.0], [12.0, 12.0], [0.0, 12.0]]),
+            notch(&[[0.0, 0.0], [-12.0, 0.0], [-12.0, -12.0], [0.0, -12.0]]),
+        ];
+        let tips = [
+            notch(&[[0.0, 0.0], [4.8, 12.0], [-4.8, 12.0]]),
+            notch(&[[0.0, 0.0], [-4.8, -12.0], [4.8, -12.0]]),
+        ];
+        for ([a, b], left, name) in [(&corners, 100.0, "corners"), (&tips, 160.0, "tips")] {
+            for (how, body) in [
+                ("one, the other", op(&op(&square, a, SUB), b, SUB)),
+                ("the other, one", op(&op(&square, b, SUB), a, SUB)),
+                ("both as one tool", op(&square, &op(a, b, OR), SUB)),
+            ] {
+                let what = format!("place {i}, {name}, {how}");
+                same(&level(&body, f, 0.0), &[left; 2], &what);
+                same(&level(&body, f, -2.0), &[left; 2], &what);
+                sound(&body, 4.0 * left, &what);
+            }
+        }
+    }
+}
+
+/// What a slab and two rods that touch have in common: two discs of the slab's top and of its foot.
+#[test]
+fn the_common_part_of_a_slab_and_two_rods_that_touch_has_two_tops() {
+    for (i, f) in places().iter().enumerate() {
+        let rod = |x: f64| prism(f, disc([x, 0.0], R), [-5.0, 5.0]);
+        let (slab, rods) = (plate(f, 2.0), op(&rod(-R), &rod(R), OR));
+        for (how, body) in [
+            ("slab first", op(&slab, &rods, AND)),
+            ("rods first", op(&rods, &slab, AND)),
+        ] {
+            let what = format!("place {i}, {how}");
+            same(&level(&body, f, 0.0), &[TOP; 2], &what);
+            same(&level(&body, f, -2.0), &[TOP; 2], &what);
+            sound(&body, 4.0 * TOP, &what);
+        }
+    }
+}
+
+/// Holes of radius 3 through the plate. Two that touch leave its top whole: a way round them stays.
+/// Three that touch each other part off the three-cornered piece between them, `9 (sqrt 3 - pi / 2)`.
+#[test]
+fn holes_that_touch_part_off_only_what_they_shut_in() {
+    for (i, f) in places().iter().enumerate() {
+        let hole = |at: [f64; 2]| prism(f, disc(at, R), [-3.0, 1.0]);
+        let (a, b) = (hole([-R, 0.0]), hole([R, 0.0]));
+        let c = hole([0.0, R * 3f64.sqrt()]);
+        let two = op(&op(&plate(f, 2.0), &a, SUB), &b, SUB);
+        let left = 400.0 - 2.0 * TOP;
+        same(&level(&two, f, 0.0), &[left], &format!("place {i}, two"));
+        sound(&two, 2.0 * left, &format!("place {i}, two"));
+        let within = R * R * (3f64.sqrt() - PI / 2.0);
+        let left = 400.0 - 3.0 * TOP - within;
+        let at_once = op(&plate(f, 2.0), &all(&[&a, &b, &c]), SUB);
+        for (how, body) in [("in turn", op(&two, &c, SUB)), ("at once", at_once)] {
+            let what = format!("place {i}, three {how}");
+            same(&level(&body, f, 0.0), &[within, left], &what);
+            same(&level(&body, f, -2.0), &[within, left], &what);
+            sound(&body, 2.0 * (within + left), &what);
+        }
+    }
+}
+
+/// Two pipes that touch, their bores of radius 1: each top keeps its own bore.
+#[test]
+fn each_of_two_pipes_that_touch_keeps_its_own_bore() {
+    for (i, f) in places().iter().enumerate() {
+        let rod = |x: f64, r: f64| prism(f, disc([x, 0.0], r), [0.0, 5.0]);
+        let pipe = |x: f64| op(&rod(x, R), &rod(x, 1.0), SUB);
+        let ring = TOP - PI;
+        let bored = op(&op(&rod(-R, R), &rod(R, R), OR), &rod(-R, 1.0), SUB);
+        for (how, body) in [
+            ("bored first", op(&pipe(-R), &pipe(R), OR)),
+            ("bored after", op(&bored, &rod(R, 1.0), SUB)),
+        ] {
+            let what = format!("place {i}, {how}");
+            same(&level(&body, f, 0.0), &[ring; 2], &what);
+            same(&level(&body, f, 5.0), &[ring; 2], &what);
+            sound(&body, 10.0 * ring, &what);
+        }
+    }
+}
+
+/// A round bar of radius 10 less one quarter on top and the other at the foot: of its wall two half
+/// turns 10 high are left, `100 pi` each, that meet in two points. The bar's seam is turned to lie in
+/// a piece, beside it and through both points.
+#[test]
+fn a_round_wall_cut_by_two_notches_that_meet_in_points_is_two_faces() {
+    for seam in [0.0_f64, 45.0, 90.0, 200.0] {
+        let (s, c) = (sin(seam.to_radians()), cos(seam.to_radians()));
+        let x = Vec3::new(c, s, 0.0);
+        let turned = Frame::new(Point3::ORIGIN, Vec3::Z, x).unwrap();
+        let bar = prism(&turned, disc([0.0, 0.0], 10.0), [0.0, 20.0]);
+        let f = &places()[0];
+        let high = prism(f, rect([-12.0, 0.0], [12.0, 12.0]), [10.0, 22.0]);
+        let low = prism(f, rect([-12.0, -12.0], [12.0, 0.0]), [-2.0, 10.0]);
+        for (how, body) in [
+            ("high first", op(&op(&bar, &high, SUB), &low, SUB)),
+            ("low first", op(&op(&bar, &low, SUB), &high, SUB)),
+        ] {
+            let what = format!("seam {seam}, {how}");
+            let round = |x: &Face<'_>| matches!(x.surface(), Surface::Cylinder(_));
+            same(&areas(&body, round), &[100.0 * PI; 2], &what);
+            sound(&body, 1000.0 * PI, &what);
+        }
+    }
+}
