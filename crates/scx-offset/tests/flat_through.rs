@@ -474,11 +474,13 @@ fn no_offset_reports_more_work_than_its_limit() {
     // body, until one that isn't flat ends the look. The plain slot has 10 faces and 24 edges. Then come the floor's 4
     // edges, and the 3 at its first corner, where the walls grow with it and the look ends. That is 42. Past or over
     // a bore it is 12, and 13 for the pocket, as the bore's wall is among the last faces.
+    // Past a bore the Boolean looks for a gap that a union closed (issue #3608): one unit for its edges, and one
+    // each for the bore's wall's two straight ones.
     let pinned = [
-        ("slot past a bore", "offset", 1606, 0),
-        ("slot past a bore", "move", 2009, 0),
-        ("pocket past a bore", "offset", 1302, 12),
-        ("pocket past a bore", "move", 1600, 0),
+        ("slot past a bore", "offset", 1609, 0),
+        ("slot past a bore", "move", 2012, 0),
+        ("pocket past a bore", "offset", 1305, 12),
+        ("pocket past a bore", "move", 1603, 0),
         ("slot over a bore", "offset", 1392, 0),
         ("slot over a bore", "move", 1455, 0),
         ("slot", "offset", 1030, 0),

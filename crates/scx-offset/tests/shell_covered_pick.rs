@@ -371,7 +371,8 @@ pub(crate) fn told_by(b: &Brep, open: &[FaceId], t: f64) -> u64 {
 
 /// A step whose shell is refused first and then made without the step's pick: the refused one's work is told with the other's and
 /// paid for once, so the last look has what is left and no more. With the block's far side open too, and beside
-/// them a step 2.25 wide, which opens at once (review 1411C).
+/// them a step 2.25 wide, which opens at once (review 1411C); its Boolean pays 1 for the look for a gap that a union
+/// closed (issue #3608).
 #[test]
 fn a_shell_refused_for_a_covered_pick_is_paid_for_with_the_one_made_after_it() {
     let part = |w: f64| {
@@ -381,7 +382,7 @@ fn a_shell_refused_for_a_covered_pick_is_paid_for_with_the_one_made_after_it() {
         let both = [step.clone(), on(&b, 0, 0.)].concat();
         (b, step, both)
     };
-    for (w, one, two) in [(1.25, 704, 973), (2.25, 698, 882)] {
+    for (w, one, two) in [(1.25, 704, 973), (2.25, 699, 883)] {
         let (b, step, both) = part(w);
         assert_eq!(told_whole(&b, &step), one, "{w}");
         assert_eq!(told_whole(&b, &both), two, "{w}");
