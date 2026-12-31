@@ -17,6 +17,7 @@ use scx_curve::Curve;
 use scx_local::{Motion, move_faces, replace_faces};
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
+use scx_num::error::ErrorKind;
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, UnitVec3, Vec3};
@@ -207,6 +208,101 @@ fn the_two_ends_of_touching_pins_move_together() {
         let made = moved(&b, &ends, Motion::Offset(mm(d)));
         up_to_closed("both ends", &made, 16.0 + 2.0 * (0.14 + d) * disc(r));
     }
+}
+
+/// The tops a later cut made move together, out and in: two bosses, a rod of radius 2 at the wall of a
+/// bore of radius 5, and a boss at a rib.
+#[test]
+fn the_tops_a_cut_across_a_closed_crevice_made_move_together() {
+    let plate = block_on(&up([-10.0, -10.0, -2.0]), [20.0, 20.0, 2.0]);
+    let join = |list: &[Brep]| {
+        list.iter()
+            .fold(plate.clone(), |b, x| op(&b, x, BooleanOp::Union))
+    };
+    let boss = |x: f64, y: f64| cyl([x, y, -1.0], 3.0, 6.0);
+    let rib = block_on(&up([-10.0, -4.0, -1.0]), [20.0, 4.0, 6.0]);
+    let bored = op(
+        &plate,
+        &cyl([0.0, 0.0, -1.0], 5.0, 2.0),
+        BooleanOp::Subtract,
+    );
+    let rod = op(&bored, &cyl([3.0, 0.0, -1.5], 2.0, 1.5), BooleanOp::Union);
+    for (what, whole, z, base, tops) in [
+        (
+            "bosses",
+            join(&[boss(-3.0, 0.0), boss(3.0, 0.0)]),
+            4.0,
+            800.0,
+            2.0 * disc(3.0),
+        ),
+        (
+            "a rib",
+            join(&[rib, boss(1.0, 3.0)]),
+            4.0,
+            800.0,
+            80.0 + disc(3.0),
+        ),
+        (
+            "a rod",
+            rod,
+            -0.5,
+            600.0 + 0.5 * (disc(2.0) - disc(5.0)),
+            400.0 - disc(5.0) + disc(2.0),
+        ),
+    ] {
+        let tool = block_on(&up([-11.0, -11.0, z]), [22.0, 22.0, 9.0]);
+        let b = op(&whole, &tool, BooleanOp::Subtract);
+        let at = |f: &scx_brep::Face<'_>| {
+            matches!(f.surface(), Surface::Plane(_))
+                && f.uses().all(|u| (u.start().point().z - z).abs() < 1e-7)
+        };
+        let ends: Vec<FaceId> = b.faces().filter(at).map(scx_brep::Face::id).collect();
+        assert_eq!(ends.len(), 2, "{what}");
+        let high = z.max(0.0);
+        for d in [0.2, -0.2] {
+            let made = moved(&b, &ends, Motion::Offset(mm(d)));
+            let want = base + (high + d) * tops;
+            up_to_closed(&format!("{what}, {d}"), &made, want);
+        }
+    }
+}
+
+/// A move of the two ends, and of the two pins, is paid for: a grant short of the work ends it as spent,
+/// a set stop as cancelled.
+#[test]
+fn a_short_grant_or_a_stop_ends_a_move_beside_a_closed_crevice() {
+    let r = 0.07;
+    let b = pins(&[(-r, r), (r, r)], 0.14);
+    let doc = Document::default();
+    let both = [side(&b, -r, r).0, side(&b, r, r).0];
+    let along = Motion::Translate(Vec3::new(0.01, 0.0, 0.0));
+    let under = |units: u64| {
+        let mut plain = PlainCx::with_budget(units);
+        let done = move_faces(&b, &both, along, &mut plain.cx(&doc)).map(|m| m.body);
+        (done, plain.charged())
+    };
+    let (done, all) = under(u64::MAX);
+    done.unwrap();
+    for units in (0..all).step_by(1 + usize::try_from(all / 40).unwrap()) {
+        // a section's own short charge is named inside its cause
+        let e = under(units).0.expect_err("a body on a short grant");
+        assert!(
+            format!("{e:?}").contains("Exhausted"),
+            "{units} of {all}: {e:?}"
+        );
+    }
+    let stop = Stop::new();
+    stop.set();
+    let halted = move_faces(
+        &b,
+        &both,
+        along,
+        &mut PlainCx::new().cx_stopping(&doc, &stop),
+    );
+    assert_eq!(
+        halted.map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Cancelled)
+    );
 }
 
 /// A rod r 0.1 standing in a blind bore r 0.3, touching its wall: the union closes the

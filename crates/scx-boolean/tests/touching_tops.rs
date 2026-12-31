@@ -10,8 +10,8 @@
 
 use std::f64::consts::PI;
 
-use scx_boolean::{BooleanOp, boolean, boolean_all};
-use scx_brep::op::{PlainCx, Scratch};
+use scx_boolean::{BooleanError, BooleanOp, boolean, boolean_all, boolean_with};
+use scx_brep::op::{MergeFaces, PlainCx, Scratch};
 use scx_brep::{Brep, Document, EdgeShape, Entity, Face, FaceId, Operand, Origin, Use};
 use scx_check::{Class, Scope};
 use scx_mass::RelAccuracy;
@@ -535,5 +535,69 @@ fn a_round_wall_cut_by_two_notches_that_meet_in_points_is_two_faces() {
             same(&areas(&body, round), &[100.0 * PI; 2], &what);
             sound(&body, 1000.0 * PI, &what);
         }
+    }
+}
+
+/// Asked to merge faces across an operand's own edges, a later union elsewhere leaves the two tops as
+/// they are, each the face it was.
+#[test]
+fn a_later_union_across_own_edges_keeps_the_two_tops() {
+    let f = &places()[0];
+    let boss = |at: [f64; 2], r: f64| prism(f, disc(at, r), [-1.0, 5.0]);
+    let whole = op(
+        &op(&plate(f, 2.0), &boss([-R, 0.0], R), OR),
+        &boss([R, 0.0], R),
+        OR,
+    );
+    let far = boss([8.0, 8.0], 1.0);
+    let doc = Document::default();
+    let mut plain = PlainCx::new();
+    let across = MergeFaces::AcrossOperandEdges;
+    let done = boolean_with(&whole, &far, OR, across, &mut plain.cx(&doc)).unwrap();
+    same(&level(&done.body, f, 5.0), &[PI, TOP, TOP], "tops");
+    sound(&done.body, 800.0 + 5.0 * (2.0 * TOP + PI), "whole");
+    assert!(
+        done.changes.faces.merged.is_empty(),
+        "{:?}",
+        done.changes.faces.merged
+    );
+    assert_eq!(
+        done.changes.faces.created.len(),
+        2,
+        "the far boss's wall and top"
+    );
+}
+
+/// The union that closes the gap and the cut across it are paid for: a grant short of the work, by one
+/// unit or by most of it, ends either as spent, a set stop as cancelled, and neither gives a body.
+#[test]
+fn a_short_grant_or_a_stop_ends_the_union_and_the_cut() {
+    let f = &places()[0];
+    let doc = Document::default();
+    let boss = |x: f64| prism(f, disc([x, 0.0], R), [-1.0, 5.0]);
+    let (one, other) = (op(&plate(f, 2.0), &boss(-R), OR), boss(R));
+    let whole = op(&one, &other, OR);
+    let slab = prism(f, rect([-11.0; 2], [11.0; 2]), [4.0, 6.0]);
+    for (what, a, b, how) in [
+        ("the union", &one, &other, OR),
+        ("the cut", &whole, &slab, SUB),
+    ] {
+        let under = |units: u64| {
+            let mut plain = PlainCx::with_budget(units);
+            boolean(a, b, how, &mut plain.cx(&doc)).map(|d| d.report.work)
+        };
+        let all = under(u64::MAX).unwrap();
+        assert!(all > 0);
+        for units in (0..all)
+            .step_by(1 + usize::try_from(all / 40).unwrap())
+            .chain([all - 1])
+        {
+            let spent = matches!(under(units), Err(BooleanError::Exhausted { .. }));
+            assert!(spent, "{what}: {units} of {all}");
+        }
+        let stop = Stop::new();
+        stop.set();
+        let halted = boolean(a, b, how, &mut PlainCx::new().cx_stopping(&doc, &stop));
+        assert!(matches!(halted, Err(BooleanError::Cancelled)), "{what}");
     }
 }
