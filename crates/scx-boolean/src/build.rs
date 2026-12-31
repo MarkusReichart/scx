@@ -1337,7 +1337,7 @@ fn selected(
     } else {
         BTreeMap::new()
     };
-    let crevice_ends = crate::mouth::crevice_ends(ff, &m, cls, &face_edges);
+    let crevice_ends = crate::mouth::crevice_ends(ff, &m, cls, &face_edges, budget, stop)?;
     // PF3843: an opposite coincident pair whose outlines part across a cap ([`caps`]) is
     // read by its walls' exact sides; where the rule keeps the common part only, the film
     // between them is gone and its caps with it.
