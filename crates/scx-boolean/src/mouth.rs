@@ -1193,6 +1193,51 @@ pub(crate) fn drop_lying(ops: Operands<'_>, ff: &mut FaceFace) {
     });
 }
 
+/// The edges that close the crevices a union closed ([`FaceFace::crevices`]) at their ends: those
+/// of a crevice's walls between its lines, the pieces read as lying on the pair's other face, but
+/// the lines themselves. Past the resolution the two sides meet nowhere along such an edge: two
+/// faces of them in one plane there (the tops of two bosses that touch) are joined by the touch's
+/// point alone, and stay two faces (#3608).
+///
+/// `edges` are the draft's faces' edges before the selection took any out.
+// perf: a look at each strip and hosted piece, only in a union that closed a crevice.
+pub(crate) fn crevice_ends(
+    ff: &FaceFace,
+    m: &crate::imprint::Imprint,
+    cls: &Classes,
+    edges: &BTreeMap<FaceId, Vec<scx_brep::EdgeId>>,
+) -> BTreeSet<scx_brep::EdgeId> {
+    if ff.crevices.is_empty() {
+        return BTreeSet::new();
+    }
+    let of = |p: FaceId| cls.owner.get(&p).copied();
+    let strips = cls.strips.iter().filter(|s| {
+        let [a, b] = s.map(of);
+        a.zip(b)
+            .is_some_and(|((_, fa), (_, fb))| ff.crevices.contains(&[fa, fb]))
+    });
+    let hosted = cls.hosts.iter().filter(|&(&p, &on)| {
+        of(p).is_some_and(|(side, f)| {
+            ff.crevices.contains(&match side {
+                Side::A => [f, on],
+                Side::B => [on, f],
+            })
+        })
+    });
+    let mut ends: BTreeSet<scx_brep::EdgeId> = (strips.flatten())
+        .chain(hosted.map(|(p, _)| p))
+        .filter_map(|p| edges.get(p))
+        .flatten()
+        .copied()
+        .collect();
+    for (s, e) in ff.sections.iter().zip(&m.sections) {
+        if ff.crevices.contains(&s.faces) {
+            ends.remove(e);
+        }
+    }
+    ends
+}
+
 /// The pair `ff` opened ([`FaceFace::opened`]) whose plane (or larger of two cylinders,
 /// PF2995) `side`'s face `of` is, where its
 /// piece `f` (one the selection leaves out) runs along one of that pair's mouth edges, with an

@@ -1337,6 +1337,7 @@ fn selected(
     } else {
         BTreeMap::new()
     };
+    let crevice_ends = crate::mouth::crevice_ends(ff, &m, cls, &face_edges);
     // PF3843: an opposite coincident pair whose outlines part across a cap ([`caps`]) is
     // read by its walls' exact sides; where the rule keeps the common part only, the film
     // between them is gone and its caps with it.
@@ -2363,6 +2364,7 @@ fn selected(
         &mut m,
         &mut kept,
         &ff.crossings,
+        &crevice_ends,
         across,
         promotes,
         doc,
@@ -2987,12 +2989,16 @@ struct Joined {
 /// operation's own merges join (both its faces merged with one flush face of the other
 /// operand) is a slit of the merged face and goes with the group's other inner edges, as the
 /// pin's slit pass (WR-304) takes it.
+///
+/// `ends` are the edges at the ends of the crevices the union closed: two operands' faces are
+/// not joined across one.
 #[allow(clippy::too_many_arguments)]
 fn merge(
     ops: Operands<'_>,
     m: &mut Imprint,
     kept: &mut BTreeMap<FaceId, Kept>,
     crossings: &OwnCrossings,
+    ends: &BTreeSet<EdgeId>,
     across: MergeFaces,
     promotes: bool,
     doc: Document,
@@ -3055,6 +3061,11 @@ fn merge(
             if !seam() {
                 set.join(f0.face, f1.face);
             }
+            continue;
+        }
+        // Across the end of a crevice the union closed the two sides meet by the touch's point
+        // alone: their faces in one plane stay two (#3608, [`crate::mouth::crevice_ends`]).
+        if k0.side != k1.side && ends.contains(&e) {
             continue;
         }
         // Two faces of one operand stay apart across its own edge unless asked (`PF1686`).
