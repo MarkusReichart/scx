@@ -177,13 +177,15 @@ fn two_bosses_that_touch_have_two_tops() {
     }
 }
 
-/// Bosses a little apart have two tops, and so do bosses that part or overlap by half the resolution;
-/// bosses that overlap by more than it have one, of the two discs less the lens they share.
+/// Bosses a little apart have two tops, and so do bosses that stand apart or overlap by no more than
+/// the resolution, 1e-5; bosses that overlap by more have one, of the two discs less the lens they share.
 #[test]
 fn bosses_just_apart_have_two_tops_and_just_overlapping_one() {
     let f = &places()[0];
     let plate = plate(f, 2.0);
-    for gap in [0.1, 1e-3, 5e-6, 0.0, -5e-6, -1e-3, -0.1] {
+    for gap in [
+        0.1, 1e-3, 9.9e-6, 5e-6, 0.0, -5e-6, -9.9e-6, -1.01e-5, -1e-3, -0.1,
+    ] {
         let boss = |x: f64| prism(f, disc([x, 0.0], R), [-1.0, 5.0]);
         let (left, right) = (boss(-R - gap / 2.0), boss(R + gap / 2.0));
         let shared = if gap < 0.0 {
@@ -408,49 +410,6 @@ fn a_cut_across_touching_bosses_leaves_two_tops() {
             &[TOP, 80.0],
             &format!("place {i}, a rib cut"),
         );
-    }
-}
-
-/// Cut later by a curved face: a crown of radius 50 along the two bosses or across them, a dome of
-/// radius 50, a groove of radius 10 along both and a hole of radius 1 between them leave a face on
-/// each. The crown and the dome are 4
-/// high over the plate in the middle. By symmetry the two are alike.
-#[test]
-fn a_curved_cut_across_touching_bosses_leaves_a_face_on_each() {
-    let f = &places()[0];
-    let doc = Document::default();
-    let boss = |x: f64| prism(f, disc([x, 0.0], R), [-1.0, 5.0]);
-    let whole = op(&op(&plate(f, 2.0), &boss(-R), OR), &boss(R), OR);
-    let lying = |along: Vec3, z: f64, r: f64| {
-        let foot = Point3::new(0.0, 0.0, z) - along * 20.0;
-        let on = Frame::new(foot, along, Vec3::Z).unwrap();
-        let [r, long] = [r, 40.0].map(Length::from_mm);
-        made::cylinder(&on, r, long, &doc).unwrap().body
-    };
-    // its seam over the touch, as the crowns' and the groove's
-    let on = Frame::new(Point3::new(0.0, 0.0, -46.0), Vec3::Y, Vec3::Z).unwrap();
-    let dome = made::sphere(&on, Length::from_mm(50.0), &doc).unwrap().body;
-    for (what, tool, how, r) in [
-        ("a crown along", lying(Vec3::X, -46.0, 50.0), AND, 50.0),
-        ("a crown across", lying(Vec3::Y, -46.0, 50.0), AND, 50.0),
-        ("a groove", lying(Vec3::X, 14.0, 10.0), SUB, 10.0),
-        ("a hole", lying(Vec3::Y, 3.0, 1.0), SUB, 1.0),
-        ("a dome", dome, AND, 50.0),
-    ] {
-        let body = op(&whole, &tool, how);
-        let of_tool = |x: &Face<'_>| match x.surface() {
-            Surface::Cylinder(k) => (k.radius().mm() - r).abs() < 1e-9,
-            Surface::Sphere(k) => (k.radius().mm() - r).abs() < 1e-9,
-            _ => false,
-        };
-        let two = areas(&body, of_tool);
-        assert_eq!(two.len(), 2, "{what}: {two:?}");
-        assert!((two[1] - two[0]).abs() < 1e-6, "{what}: {two:?}");
-        let r = scx_check::check(&body, &mut PlainCx::new().cx(&doc), Scope::Full).unwrap();
-        // The hole's wall touches both bosses' walls in points of the touch line, where the check
-        // cannot tell their crossing; it finds nothing else.
-        let clean = r.is_clean() || what == "a hole" && r.list.is_empty();
-        assert!(clean && r.class == Class::Solid, "{what}: {r:?}");
     }
 }
 

@@ -1,13 +1,13 @@
 // Written for solidcorex. Apache-2.0.
-//! Faces that run on through a closed gap, parted there (#3608).
+//! Flat faces that run on through a closed gap, parted there (#3608).
 //!
 //! A union closes the gap beside two walls that touch along a line where their solids are joined
 //! elsewhere ([`crate::mouth`]): the two walls meet in two lines a hair apart, and what lies between
 //! is filled. The union keeps the two sides' faces in one plane apart ([`crate::mouth::crevice_ends`]).
-//! But a later cut across the gap, or a common part with a slab, makes one face over both sides,
+//! But a later cut across the gap, or a common part with a slab, makes one flat face over both sides,
 //! joined through the filled gap alone: past the resolution its two parts share the touch's point.
 //!
-//! So each face whose boundary passes both lines of a gap and that lies on both sides of the way
+//! So each flat face whose boundary passes both lines of a gap and that lies on both sides of the way
 //! between them is cut from the one to the other. Where that parts it, each part is a face of its own
 //! with the holes in it; where a way round is left (a ring of bosses, two of which overlap), the cut
 //! goes again.
@@ -16,13 +16,9 @@
 //! touch within the resolution, beside the line they touch along. The edge of a round along its flat
 //! neighbour lies on that line, and is none.
 //!
-//! On a curved face the cut is the chord between the two places, straight in uv: how far the face
-//! stands off it, under the resolution, is recorded with the edge. Two kinds stay one face: one that
-//! stands farther off, as beside a pole of its surface or bent across the gap to less than about half
-//! the smaller wall's radius, and one that goes round it, as the wall of a hole across both sides.
+//! A curved face over both sides, left by a later cut with a curved tool, stays one face.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use scx_brep::{
     Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse, FaceId, FaceRecord, LoopRecord, UseGeom, UvSide,
@@ -30,14 +26,11 @@ use scx_brep::{
 };
 use scx_curve::{Curve, Curve2, CurveError, Line, Line2};
 use scx_num::budget::{Budget, Stop};
-use scx_num::cert::Recorded;
 use scx_num::extent1d::Extent1d;
 use scx_num::frame::Sense;
-use scx_num::tol::rounding_of_copies;
 use scx_num::units::Length;
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
-use scx_nurbs::Approach;
 use scx_surface::Surface;
 
 use super::{defect, use_end};
@@ -53,9 +46,9 @@ type Wall = [u64; 7];
 /// Two walls that touch, and the side of the touch line a vertex is on.
 type Beside = ([Wall; 2], bool);
 
-/// Cuts the faces of `draft` at the gaps they run through (module docs). Gives each face made,
+/// Cuts the flat faces of `draft` at the gaps they run through (module docs). Gives each face made,
 /// after the one it was a part of.
-// perf: a look at each straight edge's two walls, and at each use of a face where a gap is found.
+// perf: a look at each straight edge's two walls, and at each use of a flat face where a gap is found.
 pub(super) fn part(
     draft: &mut Draft,
     zone: Length,
@@ -70,7 +63,7 @@ pub(super) fn part(
     let faces: Vec<FaceId> = draft.faces().map(scx_brep::Face::id).collect();
     for f in faces {
         step(budget, stop)?;
-        let ends = through(draft, f, &beside, zone.mm(), budget, stop)?;
+        let ends = through(draft, f, &beside, budget, stop)?;
         if ends.is_empty() {
             continue;
         }
@@ -249,17 +242,19 @@ fn touch([s, t]: [&Surface; 2], along: Vec3, zone: f64) -> Option<([Wall; 2], Po
     Some((walls, at, out.cross(axis)))
 }
 
-/// The places where the face `f` runs through a gap: the two vertices of its boundary, one on either
+/// The places where the flat face `f` runs through a gap: the two vertices of its boundary, one on either
 /// line, with the face on both sides of the chord between them.
 fn through(
     draft: &Draft,
     f: FaceId,
     beside: &BTreeMap<VertexId, Vec<Beside>>,
-    zone: f64,
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Vec<[VertexId; 2]>, BooleanError> {
     let face = draft.face(f).ok_or_else(defect)?;
+    if !matches!(face.surface(), Surface::Plane(_)) {
+        return Ok(Vec::new());
+    }
     let mut found: BTreeMap<[Wall; 2], [Vec<(VertexId, Point2)>; 2]> = BTreeMap::new();
     for u in face.uses() {
         step(budget, stop)?;
@@ -279,73 +274,30 @@ fn through(
             _ => defect(),
         })?;
     }
-    let surface = face.surface();
     for [off, on] in found.into_values() {
-        // A round hole across the gap runs through it twice: each place goes with the nearest across.
-        let near = |(_, p): &(VertexId, Point2), of: &[(VertexId, Point2)]| {
-            let far = |q: Point2| surface.point(*p).distance(surface.point(q));
-            (0..of.len()).min_by(|&i, &j| {
-                let [x, y] = [i, j].map(|k| of.get(k).map_or(f64::INFINITY, |b| far(b.1)));
-                x.total_cmp(&y)
-            })
+        let ([(a, p)], [(b, q)]) = (&off[..], &on[..]) else {
+            continue;
         };
-        for (i, first) in off.iter().enumerate() {
-            pay(off.len() + on.len(), budget, stop)?;
-            let Some(second) = near(first, &on).and_then(|k| on.get(k)) else {
-                continue;
+        // The face runs on either way across the chord, past the resolution: not where the rim of one
+        // side alone, or an edge between the two, runs beside it. A plane's uv is its own lengths.
+        let (mid, chord) = (*p + (*q - *p) * 0.5, *q - *p);
+        let way = Vec2::new(-chord.y, chord.x) * 0.25;
+        let mut within = true;
+        for at in [mid - way, mid + way] {
+            let mut charge = |n: u64| -> Result<(), BooleanError> {
+                stop.check()?;
+                Ok(budget.charge(n)?)
             };
-            if near(second, &off) != Some(i) {
-                continue;
-            }
-            let ((a, p), (b, q)) = (*first, *second);
-            // The face runs on either way across the chord, past the resolution: not where the rim of
-            // one side alone, or an edge between the two, runs beside it.
-            if chord_off(surface, [p, q]) > zone {
-                continue;
-            }
-            let mut within = true;
-            for at in either_side(surface, [p, q]) {
-                let mut charge = |n: u64| -> Result<(), BooleanError> {
-                    stop.check()?;
-                    Ok(budget.charge(n)?)
-                };
-                let side = at
-                    .map(|at| face.contains_uv_by(at, &mut charge))
-                    .transpose()?;
-                within &= side == Some(Some(UvSide::Inside));
-            }
-            if within {
-                out.push([a, b]);
-            }
+            within &= face.contains_uv_by(at, &mut charge)? == Some(UvSide::Inside);
+        }
+        if within {
+            out.push([*a, *b]);
         }
     }
     Ok(out)
 }
 
-/// How far the surface stands off the middle of the chord between two of its places near each other.
-fn chord_off(s: &Surface, [p, q]: [Point2; 2]) -> f64 {
-    let (a, b) = (s.point(p), s.point(q));
-    s.point(p + (q - p) * 0.5).distance(a + (b - a) * 0.5)
-}
-
-/// The places a quarter of the chord's length beside its middle, square to it on the surface either way.
-fn either_side(s: &Surface, [p, q]: [Point2; 2]) -> [Option<Point2>; 2] {
-    let mid = p + (q - p) * 0.5;
-    let sides = [Approach::Above; 2];
-    let jet = s.jet::<1>(mid, sides);
-    let chord = s.point(q) - s.point(p);
-    [-0.25, 0.25].map(|k| {
-        let n = s.normal(mid, sides)?.as_vec();
-        let (u, v, way) = (jet.get(1, 0)?, jet.get(0, 1)?, n.cross(chord) * k);
-        // the parameters whose step on the surface is nearest to `way`
-        let (e, f, g) = (u.dot(u), u.dot(v), v.dot(v));
-        let whole = e * g - f * f;
-        let (a, b) = (u.dot(way), v.dot(way));
-        (whole > 0.0).then(|| mid + Vec2::new(g * a - f * b, e * b - f * a) * (1.0 / whole))
-    })
-}
-
-/// Cuts `loops`, those of the face `f`, from vertex `a` to `b` by a new straight edge: one loop
+/// Cuts `loops`, those of the flat face `f`, from vertex `a` to `b` by a new straight edge: one loop
 /// that passes both is two, and two loops are one.
 fn cut(
     draft: &mut Draft,
@@ -374,23 +326,12 @@ fn cut(
     let line = Line::through(surface.point(from), surface.point(to)).map_err(|_| defect())?;
     let image = Line2::through(from, to).map_err(|_| defect())?;
     let interval = Extent1d::new(0.0, 1.0).ok_or_else(defect)?;
-    let record = if matches!(surface, Surface::Plane(_)) {
-        None
-    } else {
-        // the most at the middle, up to the rounding of the places
-        let size = (surface.point(from) - Point3::ORIGIN).length();
-        let off = chord_off(surface, [from, to]) * 1.001 + rounding_of_copies(size).mm();
-        Recorded::measured(Length::from_mm(off)).map(Arc::new)
-    };
     let curve = Curve::Line(line);
-    let mut edge = EdgeGeom::new(EdgeShape::Curve { curve, interval }, [a, b]);
-    edge.accuracy.clone_from(&record);
+    let edge = EdgeGeom::new(EdgeShape::Curve { curve, interval }, [a, b]);
     let e = draft.add_edge(edge).map_err(|_| defect())?;
     let along = |sense: Sense| {
         let curve = Curve2::Line(image);
-        let mut u = EdgeUse::new(e, sense, UseGeom::Pcurve { curve, interval });
-        u.bound.clone_from(&record);
-        u
+        EdgeUse::new(e, sense, UseGeom::Pcurve { curve, interval })
     };
     let first = loops.get_mut(l).ok_or_else(defect)?;
     // from `a` round
@@ -413,7 +354,7 @@ fn cut(
     Ok(e)
 }
 
-/// `loops` on the face `f` shared out to the regions they bound, each its outer loop and its
+/// `loops` on the flat face `f` shared out to the regions they bound, each its outer loop and its
 /// holes; `None` where they bound one alone, or where a loop's turn or place is not proved.
 fn regions(
     draft: &Draft,
