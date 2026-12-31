@@ -15,7 +15,8 @@
 //!    puts first, over the parameters of the vertices' feet on the curve; on a closed curve the
 //!    end is taken past the start, a whole turn when the vertices are one. A closed B-spline
 //!    (no period, its ends within the allowance) is whole from one vertex, and a piece of it
-//!    through its closing point runs forward to the domain's end or from its start. One vertex
+//!    through its closing point runs forward to the domain's end or from its start; one from the
+//!    end to the start alone is the gap between them, a line. One vertex
 //!    on a curve whose ends do not meet (a turn written as a spline that runs on past it) is
 //!    the loop between the curve's two certified passes through it. On an open
 //!    curve whose feet run against `same_sense`, the vertices are believed: the edge is turned
@@ -80,6 +81,7 @@ use scx_surface::{
 };
 
 use crate::import::{BuildError, GeomCause, Note, Recognition, Waits};
+use crate::places::{FaceOrigin, Made};
 use crate::{GapKind, ProvedTo, Raise, ShellRole, SolidOrSheet, Uncertainty};
 mod extend;
 mod hollows;
@@ -486,6 +488,12 @@ pub struct Assembled {
     /// ([`Owed::StepEdgeGap`], [`Assembler::under`]): a build so made that is refused, or
     /// whose check finds a fault, is made again with every gap proved.
     pub left_to_fit: bool,
+    /// Where each face left out with its number kept was listed ([`Assembler::number_unused`]):
+    /// the face before it, `None` where it was the first. In the order of the ids.
+    pub unused_numbers: Vec<Option<FaceId>>,
+    /// Which of the faces given each face of the body came of: one for each it has a share of. A
+    /// piece or wall is told from the face itself, which [`faces`](Self::faces) does not say.
+    pub origins: Vec<FaceOrigin>,
 }
 
 /// An edge as the build holds it.
@@ -505,6 +513,8 @@ struct EdgeIn {
 /// A face as the build holds it.
 struct FaceIn {
     entity: u64,
+    /// The face given that it came of, by its place among them, and how.
+    of: (usize, Made),
     /// Its shell, by index in the body's shells.
     shell: usize,
     surface: Surface,
@@ -546,6 +556,9 @@ pub struct Assembler<'a> {
     against: BTreeSet<usize>,
     /// The faces the seam pass turned over ([`seam`]): none is turned a second time.
     turned_over: BTreeSet<usize>,
+    /// The faces whose sphere the seam pass turned to put a pole inside one of their loops
+    /// ([`seam`]), each with its sphere before: none is turned so a second time.
+    seated: BTreeMap<usize, Surface>,
     /// Whether the body is a surface model's whose closed shells may be hollows of each other
     /// ([`hollows`]).
     of_model: bool,
@@ -563,6 +576,8 @@ pub struct Assembler<'a> {
     copy_uses: Vec<(u64, usize, Sense)>,
     /// The file's edges read so far by their two vertices, as indices in `edges`.
     by_ends: BTreeMap<[VertexId; 2], Vec<usize>>,
+    /// The edges [`Self::runs_whole`] names.
+    whole: BTreeSet<u64>,
     faces: Vec<FaceIn>,
     recognized: Vec<Recognition>,
     /// The part of a spindle torus each such face is on, by the face's entity.
@@ -604,6 +619,10 @@ pub struct Assembler<'a> {
     neighbours: seam::Neighbours,
     /// The faces whose one rim the seam pass turned, by index: each is turned once.
     turned_rims: BTreeSet<usize>,
+    /// How many faces were given before each one left out ([`Self::number_unused`]).
+    unused_numbers: Vec<usize>,
+    /// How many faces were given.
+    given: usize,
 }
 
 /// A piece of an edge split at a pole it passes off it, on a sphere face: the sphere's
@@ -673,6 +692,7 @@ impl<'a> Assembler<'a> {
             reoriented: BTreeSet::new(),
             against: BTreeSet::new(),
             turned_over: BTreeSet::new(),
+            seated: BTreeMap::new(),
             of_model: false,
             shells,
             draft: Draft::new(),
@@ -682,6 +702,7 @@ impl<'a> Assembler<'a> {
             edge_at: BTreeMap::new(),
             copies: Vec::new(),
             by_ends: BTreeMap::new(),
+            whole: BTreeSet::new(),
             copy_uses: Vec::new(),
             faces: Vec::new(),
             recognized: Vec::new(),
@@ -697,6 +718,8 @@ impl<'a> Assembler<'a> {
             meridians: Vec::new(),
             neighbours: seam::Neighbours::default(),
             turned_rims: BTreeSet::new(),
+            unused_numbers: Vec::new(),
+            given: 0,
             kept_past: None,
             kept_on_one: Vec::new(),
             kept_wide: Vec::new(),
@@ -896,6 +919,71 @@ impl<'a> Assembler<'a> {
             })
     }
 
+    /// Whether an edge from `ends[0]`, its foot at `t0`, to `ends[1]`, its foot at `t1`, is the gap
+    /// a bounded `curve` that closes within the allowance leaves between its end and its start,
+    /// and not the curve: the feet are within the zone of those two ends, along the curve. Where
+    /// the ends meet but for a rounding, a foot there may be at either of them and tells nothing,
+    /// so the two points must also be no farther apart than twice the gap. Two points closer than
+    /// that are read as the gap, as the file says, even where the gap is only a rounding.
+    pub(crate) fn over_the_gap(
+        &self,
+        curve: &Curve,
+        [t0, t1]: [f64; 2],
+        ends: [Point3; 2],
+    ) -> bool {
+        let Some(whole) = self.gap_between(curve, ends).filter(|_| t1 < t0) else {
+            return false;
+        };
+        let zone = self.resolution().zone().mm();
+        let beside = |lo: f64, hi: f64| {
+            hi - lo <= 1e-9 * whole.length()
+                || Extent1d::new(lo, hi).is_some_and(|piece| {
+                    let short = curve.length_at_most(piece, zone, SEAM_PIECE_PIECES);
+                    matches!(short, Ok(Some(true)))
+                })
+        };
+        beside(t0, whole.max()) && beside(whole.min(), t1)
+    }
+
+    /// The domain of a bounded `curve` that closes within the allowance, where the two points are no
+    /// farther apart than twice the gap it leaves ([`Self::over_the_gap`]).
+    fn gap_between(&self, curve: &Curve, ends: [Point3; 2]) -> Option<Extent1d> {
+        let ParamDomain::Bounded(whole) = curve.domain() else {
+            return None;
+        };
+        let gap = (curve.point(whole.max()) - curve.point(whole.min())).length();
+        (gap <= self.allowance() && (ends[1] - ends[0]).length() <= 2.0 * gap).then_some(whole)
+    }
+
+    /// [`Self::over_the_gap`] of an edge from `ends[0]` to `ends[1]`, its feet charged to
+    /// `budget`: none is asked for where the curve or the two points already say no.
+    pub(crate) fn is_over_the_gap(
+        &self,
+        curve: &Curve,
+        ends: [Point3; 2],
+        curve_entity: u64,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> bool {
+        if self.gap_between(curve, ends).is_none() {
+            return false;
+        }
+        let mut foot = |p| Self::foot(curve, p, curve_entity, budget, stop).ok();
+        let feet = foot(ends[0]).zip(foot(ends[1]));
+        feet.is_some_and(|(a, b)| self.over_the_gap(curve, [a, b], ends))
+    }
+
+    /// The edge `edge` is the whole of its curve, though it is written from the curve's end to its
+    /// start: another edge runs over the gap.
+    pub(crate) fn runs_whole(&mut self, edge: u64) {
+        self.whole.insert(edge);
+    }
+
+    /// Whether [`Self::runs_whole`] names `edge`.
+    pub(crate) fn is_whole(&self, edge: u64) -> bool {
+        self.whole.contains(&edge)
+    }
+
     /// Whether `curve` from the foot of `ends[0]` to that of `ends[1]` (forward round a
     /// period; either way on an open curve) is certified no longer than `limit` (mm): the
     /// feet charged to `budget`, the length settled within the pin's `SEAM_PIECE_PIECES`
@@ -1053,6 +1141,15 @@ impl<'a> Assembler<'a> {
                 // two passes through the vertex (the pin's `loop_on_open_curve`).
                 (t0, t1) = self.loop_on_open_curve(&curve, whole, s.1, [id, g], budget, stop)?;
             }
+        } else if !self.is_whole(id) && self.over_the_gap(&curve, [t0, t1], [s.1, t.1]) {
+            // From the end of a curve that closes only within the allowance to its start: the
+            // edge is the gap between them, which the curve does not run over.
+            curve = Curve::Line(Line::through(s.1, t.1).map_err(|e| BuildError::Geometry {
+                entity: id,
+                cause: GeomCause::Curve(e),
+            })?);
+            (t0, t1) = (0.0, 1.0);
+            self.notes.push(Note::SegmentBetweenVertices { edge: id });
         } else if let ParamDomain::Bounded(whole) = curve.domain()
             && t1 < t0
             && (curve.point(whole.max()) - curve.point(whole.min())).length() <= self.allowance()
@@ -1239,6 +1336,51 @@ impl<'a> Assembler<'a> {
         }
     }
 
+    /// Takes back the shells `gone`, by index, whose every face the caller has left out: a shell
+    /// without a face bounds nothing. The faces given keep their shells.
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError::Exhausted`] and [`BuildError::Cancelled`]: every shell and every face is
+    /// charged first. Without a shell to take back nothing is.
+    pub(crate) fn leave_out_shells(
+        &mut self,
+        gone: &BTreeSet<usize>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<()> {
+        if gone.is_empty() {
+            return Ok(());
+        }
+        stop.check().map_err(|_| BuildError::Cancelled)?;
+        let work = self.shells.len().saturating_add(self.faces.len());
+        budget.charge(work as u64).map_err(BuildError::Exhausted)?;
+        // Each shell's place among those that stay, by its place now.
+        let mut places = Vec::with_capacity(self.shells.len());
+        let mut kept = Vec::with_capacity(self.shells.len());
+        for (k, shell) in core::mem::take(&mut self.shells).into_iter().enumerate() {
+            crate::geom::poll(k, stop).map_err(|_| BuildError::Cancelled)?;
+            places.push(kept.len());
+            if !gone.contains(&k) {
+                kept.push(shell);
+            }
+        }
+        self.shells = kept;
+        for (k, f) in self.faces.iter_mut().enumerate() {
+            crate::geom::poll(k, stop).map_err(|_| BuildError::Cancelled)?;
+            if let Some(&place) = places.get(f.shell) {
+                f.shell = place;
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts a face the caller leaves out here, so that the faces given after it keep the
+    /// numbers they have with it ([`Built::face_numbers`](crate::Built::face_numbers)).
+    pub fn number_unused(&mut self) {
+        self.unused_numbers.push(self.faces.len());
+    }
+
     /// The face `spec` gives: its outer bound first where the source marks one. Face by face,
     /// this closes the face: the next face's vertices and edges are its own.
     pub fn add_face(&mut self, spec: FaceSpec) {
@@ -1282,6 +1424,7 @@ impl<'a> Assembler<'a> {
         }
         self.faces.push(FaceIn {
             entity,
+            of: (self.given, Made::Itself),
             shell,
             surface,
             natural,
@@ -1291,6 +1434,7 @@ impl<'a> Assembler<'a> {
             given,
             id: None,
         });
+        self.given += 1;
         if self.join.is_some() {
             // A face of its own: nothing of the others' edges and vertices is shared.
             self.vertex_at.clear();
@@ -1412,6 +1556,9 @@ impl<'a> Assembler<'a> {
         if let Some(e) = self.held.take() {
             return Err(e);
         }
+        // The list of where each face came of.
+        cx.stop.check().map_err(|_| BuildError::Cancelled)?;
+        (budget.charge(self.faces.len() as u64)).map_err(BuildError::Exhausted)?;
         let parts = Assembled {
             recognized: self.recognized,
             raised: self.raised,
@@ -1449,6 +1596,17 @@ impl<'a> Assembler<'a> {
                 })
                 .collect(),
             left_to_fit: self.left_to_fit,
+            unused_numbers: self
+                .unused_numbers
+                .iter()
+                .map(|&n| self.faces.get(n.checked_sub(1)?)?.id)
+                .collect(),
+            origins: (self.faces.iter())
+                .filter_map(|f| {
+                    let (place, made) = f.of;
+                    f.id.map(|face| FaceOrigin { place, made, face })
+                })
+                .collect(),
         };
         Ok((body, parts))
     }
@@ -3218,7 +3376,7 @@ impl<'a> Assembler<'a> {
         } else {
             Vec::new()
         };
-        let places = hollows::places(&body, &closed, budget, stop)?;
+        let places = hollows::places(&body, &closed, budget, cx)?;
         let entity = |i: usize| closed.get(i).map(|s| self.shell_entity(s.plan));
         let mut hollow = BTreeSet::new();
         let mut within = Vec::new();
@@ -3662,6 +3820,9 @@ pub fn sew_on(
             sheet_face.get(&from).map(|&e| (e, id))
         })
         .collect();
+    crate::places::pay_followed(&sewn.done.changes.faces, &parts.origins, cx.stop, work)?;
+    parts.origins = crate::places::followed(&sewn.done.changes.faces, &parts.origins);
+    (parts.origins).retain(|o| sewn.done.body.face(o.face).is_some());
     // Each face made its own edges and vertices (a source entity once per face that uses it),
     // which the stitch joined, cut and kept: each is followed to the result's.
     parts.edges = through(

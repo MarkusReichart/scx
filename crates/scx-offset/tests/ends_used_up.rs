@@ -437,10 +437,11 @@ fn an_end_used_up_costs_what_it_reports() {
         (way, work, least - work)
     });
     // six units of the move's and the replacement's are the look at the flat rim: the pick, the cap
-    // and four edges (PF10696)
+    // and four edges (PF10696); nine of the move's the look for rounds in an S beside it: the pick, and its
+    // four edges twice (#3771); five more the look for a short wall on nets: the pick and its four edges (#3892)
     assert_eq!(
         costs,
-        [("move", 1207, 0), ("replace", 1207, 0), ("offset", 1012, 0)]
+        [("move", 1221, 0), ("replace", 1207, 0), ("offset", 1012, 0)]
     );
 }
 

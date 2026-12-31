@@ -81,6 +81,11 @@ pub(crate) struct Slot {
     section: Region,
     /// The filling's stretch along the run.
     levels: [f64; 2],
+    /// Where the opening's own blend ends along the run at each open end where the column goes on
+    /// past it; `None` at a closed or capped end.
+    cut_levels: [Option<f64>; 2],
+    /// The faces of the part that the opening comes out through at its open ends.
+    exits: BTreeSet<FaceId>,
     /// The faces it comes out through, each with a point of it.
     lids: Vec<(FaceId, Point3)>,
     /// The opening's flat faces across from its floors, or leaning to the run: the filling stops
@@ -540,6 +545,32 @@ impl Reader<'_> {
         Ok(flat.then_some(Quadric::Plane { origin, normal }))
     }
 
+    /// Whether the ceilings `found` past `end` all look out along the edge, as the top of the part does.
+    fn look_out(
+        &mut self,
+        end: &End<'_>,
+        found: &[(FaceId, Over)],
+        cx: &Cx<'_>,
+    ) -> Result<bool, InsertError> {
+        for (f, over) in found {
+            let Over::Ceiling(e, _) = over else { continue };
+            let body = self.body;
+            let Some(edge) = body.edge(*e) else {
+                return Ok(false);
+            };
+            let at = edge.start().point();
+            for g in edge.fins().map(|x| x.face).filter(|g| g != f) {
+                if self
+                    .out(g, at, cx)?
+                    .is_none_or(|n| n.dot(end.onward) <= FIND)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// The outward normal at the foot of `p`.
     fn out(&mut self, f: FaceId, p: Point3, cx: &Cx<'_>) -> Step<Vec3> {
         match scx_bodyq::outward_normal_near(self.body, f, p, self.budget, cx.stop) {
@@ -632,7 +663,7 @@ impl Reader<'_> {
 
 /// How far each of `points` lies out of the material behind the form `q`, whose outward normal at
 /// `at` is `n`: the least and the greatest.
-fn out_of(q: &Quadric, (at, n): (Point3, Vec3), points: &[Point3]) -> [f64; 2] {
+pub(super) fn out_of(q: &Quadric, (at, n): (Point3, Vec3), points: &[Point3]) -> [f64; 2] {
     let far = |p: Point3| match *q {
         Quadric::Plane { origin, .. } => (p - origin).dot(n),
         Quadric::Cone {
@@ -662,7 +693,7 @@ fn out_of(q: &Quadric, (at, n): (Point3, Vec3), points: &[Point3]) -> [f64; 2] {
 /// The slots between picked pieces of one edge that their blend reaches past
 /// ([module docs](self)). A pair is read by its own two asks, one constant size and section;
 /// what else the call asks, and at what size, does not matter to it. `spent` is what the reading of
-/// the lone ends took of the same limit.
+/// the lone ends took of the same limit; `stops_at` tells the ends asked to stop.
 ///
 /// # Errors
 ///
@@ -670,7 +701,7 @@ fn out_of(q: &Quadric, (at, n): (Point3, Vec3), points: &[Point3]) -> [f64; 2] {
 /// read as simpler ones, a spent budget and a stop.
 pub(crate) fn slots(
     body: &Brep,
-    asks: &[BlendAsk],
+    (asks, stops_at): (&[BlendAsk], &dyn Fn(EdgeId, VertexId) -> bool),
     forms: &mut Forms,
     spent: u64,
     cx: &mut Cx<'_>,
@@ -690,6 +721,7 @@ pub(crate) fn slots(
     let found = read_all(
         body,
         (&ask_of, &picked, free),
+        stops_at,
         forms,
         (spent, &mut budget),
         cx,
@@ -709,6 +741,7 @@ type Free = (EdgeId, VertexId, [FaceId; 2], FaceId);
 fn read_all(
     body: &Brep,
     (ask_of, picked, free): (&BTreeMap<EdgeId, &BlendAsk>, &BTreeSet<EdgeId>, Vec<Free>),
+    stops_at: &dyn Fn(EdgeId, VertexId) -> bool,
     forms: &mut Forms,
     (spent, budget): (u64, &mut Budget),
     cx: &Cx<'_>,
@@ -747,7 +780,7 @@ fn read_all(
         .flat_map(|(a, b, _)| [(a.edge, a.v), (b.edge, b.v)])
         .collect();
     for end in ends.iter().filter(|e| !paired.contains(&(e.edge, e.v))) {
-        open_end(body, (end, picked), forms, budget, cx)?;
+        open_end(body, (end, picked), stops_at, forms, budget, cx)?;
     }
     Ok(slots)
 }
@@ -865,6 +898,7 @@ fn read_pairs(
 fn open_end(
     body: &Brep,
     (end, picked): (&End<'_>, &BTreeSet<EdgeId>),
+    stops_at: &dyn Fn(EdgeId, VertexId) -> bool,
     forms: &mut Forms,
     budget: &mut Budget,
     cx: &Cx<'_>,
@@ -933,6 +967,17 @@ fn open_end(
         Err(x) if stops(x.kind()) => return Err(InsertError::Plan(x)),
         Ok(_) | Err(_) => return Ok(()),
     }
+    // the level face an end stops on, a slope of the part's own top beside it: that looks out, and is no ceiling
+    // (row PF12983)
+    // perf: PF12983: only at an end that would be refused, the reading of its rise
+    if stops_at(end.edge, end.v) && reader.look_out(end, &found, cx)? {
+        let at = (end.edge, end.edge, end.v);
+        let mut flats = crate::flat::Flats::default();
+        let rise = crate::crease::rising::at(body, end.ask, at, &mut flats, reader.budget, cx)?;
+        if rise.is_some_and(|r| r.slope) {
+            return Ok(());
+        }
+    }
     for (f, over) in found {
         if let Over::Ceiling(e, to) = over
             && reader.resumes(end, (f, e, to), (picked, near), cx)?
@@ -982,9 +1027,26 @@ fn thin_strip(body: &Brep, (at, r): (Point3, f64), cx: &Cx<'_>) -> Option<Thin> 
     })
 }
 
-/// The section of a face about the `axis` through `centre` of the edge's circle, whose outward normal
-/// at the edge is `n`: the plane through the axis cuts it in a line. `None` for any other face.
-fn round_side(q: &Quadric, (centre, axis): (Point3, Vec3), n: Vec3, near: f64) -> Option<Side> {
+/// The circle two faces meet in at `at` (along `onward`), where they do ([`Carrier::between`]).
+pub(super) fn circle_between(
+    faces: [Quadric; 2],
+    at: (Point3, Vec3),
+    near: f64,
+) -> Option<(Point3, Vec3, f64)> {
+    match Carrier::between(faces, at, |_| near)? {
+        Carrier::Circle(c, axis, r) => Some((c, axis, r)),
+        _ => None,
+    }
+}
+
+/// The section of `q` in the plane through the circle's axis: flat where `q` is round the axis or
+/// square to it.
+pub(super) fn round_side(
+    q: &Quadric,
+    (centre, axis): (Point3, Vec3),
+    n: Vec3,
+    near: f64,
+) -> Option<Side> {
     let about = match *q {
         Quadric::Plane { normal, .. } => normal.cross(axis).length() <= FIND,
         Quadric::Cone {
@@ -2120,10 +2182,18 @@ impl Reader<'_> {
         let mut straddles = 0;
         // an opening low over the face is on it, not under it
         let wholly_under = |[lo, hi]: [f64; 2]| hi <= near && hi <= fine.max(-lo);
-        for (q, n) in faces {
-            let [lo, hi] = out_of(q, (o, *n), &all);
+        let mut exit_sides: Vec<Sided> = Vec::new();
+        let mut exits: BTreeSet<FaceId> = BTreeSet::new();
+        for (&f, &(q, n)) in a.faces.iter().zip(faces) {
+            let [lo, hi] = out_of(&q, (o, n), &all);
             if wholly_under([lo, hi]) {
                 under += 1;
+                if n.dot(run).abs() > FIND
+                    && (bend == Bend::Concave || n.dot(run).abs() >= n.dot(up).abs())
+                {
+                    exit_sides.push((q, n));
+                    exits.insert(f);
+                }
                 continue;
             }
             if bend == Bend::Concave && lo < -fine {
@@ -2144,7 +2214,7 @@ impl Reader<'_> {
                 };
                 end.closed.push(0.0);
             } else if n.dot(run).abs() <= FIND && lid.is_none() {
-                lid = Some((o, *n));
+                lid = Some((o, n));
             } else {
                 return Ok(None);
             }
@@ -2178,6 +2248,9 @@ impl Reader<'_> {
                     s.same(&q, near, size) && lo >= -fine && hi <= fine
                 };
                 if faces.iter().any(goes_on) {
+                    if exit_sides.iter().any(goes_on) {
+                        exits.insert(g);
+                    }
                     continue;
                 }
                 let Some(&middle) = on.get(3) else {
@@ -2275,10 +2348,11 @@ impl Reader<'_> {
             })
         };
         let mut levels = [0.0; 2];
+        let mut cut_levels = [None; 2];
         let mut lids: Vec<(FaceId, Point3)> = mouth_lids;
         let mut caps: Vec<f64> = Vec::new();
         let ends = [(-1.0, low), (1.0, high)];
-        for ((end, need), (way, stop)) in levels.iter_mut().zip(need).zip(&ends) {
+        for ((k, (end, need)), (way, stop)) in levels.iter_mut().zip(need).enumerate().zip(&ends) {
             let farthest = all
                 .iter()
                 .map(|p| height(*p) * way)
@@ -2295,6 +2369,10 @@ impl Reader<'_> {
                 level
             } else {
                 lids.extend(stop.out.iter().chain(&stop.past).copied());
+                exits.extend(stop.out.iter().chain(&stop.past).map(|&(g, _)| g));
+                if let Some(slot) = cut_levels.get_mut(k) {
+                    *slot = Some(farthest * way);
+                }
                 (farthest + on_from(run * *way, farthest)) * way
             };
         }
@@ -2458,6 +2536,8 @@ impl Reader<'_> {
             frame,
             section,
             levels,
+            cut_levels,
+            exits,
             lids,
             behind,
             caps,
@@ -2509,6 +2589,8 @@ impl Slot {
             frame: self.frame,
             profile: self.section.clone(),
             levels: self.levels,
+            cut_levels: self.cut_levels,
+            exits: self.exits.clone(),
             stands: self
                 .behind
                 .iter()
@@ -2593,7 +2675,7 @@ mod tests {
             let mut forms = Forms::default();
             let ends = lone_ends(&body, &asks, &mut forms, &mut cx).unwrap();
             let first = cx.scratch.charged();
-            let found = slots(&body, &asks, &mut forms, first, &mut cx);
+            let found = slots(&body, (&asks, &|_, _| false), &mut forms, first, &mut cx);
             (
                 ends.len(),
                 first,
@@ -2661,7 +2743,13 @@ mod tests {
             let settings = Settings::new().with_budget(limit);
             let mut scratch = Scratch::new();
             let mut cx = Cx::new(&doc, &settings, &mut scratch, stop, &NoTrace);
-            let found = slots(&body, &asks, &mut Forms::default(), 0, &mut cx);
+            let found = slots(
+                &body,
+                (&asks, &|_, _| false),
+                &mut Forms::default(),
+                0,
+                &mut cx,
+            );
             (cx.scratch.charged(), found.map(|(s, _)| s.len()))
         };
         let (whole, found) = read(u64::MAX / 2, &Stop::new());

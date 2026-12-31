@@ -943,6 +943,13 @@ pub enum SurfaceExtension {
     /// warning on its edge says so
     /// ([`NotHonoured::EndFollowsFace`](scx_brep::op::NotHonoured::EndFollowsFace)), or that it
     /// could not be told ([`NotHonoured::EndNotVerified`](scx_brep::op::NotHonoured::EndNotVerified)).
+    ///
+    /// Where the picked edges turn close to that end a round's plane goes on past the turn, as long as it leads
+    /// away from the next edge; where that cannot be established, as along a curved next edge, the round is refused
+    /// as soon as the plane comes to the turn
+    /// ([`InsertError::EndPlaneStays`](crate::InsertError::EndPlaneStays)). Under
+    /// [`EndStyle::AsBefore`](crate::EndStyle::AsBefore) the plane ends at the turn, as it did, and a warning
+    /// says so ([`NotHonoured::EndPlaneDropped`](scx_brep::op::NotHonoured::EndPlaneDropped)).
     #[default]
     Tangent,
     /// The face's own surface carried on under the round (solidcore's end). Refused where the
@@ -5232,6 +5239,10 @@ pub(crate) struct Cap {
     /// Whether the plane is a given one that is no face's ([`CapOn::Tangent`]): the rails then
     /// cross it off the vertex's own station.
     pub(crate) tilted: bool,
+    /// The net end face that closes the end and whose tangent plane the cap is on, a face of its own
+    /// beside it, as `on` is a plane one's (rows `PF6955`, `PF13148`): the round ends there, whichever
+    /// faces its rails run on to past the vertex. `None` for every other cap.
+    pub(crate) beside: Option<FaceId>,
     /// The face the cap is built into ([`crate::FaceEnd::Capped`]'s `wall`, row
     /// `PF934`): set only by [`crate::free_cap::two_caps`], on each of two rounds that end
     /// apart whose cap has a flush wall (rows `PF993`, `PF1018`). `None` for every other cap.
@@ -6713,6 +6724,7 @@ pub(crate) fn cap_by(
             CapOn::Square | CapOn::Gap | CapOn::Held | CapOn::Tangent(_) => None,
         },
         tilted: matches!(on, CapOn::Tangent(_)),
+        beside: None,
         wall: None,
         sides,
         retried: {

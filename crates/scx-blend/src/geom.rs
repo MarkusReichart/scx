@@ -124,6 +124,7 @@ use crate::corner::{CornerError, OpenEnd};
 use crate::own_turn::OwnTurn;
 use crate::pieces::EdgePieces;
 use crate::plan::{Fin, Seam};
+use crate::rail_line;
 use crate::rib_march::{Miss, Touch};
 use crate::run_on::{self, Continued};
 use crate::{CornerKind, EndKind, JoinKind, Leave, Plan, Run, TraceEnd};
@@ -1657,7 +1658,8 @@ pub enum GeomError {
         /// The traced edge.
         edge: EdgeId,
         /// The rail left, mm; negative where the ends have passed each other. 0 where they cross
-        /// between the rails and each rail has its length (`ends_clear`).
+        /// between the rails or one passes the other beside the blend, and each rail has its length
+        /// (`ends_clear`).
         left: f64,
         /// The blend's size, mm (the larger of two distances).
         size: f64,
@@ -3189,7 +3191,10 @@ struct Crossed {
     away: bool,
     /// The edge's end points.
     tips: [Point3; 2],
-    /// How far past an end an away edge's crossing may lie: the round's width.
+    /// The rails' ends.
+    rails: [Point3; 2],
+    /// How far from an end of its own an away edge's crossing may lie past it, or from a rail's end where it
+    /// lies between the rails: the round's width.
     slack: f64,
     /// Which side of the corner the edge's line meets the round on.
     side: MeetsAt,
@@ -3258,16 +3263,17 @@ struct ShortRail {
 
 impl Crossed {
     /// The crossing of the round `surface` (over `on`) nearest `mid`, an away edge's on the
-    /// edge before one past it, and its parameter on the edge's curve; `None` for none.
+    /// edge before one past it, and its parameter on the edge's curve; `None` for none. Of more than
+    /// one, the nearest between `rails` where they are given and one lies there.
     fn nearest(
         &self,
         cx: &Ctx<'_>,
         surface: &Surface,
         on: &Extent2d,
-        mid: Point3,
+        (mid, rails): (Point3, Option<&[FaceRail; 2]>),
         budget: &mut Budget,
     ) -> Result<Option<(f64, Point3)>, GeomError> {
-        self.nearest_over(cx, surface, on, mid, &self.wide, budget)
+        self.nearest_over(cx, surface, on, (mid, rails), &self.wide, budget)
     }
 
     /// [`Self::nearest`], of the crossings over `wide` of the edge's curve alone.
@@ -3276,7 +3282,7 @@ impl Crossed {
         cx: &Ctx<'_>,
         surface: &Surface,
         on: &Extent2d,
-        mid: Point3,
+        (mid, rails): (Point3, Option<&[FaceRail; 2]>),
         wide: &Extent1d,
         budget: &mut Budget,
     ) -> Result<Option<(f64, Point3)>, GeomError> {
@@ -3291,7 +3297,7 @@ impl Crossed {
                 SurfaceError::Stopped => GeomError::Stopped,
                 _ => crossing,
             })?;
-        let mut best: Option<(bool, f64, f64, Point3)> = None;
+        let mut found: Vec<(bool, f64, f64, Point3)> = Vec::new();
         for h in hits {
             // a run along the round is no crossing: the end is not two cuts
             let CurveSurfaceHit::Point {
@@ -3325,21 +3331,37 @@ impl Crossed {
             }
             for (t, point) in at {
                 let past = self.away && !self.interval.contains_value(t, 0.0);
-                if past
-                    && !self
-                        .tips
-                        .iter()
-                        .any(|w| (point - *w).length() <= self.slack)
-                {
-                    continue;
+                let near = |w: &Point3| (point - *w).length() <= self.slack;
+                if past && !self.tips.iter().any(near) {
+                    // a blend far wider on one face than on the other: the edge ends on the narrow side,
+                    // and the cuts meet beside the wide side's rail, farther off than the round is wide
+                    // (scx #3881)
+                    let on = match rails {
+                        Some(rails) if self.rails.iter().any(near) => {
+                            cx.between(point, rails, budget)?
+                        }
+                        _ => false,
+                    };
+                    if !on {
+                        continue;
+                    }
                 }
-                let d = (point - mid).length();
-                if best.is_none_or(|b| (past, d) < (b.0, b.1)) {
-                    best = Some((past, d, t, point));
+                found.push((past, (point - mid).length(), t, point));
+            }
+        }
+        // (the first of two as near, as the search gives them)
+        found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        // the cuts meet on the round itself where the edge crosses it there: a crossing past a rail is on
+        // the round's continuation, however near it is to the middle (scx #3881)
+        if let (Some(rails), [first, _, ..]) = (rails, &found[..]) {
+            let past = first.0;
+            for h in found.iter().take_while(|h| h.0 == past) {
+                if cx.between(h.3, rails, budget)? {
+                    return Ok(Some((h.2, h.3)));
                 }
             }
         }
-        Ok(best.map(|b| (b.2, b.3)))
+        Ok(found.first().map(|b| (b.2, b.3)))
     }
 
     /// Where this edge's curve passes through rail end `q`, within `reach` (row `PF2040`):
@@ -4071,6 +4093,7 @@ fn ready(
                     // PF6137)
                     Some(cap)
                         if cap.on.is_none()
+                            && cap.beside.is_none()
                             && crate::free_cap::ledge_plane(body, plan, v, e).is_none()
                             && chained(v, end) =>
                     {
@@ -7546,6 +7569,67 @@ impl Ctx<'_> {
         self.run.swapped().get(k).copied().flatten()
     }
 
+    /// The rail of a round along a line of constant parameter of its support's net (issue 3647), as
+    /// that line: exact where the round's row `row` is a fit of it. A round over the end of a
+    /// curvature-smooth round runs along one, a single piece from foot to foot, which leaves the
+    /// plane at the foot by its fourth power; the row is some thousands of pieces whose first are
+    /// rounding there, and tells neither that it leaves nor to which side.
+    ///
+    /// With it the certified distance between the two over `over`, at the same parameter on the
+    /// round's face `net`, where the row is `on_net`. `None` where the row runs along no line of the
+    /// support's net, or along one with no fewer pieces than it has itself ([`rail_line::beside`]),
+    /// where it is not proved to pass the body check's own tests of an edge's curve
+    /// ([`scx_check::passes_as_an_edge`]), and where the two are not proved within the fit's tolerance.
+    ///
+    /// perf: two points of the contact's curve and three of the row and the net a rail; the line's rows of the
+    /// support's net, a shape check and a gap search only where the row passes those.
+    fn support_line(
+        &self,
+        s: &Support,
+        net: &Surface,
+        (row, on_net): (&Curve, &Curve2),
+        over: Extent1d,
+        budget: &mut Budget,
+    ) -> Result<Option<(Curve, f64)>, GeomError> {
+        let (support, contact) = (s.surface(), s.rail());
+        let grid = match support {
+            Surface::Nurbs(n) => n,
+            Surface::Procedural(p) => match p.exact_shared_net() {
+                Some(n) => n,
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let Curve::Nurbs(fit) = row else {
+            return Ok(None);
+        };
+        let ends = [over.min(), over.max()].map(|t| contact.point(t));
+        let mut pay = |units: u64| {
+            self.stop.check()?;
+            budget.charge(units).map_err(GeomError::from)
+        };
+        let Some(own) = rail_line::beside(grid, fit, over, ends, self.tol, &mut pay)? else {
+            return Ok(None);
+        };
+        let own = Arc::new(own);
+        // under the round too it may, where the row's fit has it rounder
+        match scx_check::passes_as_an_edge(&own, over, self.res, budget, self.stop) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(scx_check::CheckError::Exhausted { limit }) => {
+                return Err(GeomError::Exhausted(Exhausted { limit }));
+            }
+            Err(_) => return Err(GeomError::Stopped),
+        }
+        let own = Curve::Nurbs(own);
+        match within(net, on_net, &own, over, &[self.tol], budget, self.stop) {
+            Ok((_, gap)) => Ok(Some((own, gap))),
+            Err(Off::Gap(_)) => Ok(None),
+            Err(Off::Exhausted(e)) => Err(GeomError::Exhausted(e)),
+            Err(Off::Stopped) => Err(GeomError::Stopped),
+        }
+    }
+
     /// Whether [`Self::on_support`] gives a net rail `curve` its closed form on `s`, so that
     /// it needs no bound of the net's.
     fn closes_on(&self, s: &Support, face: FaceId, curve: &Curve, over: Extent1d) -> bool {
@@ -7864,7 +7948,7 @@ impl Ctx<'_> {
             face,
         };
         let own = self.body.face(face).ok_or(at_seam)?.surface();
-        let past = crate::unroll::past_copies(own, s.surface(), &pc, over, budget)?
+        let past = crate::unroll::past_copies(own, s.surface(), &pc, over, budget, self.stop)?
             .filter(|&past| past <= self.tol)
             .ok_or(at_seam)?;
         let reach = self.run.bound() + self.tol;
@@ -8044,7 +8128,7 @@ impl Ctx<'_> {
         };
         let met = self
             .crossed(*x, q)
-            .and_then(|x| x.nearest(self, surface, re, mid, budget));
+            .and_then(|x| x.nearest(self, surface, re, (mid, Some(rails)), budget));
         let p = match met {
             Ok(Some((_, p))) => p,
             Err(e @ (GeomError::Exhausted(_) | GeomError::Stopped)) => return Err(e),
@@ -9962,6 +10046,7 @@ impl Ctx<'_> {
         // the two parts of one seam (row PF9223) cross the round on one line: each at the
         // crossing nearest its own foot, looked for all the way to the other's
         let mut near = vec![mid; along.len()];
+        let own = chain.feet.is_none().then_some(rails);
         if let (Some([v0, v1]), &[x0, x1]) = (chain.feet, chain.edges()) {
             let feet = [(x0, v0), (x1, v1)];
             for ((a, near), [own, far]) in along
@@ -10019,9 +10104,9 @@ impl Ctx<'_> {
                 // itself crosses the round, the cuts meet there. Only a search over the whole edge
                 // that finds none leaves the rail's end; one that gives no answer is the refusal
                 [RailEnd::PastEdge(hit)] => a
-                    .nearest_over(self, surface, &re, near, &a.interval, budget)?
+                    .nearest_over(self, surface, &re, (near, own), &a.interval, budget)?
                     .or(Some(hit)),
-                _ => a.nearest(self, surface, &re, near, budget)?,
+                _ => a.nearest(self, surface, &re, (near, own), budget)?,
             });
         }
         // one wall held as two faces (the pin's `wall_in_two_faces`, #25596): the edge between
@@ -10060,18 +10145,22 @@ impl Ctx<'_> {
                 let turn = Extent1d::new(from, to).ok_or(general)?;
                 grown = grown.with_y_interval(turn);
             }
-            let ext = scx_surface::extend(surface, grown);
+            let ext = scx_surface::extend_paid(surface, grown, budget, self.stop);
             continued = ext
-                .map_err(|_| GeomError::Crossing {
-                    edge: e,
-                    other: chain.head.1,
+                .map_err(|cause| match cause {
+                    SurfaceError::Exhausted(x) => GeomError::Exhausted(x),
+                    SurfaceError::Stopped => GeomError::Stopped,
+                    _ => GeomError::Crossing {
+                        edge: e,
+                        other: chain.head.1,
+                    },
                 })?
                 .surface;
             surface = &continued;
             re = grown;
             for ((b, a), &near) in best.iter_mut().zip(&along).zip(&near) {
                 if b.is_none() {
-                    *b = a.nearest(self, surface, &re, near, budget)?;
+                    *b = a.nearest(self, surface, &re, (near, own), budget)?;
                 }
             }
         }
@@ -10246,7 +10335,7 @@ impl Ctx<'_> {
                     continue;
                 }
                 let read = self.crossed(x.id(), q)?;
-                let Some((t, p)) = read.nearest(self, surface, re, from, budget)? else {
+                let Some((t, p)) = read.nearest(self, surface, re, (from, None), budget)? else {
                     continue;
                 };
                 if !read.interval.contains_value(t, 0.0) || !self.between(p, rails, budget)? {
@@ -10861,6 +10950,7 @@ impl Ctx<'_> {
             interval,
             away,
             tips,
+            rails: q,
             slack: (q[1] - q[0]).length(),
             side,
         })
@@ -13132,13 +13222,23 @@ impl Ctx<'_> {
                         .and(n.foot.as_ref())
                         .and_then(|f| foot_copy(f, &row, over, self.tol))
                 });
-                let (curve, copied) = match copy {
-                    Some((c, gap)) => (c, gap),
-                    None => (Curve::Nurbs(Arc::new(row)), 0.0),
-                };
                 let line =
                     Line2::new(Point2::new(0.0, v), Vec2::new(1.0, 0.0)).map_err(|_| orient)?;
-                (curve, copied, Curve2::Line(line))
+                let line = Curve2::Line(line);
+                let (curve, copied) = if let Some(copy) = copy {
+                    copy
+                } else {
+                    let row = Curve::Nurbs(Arc::new(row));
+                    // Along a line of the support's own net the rail is that line, the net's row
+                    // within `copied` of it
+                    let own = if self.swap(face).is_none() {
+                        self.support_line(s, surface, (&row, &line), over, budget)?
+                    } else {
+                        None
+                    };
+                    own.unwrap_or((row, 0.0))
+                };
+                (curve, copied, line)
             };
             read.push((s, face, over, curve, copied, on_blend));
         }
