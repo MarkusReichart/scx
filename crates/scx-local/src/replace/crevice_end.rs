@@ -2,7 +2,8 @@
 //! The edge at the end of a closed crevice (#3608).
 //!
 //! A union closes the crevice beside two walls that touch, and where the walls end in one plane
-//! (the tops of two bosses) a short arc of one of them parts the two ends' faces. Its two faces are
+//! (the tops of two bosses) a short arc of one of them, or after a later cut the chord across the
+//! crevice, parts the two ends' faces. Its two faces are
 //! one plane and have no section, but the wall it runs along has one with that plane: where the
 //! wall moves, or both faces together, the edge is that section between its new ends. It places no
 //! vertex: the walls' other edges do, and its two faces count there as the one plane they are.
@@ -11,7 +12,8 @@
 
 use std::collections::BTreeSet;
 
-use scx_brep::{EdgeId, EdgeShape, FaceId};
+use scx_brep::{EdgeId, EdgeShape, Face, FaceId};
+use scx_num::tol::rounding_of_copies;
 use scx_num::vector3d::Point3;
 use scx_surface::Surface;
 
@@ -27,16 +29,18 @@ pub(super) struct CreviceEnd {
     pub(super) wall: FaceId,
 }
 
-/// How far `p` is from `s`, a plane or a cylinder.
-fn off(s: &Surface, p: Point3) -> Option<f64> {
+/// Where `p` goes on `s`, a plane or a cylinder, by the shortest way.
+fn foot(s: &Surface, p: Point3) -> Option<Point3> {
     match s {
         Surface::Plane(k) => {
-            let f = k.frame();
-            Some((p - f.origin()).dot(f.z().as_vec()).abs())
+            let (o, n) = (k.frame().origin(), k.frame().z().as_vec());
+            Some(p - n * (p - o).dot(n))
         }
         Surface::Cylinder(k) => {
             let (w, z) = (p - k.frame().origin(), k.frame().z().as_vec());
-            Some(((w - z * w.dot(z)).length() - k.radius().mm()).abs())
+            let out = w - z * w.dot(z);
+            let r = out.length();
+            (r > 0.0).then(|| p + out * (k.radius().mm() / r - 1.0))
         }
         _ => None,
     }
@@ -54,7 +58,7 @@ impl Work<'_, '_> {
         let Some(edge) = body.edge(e) else {
             return Ok(None);
         };
-        // the wall round both ends the edge is nearest to, within the zone
+        // the walls round both ends
         let mut round = [BTreeSet::new(), BTreeSet::new()];
         for (v, round) in [edge.start(), edge.end()].into_iter().zip(&mut round) {
             for x in v.edges() {
@@ -63,16 +67,40 @@ impl Work<'_, '_> {
             }
         }
         let [first, last] = round;
-        let far = |f: FaceId| {
-            let s = body.face(f)?.surface();
-            let mut each = at.into_iter().map(|p| off(s, p));
-            each.try_fold(0.0, |m: f64, d| Some(m.max(d?)))
-        };
-        Ok((first.intersection(&last))
-            .filter_map(|&f| Some((f, far(f)?)))
-            .filter(|&(_, d)| d <= zone)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(wall, _)| CreviceEnd { faces, wall }))
+        let surface = |f: FaceId| body.face(f).map(Face::surface);
+        // a wall in two pieces, one at either end, is one
+        let at_last =
+            |f: FaceId| last.contains(&f) || last.iter().any(|&g| surface(g) == surface(f));
+        let mut walls: Vec<FaceId> = Vec::new();
+        for &f in &first {
+            for _ in &last {
+                self.pay_one()?;
+            }
+            if at_last(f) {
+                walls.push(f);
+            }
+        }
+        // Two of them touch beside the edge: from its middle to the one, and on to the other, is no
+        // farther than the resolution. A cut that no gap ends in (a user's, across a boss's top) has
+        // one wall at both its ends, or two that cross.
+        let near = |f: FaceId, p: Point3| foot(surface(f)?, p);
+        let apart = zone + rounding_of_copies((at[1] - Point3::ORIGIN).length()).mm();
+        let mut best: Option<(f64, FaceId)> = None;
+        for &f in &walls {
+            for &g in walls.iter().filter(|&&g| g != f) {
+                self.pay_one()?;
+                let Some(on) = near(f, at[1]) else {
+                    continue;
+                };
+                let touch = near(g, on).is_some_and(|q| q.distance(on) <= apart);
+                let same = surface(f) == surface(g);
+                let far = on.distance(at[1]);
+                if touch && !same && best.is_none_or(|(d, _)| far < d) {
+                    best = Some((far, f));
+                }
+            }
+        }
+        Ok(best.map(|(_, wall)| CreviceEnd { faces, wall }))
     }
 
     /// One unit, before what it pays for.

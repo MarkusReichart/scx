@@ -436,8 +436,9 @@ impl Crevice {
                 }
                 let conic = !matches!(curve, Curve::Nurbs(_));
                 // An arc between the two ends of one touch closes to nothing: it ends the
-                // crevice between two faces in one plane, the tops of two pins (#3608).
+                // crevice, between the tops of two pins in one plane (#3608) or a top and a wall.
                 if conic && to[0] == to[1] && t[1] - t[0] < core::f64::consts::PI {
+                    look()?;
                     shut.insert(id);
                     continue;
                 }
@@ -461,7 +462,9 @@ impl Crevice {
         let mut faces: BTreeSet<FaceId> = self.faces.iter().copied().collect();
         for &e in &shut {
             for f in body.edge(e)?.fins().map(|x| x.face) {
-                look()?;
+                for _ in body.face(f)?.uses() {
+                    look()?;
+                }
                 draft.edit_face(f, |rec| {
                     for lp in &mut rec.loops {
                         lp.uses.retain(|u| u.edge != e);
