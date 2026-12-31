@@ -177,11 +177,12 @@ mod tests {
             body = one.unwrap().body;
         }
         let flat = |f: FaceId| plane(body.face(f).unwrap().surface()).is_some();
-        let mut between = (body.edges())
+        let between: Vec<EdgeId> = (body.edges())
             .filter(|e| e.start().point().z > 4.0 && e.fins().all(|f| flat(f.face)))
-            .map(scx_brep::Edge::id);
-        let e = between.next().unwrap();
-        assert_eq!(between.next(), None);
+            .map(scx_brep::Edge::id)
+            .collect();
+        assert_eq!(between.len(), 1);
+        let e = between.into_iter().next().unwrap();
         (body, e)
     }
 
