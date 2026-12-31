@@ -1232,7 +1232,12 @@ pub(crate) fn crevice_ends(
         let (Some(across), Class::On { .. }) = (across, class) else {
             continue;
         };
-        if cls.hosts.get(p).is_some_and(|on| !across.contains(on)) {
+        let mut elsewhere = cls.hosts.contains_key(p);
+        for f in across {
+            step(budget, stop)?;
+            elsewhere &= cls.hosts.get(p) != Some(f);
+        }
+        if elsewhere {
             continue;
         }
         for &e in edges.get(p).into_iter().flatten() {

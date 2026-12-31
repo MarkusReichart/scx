@@ -18,8 +18,8 @@
 //!
 //! On a curved face the cut is the chord between the two places, straight in uv: how far the face
 //! stands off it, under the resolution, is recorded with the edge. Two kinds stay one face: one that
-//! stands farther off, as beside a pole of its surface, and one that goes round it, as the wall of a
-//! hole across both sides.
+//! stands farther off, as beside a pole of its surface or bent across the gap to less than about half
+//! the smaller wall's radius, and one that goes round it, as the wall of a hole across both sides.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use scx_brep::{
     Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse, FaceId, FaceRecord, LoopRecord, UseGeom, UvSide,
     VertexId,
 };
-use scx_curve::{Curve, Curve2, Line, Line2};
+use scx_curve::{Curve, Curve2, CurveError, Line, Line2};
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Recorded;
 use scx_num::extent1d::Extent1d;
@@ -74,12 +74,16 @@ pub(super) fn part(
         if ends.is_empty() {
             continue;
         }
+        pay(
+            draft.face(f).ok_or_else(defect)?.uses().count(),
+            budget,
+            stop,
+        )?;
         let mut loops = (draft.face(f).ok_or_else(defect)?.record().loops).clone();
         let mut cuts = BTreeSet::new();
         for [a, b] in ends {
-            if let Some(e) = cut(draft, f, &mut loops, [a, b])? {
-                cuts.insert(e);
-            }
+            pay(loops.iter().map(|l| l.uses.len()).sum(), budget, stop)?;
+            cuts.insert(cut(draft, f, &mut loops, [a, b])?);
         }
         let parts = regions(draft, f, loops, budget, stop)?;
         let Some((first, rest)) = parts.as_deref().and_then(<[_]>::split_first) else {
@@ -107,9 +111,46 @@ pub(super) fn part(
             }
         }
         // a cut with one face on both sides parts nothing
+        pay(
+            rest.iter().flatten().map(|l| l.uses.len()).sum(),
+            budget,
+            stop,
+        )?;
         draft.take_out_slits(cuts, zone);
     }
     Ok(made)
+}
+
+/// `n` units, before the work they are for.
+fn pay(n: usize, budget: &mut Budget, stop: &Stop) -> Result<(), BooleanError> {
+    stop.check()?;
+    Ok(budget.charge(u64::try_from(n).unwrap_or(u64::MAX))?)
+}
+
+/// The edges of `draft` that part two faces at the end of a gap closed before: those from the one line
+/// of the gap to the other. (The rest of a wall's own rim goes the same way, between other faces.)
+pub(super) fn ends(
+    draft: &Draft,
+    zone: Length,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<BTreeSet<EdgeId>, BooleanError> {
+    let beside = lines(draft, zone.mm(), budget, stop)?;
+    let mut out = BTreeSet::new();
+    if beside.is_empty() {
+        return Ok(out);
+    }
+    for e in draft.edges() {
+        step(budget, stop)?;
+        let [a, b] = e.ends().map(|v| beside.get(&v));
+        if let (Some(a), Some(b)) = (a, b) {
+            pay(a.len() * b.len(), budget, stop)?;
+            if a.iter().any(|(w, side)| b.contains(&(*w, !side))) {
+                out.insert(e.id());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The vertices of the lines two touching walls meet in beside their touch, each with the walls and
@@ -231,6 +272,13 @@ fn through(
         }
     }
     let mut out = Vec::new();
+    if !found.is_empty() {
+        face.read_region_within(budget, stop).map_err(|e| match e {
+            CurveError::Exhausted(x) => BooleanError::from(x),
+            CurveError::Stopped => BooleanError::Cancelled,
+            _ => defect(),
+        })?;
+    }
     let surface = face.surface();
     for [off, on] in found.into_values() {
         // A round hole across the gap runs through it twice: each place goes with the nearest across.
@@ -242,9 +290,7 @@ fn through(
             })
         };
         for (i, first) in off.iter().enumerate() {
-            stop.check()?;
-            let work = off.len() + on.len() + face.uses().count();
-            budget.charge(u64::try_from(work).unwrap_or(u64::MAX))?;
+            pay(off.len() + on.len(), budget, stop)?;
             let Some(second) = near(first, &on).and_then(|k| on.get(k)) else {
                 continue;
             };
@@ -254,11 +300,21 @@ fn through(
             let ((a, p), (b, q)) = (*first, *second);
             // The face runs on either way across the chord, past the resolution: not where the rim of
             // one side alone, or an edge between the two, runs beside it.
-            let holds = |at: Option<Point2>| {
-                at.is_some_and(|at| face.record().contains_uv(at) == Some(UvSide::Inside))
-            };
-            let [back, on] = either_side(surface, [p, q]);
-            if chord_off(surface, [p, q]) <= zone && holds(back) && holds(on) {
+            if chord_off(surface, [p, q]) > zone {
+                continue;
+            }
+            let mut within = true;
+            for at in either_side(surface, [p, q]) {
+                let mut charge = |n: u64| -> Result<(), BooleanError> {
+                    stop.check()?;
+                    Ok(budget.charge(n)?)
+                };
+                let side = at
+                    .map(|at| face.contains_uv_by(at, &mut charge))
+                    .transpose()?;
+                within &= side == Some(Some(UvSide::Inside));
+            }
+            if within {
                 out.push([a, b]);
             }
         }
@@ -290,14 +346,13 @@ fn either_side(s: &Surface, [p, q]: [Point2; 2]) -> [Option<Point2>; 2] {
 }
 
 /// Cuts `loops`, those of the face `f`, from vertex `a` to `b` by a new straight edge: one loop
-/// that passes both is two, and two loops are one. `None`, with nothing done, where a cut before
-/// took one of the two away.
+/// that passes both is two, and two loops are one.
 fn cut(
     draft: &mut Draft,
     f: FaceId,
     loops: &mut Vec<LoopRecord>,
     [a, b]: [VertexId; 2],
-) -> Result<Option<EdgeId>, BooleanError> {
+) -> Result<EdgeId, BooleanError> {
     let find = |loops: &[LoopRecord], v: VertexId| {
         loops.iter().enumerate().find_map(|(l, lp)| {
             let at = |u: &EdgeUse| {
@@ -308,9 +363,8 @@ fn cut(
             lp.uses.iter().position(at).map(|p| (l, p))
         })
     };
-    let (Some((l, p)), Some((k, q))) = (find(loops, a), find(loops, b)) else {
-        return Ok(None);
-    };
+    let (l, p) = find(loops, a).ok_or_else(defect)?;
+    let (k, q) = find(loops, b).ok_or_else(defect)?;
     let uv = |loops: &[LoopRecord], (l, p): (usize, usize)| {
         loops.get(l)?.uses.get(p).map(|u| use_end(u, false))
     };
@@ -356,7 +410,7 @@ fn cut(
         first.uses.push(along(Sense::Reversed));
         loops.remove(k);
     }
-    Ok(Some(e))
+    Ok(e)
 }
 
 /// `loops` on the face `f` shared out to the regions they bound, each its outer loop and its
@@ -391,13 +445,15 @@ fn regions(
     for h in holes {
         let mut home = None;
         for (i, o) in alone.iter().enumerate() {
-            let uses = o.loops.iter().map(|l| l.uses.len()).sum::<usize>();
-            stop.check()?;
-            budget.charge(u64::try_from(uses).unwrap_or(u64::MAX))?;
-            let side = (on_loop(&h).into_iter()).find_map(|p| match o.contains_uv(p) {
-                Some(s @ (UvSide::Inside | UvSide::Outside)) => Some(s),
-                _ => None,
-            });
+            let uses = o.loops.iter().map(|l| l.uses.len()).sum();
+            let mut side = None;
+            for p in on_loop(&h) {
+                pay(uses, budget, stop)?;
+                side = o.contains_uv(p).filter(|s| *s != UvSide::Near);
+                if side.is_some() {
+                    break;
+                }
+            }
             match side {
                 Some(UvSide::Inside) => home = Some(i),
                 Some(_) => {}

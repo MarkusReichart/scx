@@ -104,7 +104,7 @@ fn a_short_grant_is_no_answer() {
 }
 
 #[test]
-fn ten_times_the_bosses_take_ten_times_the_work() {
+fn more_bosses_take_as_much_more_work() {
     let work = |n: u32| parted(&row(n), u64::MAX, &Stop::new()).1;
     let (few, many) = (work(2), work(20));
     assert!(many >= 7 * few, "{few} and {many}");

@@ -2360,12 +2360,18 @@ fn selected(
         .filter(|e| e.fins().count() == 2)
         .map(|e| (e.id(), e.ends()))
         .collect();
+    // Asked to merge across an operand's own edges too, those at a gap's end stay.
+    let gap_ends = if across == MergeFaces::AcrossOperandEdges {
+        closed_gap::ends(&m.draft, ops.a.resolution().zone(), budget, stop)?
+    } else {
+        BTreeSet::new()
+    };
     let (absorbed, joined) = merge(
         ops,
         &mut m,
         &mut kept,
         &ff.crossings,
-        &crevice_ends,
+        [&crevice_ends, &gap_ends],
         across,
         promotes,
         doc,
@@ -2409,7 +2415,7 @@ fn selected(
     // Before the shells, whose nesting reads a finished copy of the draft: a face's loops
     // passing one vertex are one loop there already.
     one_loop(&mut m, &mut kept, ops.a.resolution().zone(), budget, stop)?;
-    // #3608: a flat face over both sides of a gap that a union closed is one on each side.
+    // #3608: a face over both sides of a gap that a union closed is one on each side.
     if !cellular {
         let zone = ops.a.resolution().zone();
         for (f, made) in closed_gap::part(&mut m.draft, zone, budget, stop)? {
@@ -2999,14 +3005,14 @@ struct Joined {
 /// pin's slit pass (WR-304) takes it.
 ///
 /// `ends` are the edges at the ends of the crevices the union closed: two operands' faces are
-/// not joined across one.
+/// not joined across one. `own_ends` are those of gaps closed before, for two faces of one operand.
 #[allow(clippy::too_many_arguments)]
 fn merge(
     ops: Operands<'_>,
     m: &mut Imprint,
     kept: &mut BTreeMap<FaceId, Kept>,
     crossings: &OwnCrossings,
-    ends: &BTreeSet<EdgeId>,
+    [ends, own_ends]: [&BTreeSet<EdgeId>; 2],
     across: MergeFaces,
     promotes: bool,
     doc: Document,
@@ -3073,7 +3079,8 @@ fn merge(
         }
         // Across the end of a crevice the union closed the two sides meet by the touch's point
         // alone: their faces in one plane stay two (#3608, [`crate::mouth::crevice_ends`]).
-        if k0.side != k1.side && ends.contains(&e) {
+        let of_gap = if k0.side == k1.side { own_ends } else { ends };
+        if of_gap.contains(&e) {
             continue;
         }
         // Two faces of one operand stay apart across its own edge unless asked (`PF1686`).
