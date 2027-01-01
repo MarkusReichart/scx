@@ -857,7 +857,8 @@ impl Run {
     }
 
     /// The rail joints the trace crossed, in increasing spine parameter: the blend's net is
-    /// built across them ([`Blend::to_nurbs_across`]).
+    /// built across them ([`Blend::to_nurbs_across`]). A sampled trace ([`Run::sampled`]) has one
+    /// only where a support turns across a line, over all its links.
     #[must_use]
     pub fn joints(&self) -> &[NetJoint] {
         &self.joints
@@ -1262,7 +1263,9 @@ impl Run {
 
     /// The spine parameters, inside the run, where its net takes the exact station (row
     /// PF2811): at a turn of two rounds on a support they share, where the two rails cross
-    /// on it ([`rails_cross`]). The mitre of the two rounds ends there, on both nets.
+    /// on it ([`rails_cross`]). The mitre of the two rounds ends there, on both nets. On a group's run
+    /// also where its first link crossed a knot line at which the support doesn't turn
+    /// ([`joined_run`]).
     #[must_use]
     pub(crate) fn stations(&self) -> &[f64] {
         &self.stations
@@ -4210,19 +4213,14 @@ fn started<'r, R: Reach, S: Fn(Option<f64>) -> Option<&'r Run>>(
             }
             Err(outside)
         }
-        // row PF8638: a closed edge alone, its middle's foot off over a smooth edge, starts at
-        // the first of its quarters on its faces, traced once, or stays off as from its middle
+        // row PF8638, issue 3605: a closed edge alone, its middle's foot off past the end of a
+        // face, starts at the first of the stations [`past_the_end`] names on its faces, traced once,
+        // or stays off as from its middle: that is half round from its seam, which says nothing of
+        // the blend
         Err(outside @ TraceError::StartsOutside { face, .. }) if n == 1 && ring(ask.joins) => {
-            if off_over_smooth(ask, face, budget)?
-                && let Some(s) = started_on_its_own::<R, _>(
-                    ask,
-                    &outside,
-                    tv,
-                    was,
-                    &lone_starts(tv),
-                    &same,
-                    budget,
-                )?
+            if let Some(at) = past_the_end(ask, face, tv, budget)?
+                && let Some(s) =
+                    started_on_its_own::<R, _>(ask, &outside, tv, was, &at, &same, budget)?
             {
                 return Ok(Begun::Started(s));
             }
@@ -5364,35 +5362,153 @@ fn ring(joins: [Option<VertexId>; 2]) -> bool {
     matches!(joins, [Some(a), Some(b)] if a == b)
 }
 
-/// Row `PF8638`: whether the foot on `face` of the first station at the middle of `ask`'s edge,
-/// told outside the face ([`TraceError::StartsOutside`]), is off it past a smooth edge, the
-/// face's edge nearest the foot. The ball rolls over that edge part way round a closed edge (a
-/// bore's rim whose blend reaches over an earlier round of the block's edge on one side), so the
-/// run starts at the first of its quarters ([`lone_starts`]) whose feet are on their faces, by
-/// that quarter's one trace ([`started_on_its_own`]), and its rails' crossings of that edge are rolled over, wherever the closed edge's own vertex lies (the pin traces the
-/// whole ring and splits it at those crossings, `Recovery::segments`).
+/// The foot on `face` of the first station at the middle of `ask`'s edge, told outside the face
+/// ([`TraceError::StartsOutside`]), and the edge of the face nearest it; `None` where that is `ask`'s
+/// own edge.
 ///
 /// # Errors
 ///
 /// [`TraceError::Exhausted`] and [`TraceError::Stopped`], and an edge of the face not read.
+fn middle_past(
+    ask: &LinkAsk<'_, '_>,
+    face: FaceId,
+    budget: &mut Budget,
+) -> Result<Option<(Point3, EdgeId)>, TraceError> {
+    let Some(foot) = middle_foot(ask, face, budget)? else {
+        return Ok(None);
+    };
+    let near = edge_within(ask.body, face, foot, f64::INFINITY, budget, ask.stop)?;
+    Ok(near.filter(|x| !ask.e.covers(*x)).map(|x| (foot, x)))
+}
+
+/// Whether the foot of `ask`'s middle off `face` is past a smooth edge ([`middle_past`]).
+///
+/// # Errors
+///
+/// As [`middle_past`]'s.
 fn off_over_smooth(
     ask: &LinkAsk<'_, '_>,
     face: FaceId,
     budget: &mut Budget,
 ) -> Result<bool, TraceError> {
-    let Some(foot) = middle_foot(ask, face, budget)? else {
-        return Ok(false);
-    };
-    match edge_within(ask.body, face, foot, f64::INFINITY, budget, ask.stop)? {
-        Some(x) if !ask.e.covers(x) => {
-            match crate::chain::smooth_seam(ask.body, x, budget, ask.stop) {
-                // a sheet's own boundary: nothing to roll over
-                Err(TraceError::NotTwoFaces { .. }) => Ok(false),
-                r => r,
-            }
-        }
-        _ => Ok(false),
+    match middle_past(ask, face, budget)? {
+        Some((_, x)) => rolled_over(ask, x, budget),
+        None => Ok(false),
     }
+}
+
+/// Whether `x` is smooth, so that a rail that leaves a face over it is rolled over.
+///
+/// # Errors
+///
+/// As [`crate::chain::smooth_seam`]'s, but for a sheet's own boundary.
+fn rolled_over(ask: &LinkAsk<'_, '_>, x: EdgeId, budget: &mut Budget) -> Result<bool, TraceError> {
+    match crate::chain::smooth_seam(ask.body, x, budget, ask.stop) {
+        // a sheet's own boundary: nothing to roll over
+        Err(TraceError::NotTwoFaces { .. }) => Ok(false),
+        r => r,
+    }
+}
+
+/// Whether `e` is a whole circle between a plane and a cylinder, each written so and not as a spline.
+fn flat_rim(body: &Brep, e: EdgeId) -> bool {
+    let Some(e) = body.edge(e) else { return false };
+    let [a, b] = e.ends();
+    let circle = matches!(
+        e.shape(),
+        scx_brep::EdgeShape::Curve {
+            curve: Curve::Circle(_),
+            ..
+        }
+    );
+    let mut sides = e.uses().map(|u| u.face().surface());
+    a == b
+        && circle
+        && matches!(
+            (sides.next(), sides.next(), sides.next()),
+            (Some(Surface::Plane(_)), Some(Surface::Cylinder(_)), None)
+                | (Some(Surface::Cylinder(_)), Some(Surface::Plane(_)), None)
+        )
+}
+
+/// Whether every one of `edges` is a [`flat_rim`] and none is `not`, in one walk, each paid for before it
+/// is read.
+///
+/// # Errors
+///
+/// The one `pay` gives.
+fn flat_rims_but(
+    body: &Brep,
+    edges: impl Iterator<Item = EdgeId>,
+    not: Option<EdgeId>,
+    mut pay: impl FnMut() -> Result<(), TraceError>,
+) -> Result<bool, TraceError> {
+    for e in edges {
+        pay()?;
+        if Some(e) == not || !flat_rim(body, e) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The stations between `tv` a closed edge alone is tried from where the foot of `ask`'s middle off
+/// `face` is past an edge the face ends at ([`middle_past`]): past a smooth one its quarters
+/// ([`lone_starts`], row `PF8638`), past a sharp convex one all of [`ring_starts`] (issue 3605).
+/// `None` for a round past one that is blended too: that the two cross, and so go together, is read
+/// from the plan by the one of them that is off (#649, [`crate::crease::rims_meet`]); two chamfers
+/// that cross are let through before the plan ([`crate::crease::chamfer_rims_meet`]), wherever they
+/// start. Nor past a concave one, the foot of what stands on the face: the blend runs on under that
+/// (row `PF9334`). Nor where an edge asked is another than a whole circle between a flat and a cylinder
+/// ([`flat_rim`]): told off its face the blend goes first by itself beside others, and is built so where
+/// the trim that takes them together refuses one of them, as it does splines, at every seam. Nor for a
+/// concave edge, a boss's foot whose blend is wider than the face it stands on: told off that, it goes
+/// first beside other blends (`overflow_first` in [`crate::insert`]). Where its foot is on the edge to
+/// the tolerance the blend only touches that, off the face by a rounding.
+///
+/// # Errors
+///
+/// As [`middle_past`]'s.
+fn past_the_end(
+    ask: &LinkAsk<'_, '_>,
+    face: FaceId,
+    tv: [f64; 2],
+    budget: &mut Budget,
+) -> Result<Option<Vec<f64>>, TraceError> {
+    use crate::error::PlanError;
+    let Some((foot, x)) = middle_past(ask, face, budget)? else {
+        return Ok(None);
+    };
+    // the ball rolls over that edge part way round a closed edge (a bore's rim whose blend reaches
+    // over an earlier round of the block's edge on one side). Where both quarters are off as well it
+    // stays off, and is built so (a junction's round past the rounded rim of its groove, on the four
+    // sides of a cube: `tests/groove_ball_junction.rs`)
+    if rolled_over(ask, x, budget)? {
+        return Ok(Some(lone_starts(tv)));
+    }
+    let round = matches!((&ask.size, ask.section), (Size::Radius(_), Section::Circle));
+    let asked = [ask.e.at_end(0)].into_iter();
+    let asked = asked.chain(ask.rims.asked_edges().iter().copied());
+    let pay = || {
+        ask.stop.check()?;
+        Ok(budget.charge(1)?)
+    };
+    if !flat_rims_but(ask.body, asked, round.then_some(x), pay)? {
+        return Ok(None);
+    }
+    let convex = |e: EdgeId, budget: &mut Budget| {
+        match crate::plan::convex(ask.body, e, ask.size.scale().mm(), budget, ask.stop) {
+            Ok(yes) => Ok(yes),
+            Err(PlanError::Exhausted(e)) => Err(TraceError::Exhausted(e)),
+            Err(PlanError::Stopped) => Err(TraceError::Stopped),
+            // (a bend not read is none the face is known to end at)
+            Err(_) => Ok(false),
+        }
+    };
+    let ends_there = convex(x, budget)?
+        && (convex(ask.e.at_end(0), budget)?
+            || foot_on_boundary(ask.body, face, foot, ask.tol, budget, ask.stop)?);
+    Ok(ends_there.then(|| ring_starts(tv)))
 }
 
 /// Row `PF12016`: whether a chamfer held from a lone edge is off a face over a smooth edge at the
@@ -5452,6 +5568,26 @@ fn lone(n: usize, joins: [Option<VertexId>; 2]) -> bool {
 fn lone_starts([ta, tb]: [f64; 2]) -> Vec<f64> {
     let q = 0.25 * (tb - ta);
     vec![ta + q, tb - q]
+}
+
+/// The stations a closed edge alone is tried from where its middle's foot is off a face past a sharp
+/// edge (issue 3605): its quarters ([`lone_starts`]), the eighths and the sixteenths between them,
+/// and one on either side of its own vertex, so that no sixteenth of the turn is without one. The
+/// run starts at the first whose feet are on their faces, by that station's one trace
+/// ([`started_on_its_own`]), and its rails leave over that edge, wherever the closed edge's own
+/// vertex lies (the pin traces the whole ring and splits it at those crossings,
+/// `Recovery::segments`). The quarters alone miss a blend that is on its face for short stretches (a
+/// bore in a bar little wider than it, its seam between the bar's length and its width).
+fn ring_starts([ta, tb]: [f64; 2]) -> Vec<f64> {
+    let at = |i: u32, n: u32| ta + (tb - ta) * (f64::from(i) / f64::from(n));
+    let between = [8, 16]
+        .into_iter()
+        .flat_map(|n| (1..n).step_by(2).map(move |i| (i, n)))
+        .chain([(1, 32), (31, 32)]);
+    lone_starts([ta, tb])
+        .into_iter()
+        .chain(between.map(|(i, n)| at(i, n)))
+        .collect()
 }
 
 /// The first stations a link's run is tried from where its middle's feet are off its faces
@@ -7856,7 +7992,8 @@ fn run<R: Reach>(
     // WR-609: the trace reaches twice the feet's distance plus the radius past an open end
     let reach = 2.0 * d_hi + r_hi;
     // the pin's along-edge reach at an oblique end (row PF1992, [`room::along_reach`])
-    let along = room::along_reach(body, e, reading.faces, [d_hi, r_hi], tol);
+    let oblique = room::oblique_ends(body, e, reading.faces, d_hi, tol, (budget, stop))?;
+    let along = room::along_reach(oblique, r_hi);
 
     // a side that rolls over (row `PF80`, [`crate::tangent_roll`]): its support is the face
     // beyond the smooth far edge of the face it rolls off, whose surface the seed is read on;
@@ -8733,7 +8870,15 @@ fn run<R: Reach>(
     // row PF1992: feet held at their distances meet a side edge that leaves the end at a
     // shallow angle later than the reach ([`room::side_reach`])
     let held_feet = size.from_edge();
-    let to_side = vertices.map(|v| if held_feet { to_side(v) } else { 0.0 });
+    // row PF13303: so does a rail beside any straight side that leaves the end obliquely on past it:
+    // it meets the side at the setback times the cotangent of their angle, which is past the trace's
+    // own three sizes under 18.4 degrees, and only there is it traced farther. Stopped short of it,
+    // the rail was said to run out, and the blend was ended on the other face there
+    // ([`room::oblique_reach`], the pin's `oblique_end_reach`)
+    // perf: a longer trace at such an end
+    let oblique = oblique.map(|at| room::oblique_reach(at, [reach, r_hi], tol));
+    let held = vertices.map(|v| if held_feet { to_side(v) } else { 0.0 });
+    let to_side = [held[0].max(oblique[0]), held[1].max(oblique[1])];
     // that and the run on past a net's open end are extra search, farther than the trace's own
     // reach. The extra is capped at the turn an open arc leaves between its ends, half of it where
     // both ends are open: a turn on, the spine is itself again, and a rail that has not met its
@@ -14358,6 +14503,13 @@ fn grow(aim: f64, Last { took, asked, bound }: Last) -> f64 {
     }
 }
 
+/// Whether half the step from `from` to `to` ends strictly between the two as the numbers are
+/// rounded: between neighbours it is one of them again, the refused end as well as the start.
+fn halves(from: f64, to: f64) -> bool {
+    let half = from + 0.5 * (to - from);
+    from.min(to) < half && half < from.max(to)
+}
+
 /// Whether a span whose feet moved by `moved`, less than the tolerance `tol`, strays farther than that
 /// from its rail, by a `bound` that keeps the next step from doubling (row `PF9744`): at least a
 /// sixteenth of the aim ([`grow`]'s fourth root at its cap of 2). A shorter span's remainder falls with the
@@ -15955,6 +16107,32 @@ impl<'a> Tracer<'a> {
         a <= t && t <= b
     }
 
+    /// `on`, a march along `dir`, or `ran_out`, the leg that stood where its first step past the
+    /// edge's end was refused, where the shorter steps tried from there came to no end of the
+    /// edge: what they found is no band to its vertex, and its spans may crowd toward a place
+    /// with no section. A spent budget or a stop says nothing of that and stays.
+    fn or_ran_out(
+        &self,
+        on: Result<Leg, TraceError>,
+        ran_out: Option<Leg>,
+        dir: f64,
+    ) -> Result<Leg, TraceError> {
+        let Some(kept) = ran_out else {
+            return on;
+        };
+        match on {
+            Err(e @ (TraceError::Exhausted(_) | TraceError::Stopped)) => Err(e),
+            Ok(leg) if !(leg.out && self.short_of_end(leg.reached, dir)) => Ok(leg),
+            Ok(_) | Err(_) => Ok(kept),
+        }
+    }
+
+    /// Whether `t` is on the edge with some of it still ahead along `dir`.
+    fn short_of_end(&self, t: f64, dir: f64) -> bool {
+        let [a, b] = self.edge_t;
+        self.inside_edge(t) && if dir > 0.0 { t < b } else { a < t }
+    }
+
     /// Where the march toward a vanishing end ([`TraceEnd::Vanishes`]) stops short of it with
     /// `err`, the leg closed: a piece from `cur` to the vertex's feet, certified
     /// backward ([`Blend::tangent_close`]). Where that one is not certified, one from
@@ -16821,6 +16999,9 @@ impl<'a> Tracer<'a> {
 
     /// [`Tracer::march_on`], refused at the first section whose chord is not clear
     /// ([`Tracer::chords_clear`]) where the march past it fails, stalls or closes.
+    ///
+    /// Where a step past the edge's end was refused and the shorter ones tried for it come to no
+    /// end of the edge either, the leg is the one that stood at that refusal (issue 3695).
     #[allow(clippy::too_many_arguments)]
     fn march(
         &self,
@@ -16833,9 +17014,11 @@ impl<'a> Tracer<'a> {
         stop: &Stop,
     ) -> Result<Leg, TraceError> {
         let mut crossed = None;
-        let mut short = None;
+        let mut short: Option<Short<'_>> = None;
+        let mut ran_out = None;
         let on = self.march_on(
             &mut short,
+            &mut ran_out,
             k0,
             dir,
             limit,
@@ -16845,6 +17028,11 @@ impl<'a> Tracer<'a> {
             budget,
             stop,
         );
+        // a leg kept before the shorter reach was come to is behind that one's
+        let ran_out = ran_out.filter(|k: &Leg| {
+            (short.as_ref()).is_none_or(|s| (k.reached - s.leg.reached) * dir >= 0.0)
+        });
+        let on = self.or_ran_out(on, ran_out, dir);
         let on = match (on, crossed) {
             (Err(e @ (TraceError::Exhausted(_) | TraceError::Stopped)), _) => Err(e),
             (Err(_), Some(crossed)) => Err(crossed),
@@ -16872,6 +17060,7 @@ impl<'a> Tracer<'a> {
     fn march_on(
         &self,
         short: &mut Option<Short<'a>>,
+        ran_out: &mut Option<Leg>,
         k0: &RailKnot,
         dir: f64,
         limit: f64,
@@ -16922,6 +17111,9 @@ impl<'a> Tracer<'a> {
         let mut strayed = false;
         // the step's cap while a knot line refuses it, and how often it has been halved
         let mut shorter: Option<(f64, u32)> = None;
+        // the knot a step was refused from and the parameter it was refused at, which no later
+        // try from that knot asks again
+        let mut refused_at: Option<[f64; 2]> = None;
         // where a try of this step ended, the step to be taken again (row PF6129)
         let mut seen: Option<[f64; 4]> = None;
         // row PF22-e: toward a vanishing end, how far off it the closing piece was last tried
@@ -17244,7 +17436,11 @@ impl<'a> Tracer<'a> {
                 }
                 _ => t1,
             };
-            let next = if (t1 - cur.t()) * dir > 0.0 {
+            // a shorter try that a break, a bound or a rounding put back at the refused one, or
+            // past it, is refused as that one was, and nothing shorter is left to try
+            let again = shorter.is_some()
+                && refused_at.is_some_and(|[from, at]| from == cur.t() && (at - t1) * dir <= 0.0);
+            let next = if (t1 - cur.t()) * dir > 0.0 && !again {
                 here.knot_from(&cur, t1, h_prev.is_none(), budget)
             } else {
                 Err(TraceError::Stalled {
@@ -17293,7 +17489,34 @@ impl<'a> Tracer<'a> {
                 }
                 // a spent budget or a stop says nothing of the trace
                 Err(err @ (TraceError::Exhausted(_) | TraceError::Stopped)) => return Err(err),
-                Err(_) if !here.inside_edge(t1) => {
+                // a step from short of the edge's end to past it, refused: that says nothing of the
+                // edge still ahead, so the step is halved until it stands, and so is every later
+                // one of the leg refused short of the end (issue 3695: a chamfer's rails on a
+                // gently bent foot ask for one step from there to the leg's limit, and the corner
+                // had no band to its tip). The leg as it stands here, where it ran out before, is
+                // kept for a march that does not come to the end ([`Tracer::march`])
+                Err(_)
+                    if (ran_out.is_some() || !here.inside_edge(t1))
+                        && here.short_of_end(cur.t(), dir)
+                        && here.vanishes(dir).is_none()
+                        && !again
+                        && here.farther_than_tol(&cur, t1 - cur.t())
+                        && halves(cur.t(), t1) =>
+                {
+                    if ran_out.is_none() {
+                        budget.charge(leg.spans.len() as u64)?;
+                        *ran_out = Some(Leg {
+                            out: true,
+                            ..leg.clone()
+                        });
+                    }
+                    shorter = Some((0.5 * (t1 - cur.t()).abs(), shorter.map_or(0, |(_, n)| n)));
+                    refused_at = Some([cur.t(), t1]);
+                    // what was read of the longer step's end
+                    seen = None;
+                    continue;
+                }
+                Err(_) if ran_out.is_some() || !here.inside_edge(t1) => {
                     // past the edge's end the trace runs out where it cannot continue
                     leg.out = !here.approach(&cur, dir, &mut leg, budget, stop)?;
                     break;
@@ -17329,8 +17552,9 @@ impl<'a> Tracer<'a> {
                     && here.vanishes(dir).is_none() =>
                 {
                     let past = t1 - cur.t();
-                    if here.farther_than_tol(&cur, past) {
+                    if !again && here.farther_than_tol(&cur, past) && halves(cur.t(), t1) {
                         shorter = Some((0.5 * past.abs(), shorter.map_or(0, |(_, n)| n)));
+                        refused_at = Some([cur.t(), t1]);
                         continue;
                     }
                     leg.stall = Some([cur.t(), past]);
@@ -17436,8 +17660,10 @@ impl<'a> Tracer<'a> {
             let toward = usize::from(dir > 0.0);
             let settled = (here.settles || here.runs_out.get(toward) == Some(&true))
                 && leg.exits.iter().any(Option::is_some);
-            if (!here.inside_edge(knot.t()) || settled)
-                && off_face
+            // so does a leg whose step was cut back short of the edge's end (issue 3695): it goes on
+            // for the band to the vertex alone, and one that creeps does not come to it
+            let cut_back = ran_out.is_some() && here.short_of_end(knot.t(), dir);
+            if (cut_back || (!here.inside_edge(knot.t()) || settled) && off_face)
                 && !left_a_line
                 && cur
                     .near()
@@ -20340,6 +20566,65 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// The one walk over the asked edges ([`flat_rims_but`]): each is paid for before it is read, whether
+    /// the edge looked for is the last, is not among them, or the budget or a stop ends the walk inside it.
+    #[test]
+    fn the_walk_over_the_asked_rims_pays_for_each_it_reads() {
+        let doc = scx_brep::Document::default();
+        let one = Length::from_mm(1.0);
+        let post = scx_testkit::bodies::made::cylinder(&Frame::WORLD, one, one, &doc);
+        let body = post.unwrap().body;
+        let (rims, rest): (Vec<_>, Vec<_>) = body
+            .edges()
+            .map(scx_brep::Edge::id)
+            .partition(|e| flat_rim(&body, *e));
+        let (&[a, b], &[side]) = (rims.as_slice(), rest.as_slice()) else {
+            panic!("{rims:?} {rest:?}");
+        };
+        for n in [1_usize, 2, 9, 33] {
+            // `n` reads of one rim, and then the other
+            let edges = || core::iter::repeat_n(a, n).chain([b]);
+            let all = u64::try_from(n).unwrap() + 1;
+            let read = |not: Option<EdgeId>, grant: u64, stop_at: u64| {
+                let (mut budget, stop) = (Budget::new(grant), Stop::new());
+                let mut asked = 0;
+                let got = flat_rims_but(&body, edges(), not, || {
+                    asked += 1;
+                    if asked == stop_at {
+                        stop.set();
+                    }
+                    stop.check()?;
+                    Ok(budget.charge(1)?)
+                });
+                (got, asked)
+            };
+            for (what, not, want) in [
+                ("a late hit", Some(b), false),
+                ("a miss", Some(side), true),
+                ("none looked for", None, true),
+            ] {
+                let (got, asked) = read(not, all, u64::MAX);
+                assert_eq!((got.unwrap(), asked), (want, all), "{what}, {n}");
+                let (got, asked) = read(not, all - 1, u64::MAX);
+                assert!(
+                    matches!(got, Err(TraceError::Exhausted(_))),
+                    "{what}, {n}: {got:?}"
+                );
+                assert_eq!(asked, all, "{what}, {n}");
+                for at in [1, all / 2 + 1, all] {
+                    let (got, asked) = read(not, all, at);
+                    assert!(
+                        matches!(got, Err(TraceError::Stopped)),
+                        "{what}, {n}: {got:?}"
+                    );
+                    assert_eq!(asked, at, "{what}, {n}");
+                }
+            }
+            let (got, asked) = read(Some(a), all, u64::MAX);
+            assert_eq!((got.unwrap(), asked), (false, 1), "an early hit, {n}");
+        }
+    }
 
     /// Row `PF9744`: a creeping march's span (as printed on the elbow) holds the next step down; a short
     /// legitimate one at a break has only rounding for its bound and does not, nor one whose bound is
@@ -24973,6 +25258,153 @@ mod tests {
         }
     }
 
+    /// Row PF13445: halved between neighbouring numbers, a refused step rounds back to the start or
+    /// to the very end that was refused, by the start's last bit. Under a tolerance finer than the
+    /// rails' rounding every step is refused though each moves the feet by more than it: the
+    /// leg ends after the few steps the numbers have room for.
+    #[test]
+    fn a_refused_step_is_not_tried_again_where_half_of_it_rounds_back() {
+        let body = a_cylinder();
+        let ulp = f64::EPSILON;
+        for dir in [1.0, -1.0] {
+            for last in 0..4 {
+                let mut t = straight(&body);
+                let from = 1.5 + dir * f64::from(last) * ulp;
+                let k0 = straight_knot(&t, from);
+                t.tol = 1e-17;
+                t.edge_t = [from - 2.0 * ulp, from + 2.0 * ulp];
+                // three tries at most, each under ten units
+                let mut budget = Budget::new(30);
+                let limit = from + dir * 3.0 * ulp;
+                let leg = t.march(&k0, dir, limit, None, false, &mut budget, &Stop::new());
+                let leg = leg.unwrap();
+                assert!(leg.out && leg.spans.is_empty(), "{dir} {last}");
+                assert_eq!(leg.reached, from);
+            }
+        }
+    }
+
+    /// [`straight`]'s two planes, met by sections square to a spine that slows down over
+    /// `0..2` along `dir` and turns off at 2, where its section lies along the rails and meets
+    /// neither: `x = t - t^2 / 4`, and `t^2` millionths aside.
+    fn slowing(body: &Brep, dir: f64) -> Tracer<'_> {
+        use scx_nurbs::{KnotVector, NurbsCurve};
+        let mut knots = [0.0, 0.0, 0.0, 1.0, 3.0, 3.0, 3.0].map(|k| dir * k);
+        let mut points = [[0.0, 0.0], [0.0, 1.0], [1.0, 3.0], [3.0, 3.0]].map(|[a, b]| {
+            let along = 0.5 * (a + b) - 0.25 * a * b;
+            [dir * along, 0.1 + 1e-6 * a * b, 0.1]
+        });
+        if dir < 0.0 {
+            knots.reverse();
+            points.reverse();
+        }
+        let knots = KnotVector::new(2, knots.to_vec()).unwrap();
+        let spine = NurbsCurve::new(knots, points.to_vec(), None).unwrap();
+        let t = straight(body);
+        let blend = Blend::new(
+            t.blend.supports().clone(),
+            Curve::Nurbs(Arc::new(spine)),
+            DefSize::Constant(Length::from_mm(0.1)),
+            Section::Circle,
+        )
+        .unwrap();
+        Tracer {
+            blend,
+            sampled: Some(Owed::SampledTrace),
+            ..t
+        }
+    }
+
+    /// Row PF13445: a step past the edge's end is refused, and so are the shorter ones from every
+    /// place they lead to, up to where the sections end short of the edge's own: the leg is the
+    /// one that stood at the first refusal, its spans and its end. Where the edge ends
+    /// before the sections do the shorter steps come to it. A grant too small for either is spent,
+    /// whichever step it runs out in.
+    #[test]
+    fn a_leg_whose_shorter_steps_come_to_no_end_is_the_one_before_them() {
+        let body = a_cylinder();
+        for dir in [1.0, -1.0] {
+            let march = |end: f64, limit: f64, grant: u64| {
+                let mut t = slowing(&body, dir);
+                t.edge_t = [f64::min(0.0, dir * end), f64::max(0.0, dir * end)];
+                let from = 0.45;
+                let x = dir * (from - 0.25 * from * from);
+                let seed = [Point2::new(x, 0.1), Point2::new(x, -0.1)];
+                let st = t.blend.station_from(dir * from, seed).unwrap();
+                let k0 = t.rail_knot(&st, Approach::Below).unwrap();
+                let (mut budget, stop) = (Budget::new(grant), Stop::new());
+                let leg = t.march(&k0, dir, dir * limit, None, false, &mut budget, &stop);
+                let leg = leg.map(|l| {
+                    let spans = l.spans.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>();
+                    (l.reached * dir, l.out, spans)
+                });
+                (leg, budget.used())
+            };
+            // up to the spine's knot, where the first step past the edge's end is asked from
+            let (before, short) = march(1.9999, 1.0, u64::MAX);
+            let (reached, _, before) = before.unwrap();
+            assert_eq!((reached, before.len()), (1.0, 2));
+            let (kept, work) = march(1.9999, 2.0, u64::MAX);
+            assert_eq!(kept, Ok((1.0, true, before.clone())));
+            let (whole, _) = march(1.5, 2.0, u64::MAX);
+            let (reached, out, spans) = whole.unwrap();
+            assert!(reached >= 1.5 && out && spans.len() > 2, "{reached}");
+            assert!(spans.starts_with(&before));
+            // the shorter steps' own share of the work among them
+            assert!(work > short + 30, "{work} {short}");
+            for grant in 1..work {
+                let spent = TraceError::Exhausted(Exhausted { limit: grant });
+                assert_eq!(march(1.9999, 2.0, grant).0, Err(spent), "{grant} of {work}");
+            }
+            assert_eq!(march(1.9999, 2.0, work).0, kept);
+        }
+    }
+
+    /// Issue 3695: after a step past the edge's end was refused, a march by shorter steps counts
+    /// where it came to the end, and where both rails left their faces before it. Else the leg
+    /// that stood at that refusal does, but for a spent budget and a stop.
+    #[test]
+    fn a_leg_cut_back_counts_where_it_comes_to_the_edges_end() {
+        let body = a_cylinder();
+        let mut t = straight(&body);
+        t.edge_t = [0.2, 0.7];
+        let edge = t.edge.named();
+        let leg = |reached: f64, out: bool| {
+            let k0 = straight_knot(&t, 0.45);
+            let dir = if reached > 0.45 { 1.0 } else { -1.0 };
+            let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+            let got = t.march(&k0, dir, reached, None, false, &mut budget, &stop);
+            Leg {
+                reached,
+                out,
+                ..got.unwrap()
+            }
+        };
+        for (dir, kept, short, end, past) in
+            [(1.0, 0.5, 0.65, 0.7, 0.8), (-1.0, 0.4, 0.25, 0.2, 0.1)]
+        {
+            let read = |on: Result<Leg, TraceError>| {
+                t.or_ran_out(on, Some(leg(kept, true)), dir)
+                    .map(|l| l.reached)
+            };
+            assert_eq!(read(Ok(leg(short, true))), Ok(kept));
+            assert_eq!(read(Ok(leg(short, false))), Ok(short));
+            assert_eq!(read(Ok(leg(end, true))), Ok(end));
+            assert_eq!(read(Ok(leg(past, true))), Ok(past));
+            let stalled = TraceError::Stalled {
+                edge,
+                t: short,
+                step: 0.0,
+            };
+            assert_eq!(read(Err(stalled)), Ok(kept));
+            assert_eq!(read(Err(TraceError::Stopped)), Err(TraceError::Stopped));
+            let spent = TraceError::Exhausted(Exhausted { limit: 1 });
+            assert_eq!(read(Err(spent)), Err(spent));
+            let on = t.or_ran_out(Err(stalled), None, dir);
+            assert_eq!(on.map(|l| l.reached), Err(stalled));
+        }
+    }
+
     /// A ball of 1 on the plane z = 0, outside the cylinder of 1 about (4, 0), its planes
     /// through the z axis: its centre goes round (4, 0) at 2, so the planes turn tangent to
     /// its path at 30 degrees either side of x (a limit point of the sections). The wall is
@@ -26659,5 +27091,39 @@ mod tests {
         );
         assert!(matches!(failed, Some(Err(TraceError::Smooth { .. }))));
         assert_eq!(traced, [0.25]);
+    }
+
+    /// Issue 3605: past its quarters a closed edge alone is tried at the eighths, the sixteenths
+    /// between them and beside its own vertex, each station once and never its middle, so a blend
+    /// on its faces for a sixteenth of the turn is met wherever the seam lies.
+    #[test]
+    fn a_closed_edge_is_tried_at_its_sixteenths_after_its_quarters() {
+        let at = ring_starts([0.0, 16.0]);
+        assert_eq!(
+            at,
+            [
+                4.0, 12.0, 2.0, 6.0, 10.0, 14.0, 1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 0.5,
+                15.5
+            ]
+        );
+        // (its middle, off its faces, is asked first)
+        let mut round = [&at[..], &[8.0]].concat();
+        round.sort_by(f64::total_cmp);
+        let next = round.iter().skip(1).chain([&16.5]);
+        assert!(round.iter().zip(next).all(|(a, b)| b - a <= 1.0));
+        let on = |t: f64| (6.5..7.5).contains(&t);
+        let start = own_face_start(
+            &at,
+            &mut (),
+            |t, ()| {
+                Ok(if on(t) {
+                    OwnProbe::Touches
+                } else {
+                    OwnProbe::Off
+                })
+            },
+            |t, ()| Ok(t),
+        );
+        assert!(matches!(start, Some(Ok((t, _, false))) if t == 7.0));
     }
 }
