@@ -542,7 +542,10 @@ fn a_parted_face_hands_on_what_each_part_holds() {
             }
         })
         .unwrap();
-        assert!(d.derive_parts(from, &[g], |_, _| true).is_err(), "g is gone");
+        assert!(
+            d.derive_parts(from, &[g], |_, _| true).is_err(),
+            "g is gone"
+        );
         assert!(d.derive_parts(from, &[h], |_, _| true).is_err(), "h is old");
         let (_, c) = done(d);
         let faces = &c.faces;
@@ -559,7 +562,11 @@ fn a_parted_face_hands_on_what_each_part_holds() {
         let tools = |n: usize| -> Vec<FaceId> {
             (faces.from_operand(Operand::from_raw(1), s.faces[n])).collect()
         };
-        assert_eq!([tools(0), tools(1), tools(2)], [vec![a, b], vec![b], vec![from]], "{new}");
+        assert_eq!(
+            [tools(0), tools(1), tools(2)],
+            [vec![a, b], vec![b], vec![from]],
+            "{new}"
+        );
     }
 }
 

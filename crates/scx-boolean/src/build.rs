@@ -5790,9 +5790,8 @@ fn parted(
 ) -> Result<(), BooleanError> {
     let (&f, made) = p.faces.split_first().ok_or_else(defect)?;
     let k = *kept.get(&f).ok_or_else(defect)?;
-    let lies_in = |held: &[bool], g: FaceId| {
-        (p.faces.iter().zip(held)).any(|(&x, &on)| x == g && on)
-    };
+    let lies_in =
+        |held: &[bool], g: FaceId| (p.faces.iter().zip(held)).any(|(&x, &on)| x == g && on);
     for &g in made {
         // as the face is where some of that lies in it, else as the first share that does
         let of = (shares.iter().zip(&p.held))

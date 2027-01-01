@@ -130,11 +130,7 @@ fn top_at(b: &Brep, [x, y]: [f64; 2]) -> FaceId {
         let at = p.frame().to_local(Point3::new(x, y, 5.0));
         at.z.abs() < 1e-9 && f.contains_uv(Point2::new(at.x, at.y)) == Some(UvSide::Inside)
     };
-    let found: Vec<FaceId> = b
-        .faces()
-        .filter(holds)
-        .map(|f| f.id())
-        .collect();
+    let found: Vec<FaceId> = b.faces().filter(holds).map(|f| f.id()).collect();
     assert_eq!(found.len(), 1, "({x}, {y})");
     found[0]
 }
@@ -143,7 +139,9 @@ fn top_at(b: &Brep, [x, y]: [f64; 2]) -> FaceId {
 fn went(done: &scx_brep::op::Done<crate::NoItems>, second: bool, f: FaceId) -> Vec<FaceId> {
     let faces = &done.changes.faces;
     let mut to = if second {
-        faces.from_operand(scx_brep::Operand::from_raw(1), f).collect()
+        faces
+            .from_operand(scx_brep::Operand::from_raw(1), f)
+            .collect()
     } else {
         faces.kept(f)
     };
@@ -175,7 +173,11 @@ fn the_top_of_a_bar_is_followed_to_the_top_it_lies_in() {
     // on each bar, past its boss
     let on = [[-4.0, 0.0], [10.0, 0.0]];
     let old = top_at(&bosses, [0.0, 0.0]);
-    for (bars, there) in [(&left, vec![on[0]]), (&right, vec![on[1]]), (&two, on.to_vec())] {
+    for (bars, there) in [
+        (&left, vec![on[0]]),
+        (&right, vec![on[1]]),
+        (&two, on.to_vec()),
+    ] {
         for bars_first in [false, true] {
             let what = format!("{there:?}, the bars first: {bars_first}");
             let done = if bars_first {
@@ -194,7 +196,11 @@ fn the_top_of_a_bar_is_followed_to_the_top_it_lies_in() {
                     "{what}, the bar's top at {p:?}"
                 );
             }
-            assert_eq!(went(&done, bars_first, old), tops, "{what}, the bosses' top");
+            assert_eq!(
+                went(&done, bars_first, old),
+                tops,
+                "{what}, the bosses' top"
+            );
         }
     }
     // a post beside the second boss, its top joined to the boss's by a bar
@@ -210,10 +216,22 @@ fn the_top_of_a_bar_is_followed_to_the_top_it_lies_in() {
         let [near, far] = [[0.0, 0.0], [11.9, 0.9]].map(|p| top_at(&done.body, p));
         let mut both = [near, far];
         both.sort_unstable();
-        assert_eq!(went(&done, link_first, post), [far], "{link_first}, the post's top");
-        assert_eq!(went(&done, link_first, old), both, "{link_first}, the bosses' top");
+        assert_eq!(
+            went(&done, link_first, post),
+            [far],
+            "{link_first}, the post's top"
+        );
+        assert_eq!(
+            went(&done, link_first, old),
+            both,
+            "{link_first}, the bosses' top"
+        );
         let of = top_at(&link, [10.0, 0.0]);
-        assert_eq!(went(&done, !link_first, of), [far], "{link_first}, the bar's top");
+        assert_eq!(
+            went(&done, !link_first, of),
+            [far],
+            "{link_first}, the bar's top"
+        );
     }
 }
 
@@ -260,7 +278,10 @@ fn the_holes_are_placed_on_the_budget() {
         };
         let (out, all) = under(u64::MAX, &Stop::new());
         assert_eq!(out.unwrap(), 2);
-        assert!(all > read, "{n} holes: {all}, and reading them alone {read}");
+        assert!(
+            all > read,
+            "{n} holes: {all}, and reading them alone {read}"
+        );
         for units in 0..all {
             let (short, _) = under(units, &Stop::new());
             assert!(
@@ -275,5 +296,8 @@ fn the_holes_are_placed_on_the_budget() {
         all
     };
     let [none, one, five] = [0, 1, 5].map(shared);
-    assert!(none < one && five - none >= 4 * (one - none), "{none}, {one}, {five}");
+    assert!(
+        none < one && five - none >= 4 * (one - none),
+        "{none}, {one}, {five}"
+    );
 }

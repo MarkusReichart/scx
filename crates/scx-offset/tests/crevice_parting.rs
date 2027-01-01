@@ -254,7 +254,10 @@ fn both_tops_of_touching_bosses_move_and_one_alone_names_the_other() {
                 .map(area)
                 .collect();
             let near = |a: &f64| (a - disc(3.0)).abs() < 2e-7;
-            assert!(areas.len() == 2 && areas.iter().all(near), "{what}, {d}: {areas:?}");
+            assert!(
+                areas.len() == 2 && areas.iter().all(near),
+                "{what}, {d}: {areas:?}"
+            );
         }
         for faces in [[one, other], [other, one]] {
             let alone = with_cx(|cx| move_faces(&b, &faces[..1], Motion::Offset(mm(d)), cx));

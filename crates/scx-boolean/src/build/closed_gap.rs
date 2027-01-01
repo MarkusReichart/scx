@@ -135,14 +135,13 @@ pub(super) fn part(
         for (i, part) in parts.into_iter().enumerate() {
             let loops = part.into_loops();
             if i == 0 {
-                draft
-                    .edit_face(f, |r| r.loops = loops)
-                    .ok_or_else(defect)?;
+                draft.edit_face(f, |r| r.loops = loops).ok_or_else(defect)?;
                 continue;
             }
-            // a cut with one face on both sides parts nothing
             pay(loops.iter().map(|l| l.uses.len()).sum(), budget, stop)?;
-            let edges: Vec<EdgeId> = (loops.iter().flat_map(|l| &l.uses)).map(|u| u.edge).collect();
+            let edges: Vec<EdgeId> = (loops.iter().flat_map(|l| &l.uses))
+                .map(|u| u.edge)
+                .collect();
             let rec = FaceRecord::new(surface.clone(), sides, loops).made_on(over);
             now.push(draft.add_face(rec).map_err(|_| defect())?);
             // a use that goes to another face is the last of its edge's: about a touch they are ordered
@@ -153,6 +152,7 @@ pub(super) fn part(
                 }
             }
         }
+        // a cut with one face on both sides parts nothing
         draft.take_out_slits(cuts, zone);
         out.push(Parted { faces: now, held });
     }

@@ -1065,9 +1065,8 @@ impl Log {
         } else {
             self.origins.get_mut(&from)
         };
-        let gone: Vec<Origin> = list.map_or_default(|list| {
-            list.extract_if(.., |o| !holds(*o, from)).collect()
-        });
+        let gone: Vec<Origin> =
+            list.map_or_default(|list| list.extract_if(.., |o| !holds(*o, from)).collect());
         for o in gone {
             if let Some(e) = o.part_of()
                 && self.heirs.contains_key(&e)
