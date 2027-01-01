@@ -123,7 +123,7 @@ fn bar(lo: [f64; 3], hi: [f64; 3]) -> Brep {
 
 /// The face of `b` at z = 5 that holds the point `(x, y)`.
 fn top_at(b: &Brep, [x, y]: [f64; 2]) -> FaceId {
-    let holds = |f: &scx_brep::Face<'_>| {
+    let holds = |f: &Face<'_>| {
         let Surface::Plane(p) = f.surface() else {
             return false;
         };
@@ -265,7 +265,7 @@ fn the_holes_are_placed_on_the_budget() {
         let mut read = 0;
         for lp in &loops {
             let alone = FaceRecord::new(rec.surface.clone(), rec.sides, vec![lp.clone()]);
-            scx_brep::PaidRegion::read(alone, &mut |n| {
+            PaidRegion::read(alone, &mut |n| {
                 read += n;
                 Ok::<_, BooleanError>(())
             })

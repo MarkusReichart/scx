@@ -2440,7 +2440,7 @@ fn selected(
             if !shares.is_empty() {
                 mixed.extend(&p.faces);
             }
-            parted(&mut m, &mut kept, &mut absorbed, shares, &p)?;
+            name_parts(&mut m, &mut kept, &mut absorbed, shares, &p)?;
         }
     }
     drop(shares);
@@ -5781,7 +5781,7 @@ fn one_loop(
 /// Names and keeps the new faces of `p`, parted off its first. Where a merge had made that one face of
 /// the `shares`, each part has the lineage of those that lie in it alone, and so has the first, and a
 /// share absorbed that lies in one part only is absorbed by that.
-fn parted(
+fn name_parts(
     m: &mut Imprint,
     kept: &mut BTreeMap<FaceId, Kept>,
     absorbed: &mut Absorbed,

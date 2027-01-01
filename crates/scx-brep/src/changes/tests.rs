@@ -558,7 +558,7 @@ fn a_parted_face_hands_on_what_each_part_holds() {
         };
         assert_eq!(went(g), [a], "{new}");
         assert_eq!(went(h), [from], "{new}");
-        assert_eq!(went(f).contains(&a), true, "{new}");
+        assert!(went(f).contains(&a), "{new}");
         let tools = |n: usize| -> Vec<FaceId> {
             (faces.from_operand(Operand::from_raw(1), s.faces[n])).collect()
         };
