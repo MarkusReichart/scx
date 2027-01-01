@@ -128,7 +128,7 @@ impl Work<'_, '_> {
 
     /// Where the corner `v` stands: at its new place, or where it was.
     fn stands(&self, v: VertexId, vertices: &BTreeMap<VertexId, Point3>) -> Option<Point3> {
-        let was = || self.body.vertex(v).map(|v| v.point());
+        let was = || self.body.vertex(v).map(scx_brep::Vertex::point);
         vertices.get(&v).copied().or_else(was)
     }
 
