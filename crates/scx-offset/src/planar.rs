@@ -2344,17 +2344,24 @@ impl Soup {
         let look = matches!(reading, Reading::Stands(_)) && !turns.is_empty();
         let trial = look.then(|| Trial::of(&polys, &on, &b, budget, stop));
         let mut stood = None;
+        // Where several go one way, a piece at an edge of two of them is read by no rule of [`shown`], and may look the
+        // right way as well (#4587). There it is taken along from the start too, but only where that is told of every
+        // edge that gave way: a step's riser anywhere in the move leaves it as it stands. A whole body goes in stages
+        // ([`stages`]).
+        let several = !every && ins.iter().filter(|i| i.d != 0.0).nth(1).is_some();
         // perf: every corner of the raw offset once for each edge that closes, where one turned.
         if let Some(mut trial) = trial.transpose()? {
-            if both_ways && !joined {
+            if (both_ways || several) && !joined {
                 let went = trial.walk(ins, budget, stop)?;
                 let ways = ins.iter().map(|i| (Src::Face(i.id), i.d)).collect();
                 let told = went.told(Some(&ways), budget, stop)?;
-                for (gave, _) in went.gave.iter().zip(told).filter(|g| g.1) {
-                    fronts.extend(&gave.faces);
+                if both_ways || told.iter().all(|told| *told) {
+                    for (gave, _) in went.gave.iter().zip(told).filter(|g| g.1) {
+                        fronts.extend(&gave.faces);
+                    }
                 }
                 read(budget, backs.len(), stop)?;
-                if let Some(at) = &went.at {
+                if let Some(at) = went.at.as_ref().filter(|_| both_ways) {
                     // One between two levels is a riser's, and that comes back turned over as they pass one another.
                     let riser = |x: &Round| {
                         let ends = x.ends[0].zip(x.ends[1]);
