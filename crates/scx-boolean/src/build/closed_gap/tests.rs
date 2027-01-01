@@ -53,8 +53,12 @@ fn row(n: u32) -> Brep {
 fn parted(body: &Brep, units: u64, stop: &Stop) -> (Result<(usize, Brep), BooleanError>, u64) {
     let mut budget = Budget::new(units);
     let mut draft = body.edit();
-    let made = part(&mut draft, Length::from_mm(1e-5), &mut budget, stop);
-    let done = made.map(|m| (m.len(), draft.finish(&Document::default()).unwrap().0));
+    let none = Shares::new();
+    let made = part(&mut draft, &none, Length::from_mm(1e-5), &mut budget, stop);
+    let done = made.map(|m| {
+        let new = m.iter().map(|p| p.faces.len() - 1).sum();
+        (new, draft.finish(&Document::default()).unwrap().0)
+    });
     (done, budget.used())
 }
 

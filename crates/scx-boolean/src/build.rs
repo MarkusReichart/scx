@@ -69,6 +69,7 @@ use scx_surface::{
     Aim, Closed, GapError, Growth, Short, Surface, SurfaceError, curve_surface_gap, extend,
 };
 
+use self::closed_gap::{Parted, Share, Shares};
 use crate::cells::{self, Labels, Membership, Partner, Rule, pick};
 use crate::classify::{Class, Classes, Joins, material_back, step};
 use crate::contact::size_of;
@@ -2367,7 +2368,7 @@ fn selected(
     } else {
         BTreeSet::new()
     };
-    let (absorbed, joined) = merge(
+    let (mut absorbed, joined, shares) = merge(
         ops,
         &mut m,
         &mut kept,
@@ -2429,12 +2430,20 @@ fn selected(
     // passing one vertex are one loop there already.
     one_loop(&mut m, &mut kept, ops.a.resolution().zone(), budget, stop)?;
     // #3608: a face over both sides of a gap that a union closed is one on each side.
+    // `mixed` are the parts of one that a merge made: each may hold more than one operand face.
+    let mut mixed: BTreeSet<FaceId> = BTreeSet::new();
     if !cellular {
         let zone = ops.a.resolution().zone();
-        for (f, made) in closed_gap::part(&mut m.draft, zone, budget, stop)? {
-            piece_of(&mut m, &mut kept, f, made)?;
+        for p in closed_gap::part(&mut m.draft, &shares, zone, budget, stop)? {
+            let of = (p.faces.first()).and_then(|f| shares.get(f));
+            let shares = of.map_or(&[][..], Vec::as_slice);
+            if !shares.is_empty() {
+                mixed.extend(&p.faces);
+            }
+            parted(&mut m, &mut kept, &mut absorbed, shares, &p)?;
         }
     }
+    drop(shares);
     // PF3434: a wafer under the resolution is closed with its lid's neighbour's plane
     // continued ([`wafer`]); a cellular build keeps its walls.
     if !cellular {
@@ -2655,6 +2664,7 @@ fn selected(
     for &(survivor, _, _) in absorbed.values() {
         kept.remove(&survivor);
     }
+    kept.retain(|f, _| !mixed.contains(f));
     let origins = kept
         .into_iter()
         .filter(|(f, _)| body.face(*f).is_some())
@@ -3017,7 +3027,7 @@ struct Joined {
 }
 
 /// Merges the kept faces that are one face, returning the faces absorbed, and each group
-/// merged where a stage-2 span was bridged ([`Joined`]).
+/// merged where a stage-2 span was bridged ([`Joined`]), and what each flat face it made is made of.
 ///
 /// With [`MergeFaces::KeepOperandEdges`] two pieces of different faces of one operand stay
 /// apart across the edge between them (`PF1686`): two faces of one operand meet only along
@@ -3042,7 +3052,7 @@ fn merge(
     doc: Document,
     budget: &mut Budget,
     stop: &Stop,
-) -> Result<(Absorbed, Vec<Joined>), BooleanError> {
+) -> Result<(Absorbed, Vec<Joined>, Shares), BooleanError> {
     let mut set = Joins::new(kept.keys().copied());
     let facing = facing_partings(ops, m, kept, crossings, budget, stop)?;
     let mut same_surface: BTreeMap<(Side, FaceId, Side, FaceId, bool), bool> = BTreeMap::new();
@@ -3233,6 +3243,7 @@ fn merge(
     }
     let mut absorbed = Absorbed::new();
     let mut joined = Vec::new();
+    let mut shares = Shares::new();
     for faces in groups.into_values().filter(|g| g.len() > 1) {
         stop.check()?;
         let survivor = survivor_of(m, kept, &faces).ok_or_else(defect)?;
@@ -3261,18 +3272,36 @@ fn merge(
         let loops = splice(
             ops, m, &faces, survivor, kept, &frame, doc, zone, budget, stop,
         )?;
+        let mut made_of = Vec::with_capacity(faces.len());
         for &f in &faces {
             if f != survivor {
-                m.draft.merge_face(f, survivor).ok_or_else(defect)?;
+                let rec = m.draft.merge_face(f, survivor).ok_or_else(defect)?;
                 let k = kept.remove(&f).ok_or_else(defect)?;
                 absorbed.insert(f, (survivor, k.side, k.of));
+                made_of.push(Share {
+                    id: f,
+                    of: (k.side, k.of),
+                    rec,
+                });
             }
         }
-        m.draft
-            .edit_face(survivor, |r| r.loops = loops)
+        let (was, sides) = (m.draft)
+            .edit_face(survivor, |r| {
+                (core::mem::replace(&mut r.loops, loops), r.sides)
+            })
             .ok_or_else(defect)?;
+        // read where the face is parted again, which a flat one alone is ([`closed_gap`])
+        if matches!(on, Surface::Plane(_)) {
+            let k = kept.get(&survivor).ok_or_else(defect)?;
+            made_of.push(Share {
+                id: survivor,
+                of: (k.side, k.of),
+                rec: FaceRecord::new(on, sides, was),
+            });
+            shares.insert(survivor, made_of);
+        }
     }
-    Ok((absorbed, joined))
+    Ok((absorbed, joined, shares))
 }
 
 /// The face of the group `faces`, in order of id, whose surface the merged face goes on: a plane
@@ -5747,6 +5776,48 @@ fn one_loop(
         vertices(m);
     }
     Ok(())
+}
+
+/// Names and keeps the new faces of `p`, parted off its first. Where a merge had made that one face of
+/// the `shares`, each part has the lineage of those that lie in it alone, and so has the first, and a
+/// share absorbed that lies in one part only is absorbed by that.
+fn parted(
+    m: &mut Imprint,
+    kept: &mut BTreeMap<FaceId, Kept>,
+    absorbed: &mut Absorbed,
+    shares: &[Share],
+    p: &Parted,
+) -> Result<(), BooleanError> {
+    let (&f, made) = p.faces.split_first().ok_or_else(defect)?;
+    let k = *kept.get(&f).ok_or_else(defect)?;
+    let lies_in = |held: &[bool], g: FaceId| {
+        (p.faces.iter().zip(held)).any(|(&x, &on)| x == g && on)
+    };
+    for &g in made {
+        // as the face is where some of that lies in it, else as the first share that does
+        let of = (shares.iter().zip(&p.held))
+            .filter(|(_, held)| lies_in(held, g))
+            .map(|(s, _)| (s.id != f, s.of))
+            .min_by_key(|&(other, _)| other);
+        let (side, of) = of.map_or((k.side, k.of), |(_, of)| of);
+        kept.insert(g, Kept { side, of, ..k });
+    }
+    for (s, held) in shares.iter().zip(&p.held) {
+        let mut on = (p.faces.iter().zip(held)).filter(|(_, on)| **on);
+        if let (Some((&g, _)), None, Some(x)) = (on.next(), on.next(), absorbed.get_mut(&s.id)) {
+            x.0 = g;
+        }
+    }
+    let holds = |o: Origin, g: FaceId| {
+        let mut named = (shares.iter().zip(&p.held))
+            .filter(|(s, _)| match s.of {
+                (Side::A, of) => o == Origin::Face(of),
+                (Side::B, of) => o == Origin::Operand(Side::B.operand(), Entity::Face(of)),
+            })
+            .peekable();
+        named.peek().is_none() || named.any(|(_, held)| lies_in(held, g))
+    };
+    m.draft.derive_parts(f, made, holds).map_err(|_| defect())
 }
 
 /// Names the new face `made`, a piece of the kept face `f`, and keeps it as `f` is.

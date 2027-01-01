@@ -10,7 +10,8 @@
 //! So each flat face whose boundary passes both lines of a gap and that lies on both sides of the way
 //! between them is cut from the one to the other. Where that parts it, each part is a face of its own
 //! with the holes in it; where a way round is left (a ring of bosses, two of which overlap), the cut
-//! goes again.
+//! goes again. A way that meets the boundary anywhere but at its two ends, as where a small hole was
+//! drilled at the touch, is not cut: the face stays one.
 //!
 //! The gap is read off the body, whichever step closed it: a straight edge between two walls that
 //! touch within the resolution, beside the line they touch along. The edge of a round along its flat
@@ -21,13 +22,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use scx_brep::{
-    Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse, FaceId, FaceRecord, LoopRecord, UseGeom, UvSide,
-    VertexId,
+    Draft, Drafting, EdgeGeom, EdgeId, EdgeShape, EdgeUse, Face, FaceId, FaceRecord, LoopRecord,
+    PaidRegion, UseGeom, UvSide, VertexId,
 };
 use scx_curve::{Curve, Curve2, CurveError, Line, Line2};
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent1d::Extent1d;
 use scx_num::frame::Sense;
+use scx_num::interval::Ivl;
 use scx_num::units::Length;
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
@@ -36,7 +38,9 @@ use scx_surface::Surface;
 use super::{defect, use_end};
 use crate::classify::step;
 use crate::error::BooleanError;
+use crate::geom::Side;
 use crate::imprint::on_loop;
+use crate::imprint_curves::uv::spans_read;
 use crate::pinch;
 
 /// How many edges are passed over for one unit: a look at an edge's curve and its two faces, and for a
@@ -50,25 +54,45 @@ type Wall = [u64; 7];
 /// Two walls that touch, and the side of the touch line a vertex is on.
 type Beside = ([Wall; 2], bool);
 
-/// Cuts the flat faces of `draft` at the gaps they run through (module docs). Gives each face made,
-/// after the one it was a part of.
+/// A kept face as it lay before the merge that made one face of several: its id, the operand face it is
+/// a piece of, and its record.
+pub(super) struct Share {
+    pub(super) id: FaceId,
+    pub(super) of: (Side, FaceId),
+    pub(super) rec: FaceRecord,
+}
+
+/// The shares of each flat face a merge made, by the face that stayed, which is one of them.
+pub(super) type Shares = BTreeMap<FaceId, Vec<Share>>;
+
+/// A face that was parted.
+pub(super) struct Parted {
+    /// The faces it is now, itself first.
+    pub(super) faces: Vec<FaceId>,
+    /// For each of its [`Shares`], in their order, whether some of it lies in each of `faces`.
+    pub(super) held: Vec<Vec<bool>>,
+}
+
+/// Cuts the flat faces of `draft` at the gaps they run through (module docs). Gives each face that was
+/// parted. One that a merge made keeps its id on a part where its own share lies.
 // perf: a look at each straight edge's two walls, in blocks, for a part of many steps passes all its
 // edges at each; and at each use of a flat face where a gap is found.
 pub(super) fn part(
     draft: &mut Draft,
+    shares: &Shares,
     zone: Length,
     budget: &mut Budget,
     stop: &Stop,
-) -> Result<Vec<(FaceId, FaceId)>, BooleanError> {
+) -> Result<Vec<Parted>, BooleanError> {
     let beside = lines(draft, zone.mm(), budget, stop)?;
-    let mut made = Vec::new();
+    let mut out = Vec::new();
     if beside.is_empty() {
-        return Ok(made);
+        return Ok(out);
     }
-    let faces: Vec<FaceId> = draft.faces().map(scx_brep::Face::id).collect();
+    let faces: Vec<FaceId> = draft.faces().map(Face::id).collect();
     for f in faces {
         step(budget, stop)?;
-        let ends = through(draft, f, &beside, budget, stop)?;
+        let ends = through(draft, f, &beside, zone.mm(), budget, stop)?;
         if ends.is_empty() {
             continue;
         }
@@ -83,8 +107,7 @@ pub(super) fn part(
             pay(loops.iter().map(|l| l.uses.len()).sum(), budget, stop)?;
             cuts.insert(cut(draft, f, &mut loops, [a, b])?);
         }
-        let parts = regions(draft, f, loops, budget, stop)?;
-        let Some((first, rest)) = parts.as_deref().and_then(<[_]>::split_first) else {
+        let Some(mut parts) = regions(draft, f, loops, budget, stop)? else {
             for e in cuts {
                 draft.remove_edge(e).ok_or_else(defect)?;
             }
@@ -94,29 +117,87 @@ pub(super) fn part(
             let rec = draft.face(f).ok_or_else(defect)?.record();
             (rec.surface.clone(), rec.sides, rec.made_box())
         };
-        draft
-            .edit_face(f, |r| r.loops.clone_from(first))
-            .ok_or_else(defect)?;
-        for loops in rest {
-            let rec = FaceRecord::new(surface.clone(), sides, loops.clone()).made_on(over);
-            made.push((f, draft.add_face(rec).map_err(|_| defect())?));
+        let shares = shares.get(&f).map_or(&[][..], Vec::as_slice);
+        let mut held = Vec::with_capacity(shares.len());
+        for share in shares {
+            held.push(lies_in(share, &surface, &parts, budget, stop)?);
+        }
+        let own = (shares.iter().zip(&held))
+            .find(|(s, _)| s.id == f)
+            .and_then(|(_, on)| on.iter().position(|&x| x));
+        if let Some(own) = own {
+            parts.swap(0, own);
+            for on in &mut held {
+                on.swap(0, own);
+            }
+        }
+        let mut now = vec![f];
+        for (i, part) in parts.into_iter().enumerate() {
+            let loops = part.into_loops();
+            if i == 0 {
+                draft
+                    .edit_face(f, |r| r.loops = loops)
+                    .ok_or_else(defect)?;
+                continue;
+            }
+            // a cut with one face on both sides parts nothing
+            pay(loops.iter().map(|l| l.uses.len()).sum(), budget, stop)?;
+            let edges: Vec<EdgeId> = (loops.iter().flat_map(|l| &l.uses)).map(|u| u.edge).collect();
+            let rec = FaceRecord::new(surface.clone(), sides, loops).made_on(over);
+            now.push(draft.add_face(rec).map_err(|_| defect())?);
             // a use that goes to another face is the last of its edge's: about a touch they are ordered
-            for e in loops.iter().flat_map(|l| &l.uses).map(|u| u.edge) {
+            for e in edges {
                 step(budget, stop)?;
                 if draft.edge(e).is_some_and(|x| x.fins().len() > 2) {
                     pinch::order_fins(draft, e, false, zone.mm())?;
                 }
             }
         }
-        // a cut with one face on both sides parts nothing
-        pay(
-            rest.iter().flatten().map(|l| l.uses.len()).sum(),
-            budget,
-            stop,
-        )?;
         draft.take_out_slits(cuts, zone);
+        out.push(Parted { faces: now, held });
     }
-    Ok(made)
+    Ok(out)
+}
+
+/// In which of `parts`, those of a face on `surface`, some of `share` lies. Its points are asked until
+/// one of them tells each part: one inside a part, or on that part's boundary and outside all others.
+/// Every part, where none tells any.
+fn lies_in(
+    share: &Share,
+    surface: &Surface,
+    parts: &[Region],
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Vec<bool>, BooleanError> {
+    let Surface::Plane(plane) = surface else {
+        return Err(defect());
+    };
+    let mut on = vec![false; parts.len()];
+    for lp in &share.rec.loops {
+        pay(lp.uses.len(), budget, stop)?;
+        for p in on_loop(lp) {
+            let at = plane.frame().to_local(share.rec.surface.point(p));
+            let mut of = None;
+            let mut told = true;
+            for (i, part) in parts.iter().enumerate() {
+                match part.side(Point2::new(at.x, at.y), budget, stop)? {
+                    Some(UvSide::Outside) => {}
+                    Some(_) if of.is_none() => of = Some(i),
+                    _ => told = false,
+                }
+            }
+            if let Some(x) = of.filter(|_| told).and_then(|i| on.get_mut(i)) {
+                *x = true;
+            }
+            if on.iter().all(|&x| x) {
+                return Ok(on);
+            }
+        }
+    }
+    if !on.contains(&true) {
+        on.fill(true);
+    }
+    Ok(on)
 }
 
 /// `n` units, before the work they are for.
@@ -258,11 +339,12 @@ fn touch([s, t]: [&Surface; 2], along: Vec3, zone: f64) -> Option<([Wall; 2], Po
 }
 
 /// The places where the flat face `f` runs through a gap: the two vertices of its boundary, one on either
-/// line, with the face on both sides of the chord between them.
+/// line, with the face on both sides of the chord between them and nothing of its boundary on it.
 fn through(
     draft: &Draft,
     f: FaceId,
     beside: &BTreeMap<VertexId, Vec<Beside>>,
+    zone: f64,
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Vec<[VertexId; 2]>, BooleanError> {
@@ -281,7 +363,7 @@ fn through(
             of_side.push((v, at));
         }
     }
-    let mut out = Vec::new();
+    let mut out: Vec<[(VertexId, Point2); 2]> = Vec::new();
     if !found.is_empty() {
         face.read_region_within(budget, stop).map_err(|e| match e {
             CurveError::Exhausted(x) => BooleanError::from(x),
@@ -297,6 +379,7 @@ fn through(
         // side alone, or an edge between the two, runs beside it. A plane's uv is its own lengths.
         let (mid, chord) = (*p + (*q - *p) * 0.5, *q - *p);
         let way = Vec2::new(-chord.y, chord.x) * 0.25;
+        let ends = [(*a, *p), (*b, *q)];
         let mut within = true;
         for at in [mid - way, mid + way] {
             let mut charge = |n: u64| -> Result<(), BooleanError> {
@@ -305,11 +388,131 @@ fn through(
             };
             within &= face.contains_uv_by(at, &mut charge)? == Some(UvSide::Inside);
         }
-        if within {
-            out.push([*a, *b]);
+        if within && is_clear(face, ends, &out, zone, budget, stop)? {
+            out.push(ends);
         }
     }
-    Ok(out)
+    Ok(out.into_iter().map(|ends| ends.map(|(v, _)| v)).collect())
+}
+
+/// Whether the straight way between `ends` meets nothing but at its ends: no edge of the flat `face`,
+/// no point of it and none of the ways in `others`. `false` also where that is not proved of a stretch
+/// down to `zone`.
+fn is_clear(
+    face: Face<'_, Drafting<'_>>,
+    ends: [(VertexId, Point2); 2],
+    others: &[[(VertexId, Point2); 2]],
+    zone: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<bool, BooleanError> {
+    let [(a, p), (b, q)] = ends;
+    let Some((length, along)) = (q - p).length_and_unit() else {
+        return Ok(false);
+    };
+    let way = Way {
+        from: p,
+        along: along.as_vec(),
+        length,
+        zone,
+    };
+    // the way out of the one end is back along it, out of the other on along it
+    let out_of = |v: VertexId| match v {
+        v if v == a => Some(-1.0),
+        v if v == b => Some(1.0),
+        _ => None,
+    };
+    for u in face.uses() {
+        let at = (u.edge().ok_or_else(defect)?.geometry()).ends;
+        let clear = match u.geom() {
+            UseGeom::Pcurve { curve, interval } => {
+                way.is_clear_of(curve, *interval, at.map(out_of), budget, stop)?
+            }
+            UseGeom::Point(x) => way.is_clear_of_point(*x),
+        };
+        if !clear {
+            return Ok(false);
+        }
+    }
+    for &[(c, from), (d, to)] in others {
+        let line = Curve2::Line(Line2::through(from, to).map_err(|_| defect())?);
+        let over = Extent1d::new(0.0, 1.0).ok_or_else(defect)?;
+        if !way.is_clear_of(&line, over, [c, d].map(out_of), budget, stop)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A straight way in the uv of a plane, `length` long.
+struct Way {
+    from: Point2,
+    /// Its direction, of length 1.
+    along: Vec2,
+    length: f64,
+    /// A stretch of a curve no larger than this that is not clear of the way is taken to meet it.
+    zone: f64,
+}
+
+impl Way {
+    /// `v` along the way and across it.
+    fn turned(&self, v: Vec2<Ivl>) -> [Ivl; 2] {
+        let [x, y] = [self.along.x, self.along.y].map(Ivl::from);
+        [v.x * x + v.y * y, v.y * x - v.x * y]
+    }
+
+    /// Whether `curve` over `over` is proved to keep off the way. `out` says of either end of it whether
+    /// it is an end of the way too, and which way along is then out of the way: there it has to leave, to
+    /// one side or outward, and not come back.
+    ///
+    /// The curve is halved until each part has a box clear of the way, or runs from a shared end in one
+    /// sense across the way or out of it.
+    fn is_clear_of(
+        &self,
+        curve: &Curve2,
+        over: Extent1d,
+        out: [Option<f64>; 2],
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<bool, BooleanError> {
+        let [first, last] = out;
+        let from = Vec2::new(Ivl::from(self.from.x), Ivl::from(self.from.y));
+        let mut parts = vec![[over.min(), over.max()]];
+        while let Some([s, t]) = parts.pop() {
+            pay(spans_read(curve, [s, t]), budget, stop)?;
+            let jet = curve.enclose_jet_over(s, t);
+            let off = Vec2::new(jet.point.x - from.x, jet.point.y - from.y);
+            let [x, y] = self.turned(off);
+            if x.hi < 0.0 || x.lo > self.length || y.hi < 0.0 || y.lo > 0.0 {
+                continue;
+            }
+            let [d] = jet.d;
+            let [dx, dy] = self.turned(d);
+            // `on` is the sense of the parameter away from the end
+            let leaves = |out: Option<f64>, on: f64| {
+                out.is_some_and(|o| {
+                    dy.lo > 0.0 || dy.hi < 0.0 || (dx * Ivl::from(o * on)).is_positive()
+                })
+            };
+            if (s <= over.min() && leaves(first, 1.0)) || (t >= over.max() && leaves(last, -1.0)) {
+                continue;
+            }
+            let mid = 0.5 * (s + t);
+            let small = x.hi - x.lo <= self.zone && y.hi - y.lo <= self.zone;
+            if small || !(s < mid && mid < t) {
+                return Ok(false);
+            }
+            parts.extend([[mid, t], [s, mid]]);
+        }
+        Ok(true)
+    }
+
+    /// Whether `p` is further than the zone from the way.
+    fn is_clear_of_point(&self, p: Point2) -> bool {
+        let v = p - self.from;
+        let on = self.along * v.dot(self.along).clamp(0.0, self.length);
+        (v - on).length() > self.zone
+    }
 }
 
 /// Cuts `loops`, those of the flat face `f`, from vertex `a` to `b` by a new straight edge: one loop
@@ -371,43 +574,69 @@ fn cut(
     Ok(e)
 }
 
-/// `loops` on the flat face `f` shared out to the regions they bound, each its outer loop and its
-/// holes; `None` where they bound one alone, or where a loop's turn or place is not proved.
+/// A region of a flat face: its outer loop, read, and the holes in it.
+struct Region {
+    outer: PaidRegion,
+    holes: Vec<LoopRecord>,
+}
+
+impl Region {
+    /// Where `p` lies against its outer loop.
+    fn side(
+        &self,
+        p: Point2,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<UvSide>, BooleanError> {
+        self.outer
+            .side(p, &mut |n| crate::geom::pay(n, budget, stop))
+    }
+
+    /// Its loops, the outer one first.
+    fn into_loops(self) -> Vec<LoopRecord> {
+        let mut loops = self.outer.into_record().loops;
+        loops.extend(self.holes);
+        loops
+    }
+}
+
+/// `loops` on the flat face `f` shared out to the two or more regions they bound; `None` where they
+/// bound one alone, or where a loop's turn or place is not proved. Each loop's boundary is read on the
+/// budget, and each look at where a hole lies.
+// Not `parted` in scx-blend's `insert/chained.rs`, which this crate is under: that one proves each hole
+// clear of every outer loop first. Here the loops are a face's own and a chord that meets none of them.
 fn regions(
     draft: &Draft,
     f: FaceId,
     loops: Vec<LoopRecord>,
     budget: &mut Budget,
     stop: &Stop,
-) -> Result<Option<Vec<Vec<LoopRecord>>>, BooleanError> {
+) -> Result<Option<Vec<Region>>, BooleanError> {
     let rec = draft.face(f).ok_or_else(defect)?.record();
     let (mut outer, mut holes) = (Vec::new(), Vec::new());
     for lp in loops {
-        let turn = lp.is_outer_paid(&rec.surface, |work| {
-            stop.check()?;
-            budget.charge(u64::try_from(work).unwrap_or(u64::MAX))?;
-            Ok::<_, BooleanError>(())
-        })?;
-        match turn {
-            Some(true) => outer.push(vec![lp]),
-            Some(false) => holes.push(lp),
+        let alone = FaceRecord::new(rec.surface.clone(), rec.sides, vec![lp]);
+        let alone = PaidRegion::read(alone, &mut |n| crate::geom::pay(n, budget, stop))?;
+        match alone.is_bounded() {
+            Some(true) => outer.push(Region {
+                outer: alone,
+                holes: Vec::new(),
+            }),
+            Some(false) => holes.extend(alone.into_record().loops),
             None => return Ok(None),
         }
     }
     if outer.len() < 2 {
         return Ok(None);
     }
-    let alone: Vec<FaceRecord> = (outer.iter())
-        .map(|l| FaceRecord::new(rec.surface.clone(), rec.sides, l.clone()))
-        .collect();
     for h in holes {
+        pay(h.uses.len(), budget, stop)?;
+        let points = on_loop(&h);
         let mut home = None;
-        for (i, o) in alone.iter().enumerate() {
-            let uses = o.loops.iter().map(|l| l.uses.len()).sum();
+        for (i, o) in outer.iter().enumerate() {
             let mut side = None;
-            for p in on_loop(&h) {
-                pay(uses, budget, stop)?;
-                side = o.contains_uv(p).filter(|s| *s != UvSide::Near);
+            for &p in &points {
+                side = o.side(p, budget, stop)?.filter(|s| *s != UvSide::Near);
                 if side.is_some() {
                     break;
                 }
@@ -418,10 +647,10 @@ fn regions(
                 None => return Ok(None),
             }
         }
-        let Some(loops) = home.and_then(|i| outer.get_mut(i)) else {
+        let Some(home) = home.and_then(|i| outer.get_mut(i)) else {
             return Ok(None);
         };
-        loops.push(h);
+        home.holes.push(h);
     }
     Ok(Some(outer))
 }
