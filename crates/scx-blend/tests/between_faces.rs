@@ -1569,7 +1569,8 @@ fn the_work_told_buys_the_round_again() {
         )
     };
     let work = within(Settings::new()).unwrap().done.report.work;
-    assert_eq!(work, 1355);
+    // one of it is its union's look for a closed gap (issue #3608)
+    assert_eq!(work, 1356);
     let again = within(Settings::new().with_budget(work)).unwrap();
     let got = vol(again.body()) - vol(&b);
     assert!((got - KNOWN[0].3).abs() < 1e-6, "{got}");
