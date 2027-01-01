@@ -33,12 +33,6 @@
 //! ways come together there. Where one that stays closed whole, as at a step elsewhere or where a moved face goes past
 //! its neighbour, nothing is changed.
 //!
-//! **Where several faces go one way** (a wall and a roof run beside it, both out; #4587) the body as given still bounds
-//! the raw offset, but a piece at an edge of two of them may lie on the side where it does not tell. So the raw offset
-//! is taken along before anything is built there too, and read so from the start where that is told of every edge that
-//! gave way, also of one at which a run was used up with none running on past it. One edge that is not told, as at a
-//! step, and it is read as it stands first, as for one face.
-//!
 //! **The order.** The planes keep their directions, so every corner goes evenly along a line, and an
 //! edge closes where a linear function of the part of the move is zero. That part is known to a bound
 //! ([`Meet::off`]). An edit changes the two corners of its edge, and those of the face that goes with it or of the edge
@@ -122,11 +116,10 @@ impl Went {
     /// in common with it, or with one that has, did so to a face that moved or that a moved one ended
     /// ([`Ran::Moved`]). A step elsewhere in the same move has no part in it, and says nothing of it.
     ///
-    /// Where several faces go, `ways` says how far each one does. It is told as well then where none ran on
-    /// ([`Ran::Nobody`]): the face that closed was used up between its neighbours. Where they go both ways there is no
-    /// body as given to hold the raw offset to, and it is told whoever ran on where faces that go opposite ways come
-    /// together; but not where one that stays closed whole, as the riser of a step does or a neighbour the moved face
-    /// goes past. Whether that one is to stop there is not for this to say.
+    /// Where the faces go both ways, `ways` says how far each one goes. There is no body as given then to hold the raw
+    /// offset to, and it is told as well where none ran on ([`Ran::Nobody`]), and whoever did where faces that go
+    /// opposite ways come together; but not where one that stays closed whole, as the riser of a step does or a
+    /// neighbour the moved face goes past. Whether that one is to stop there is not for this to say.
     ///
     /// # Errors
     ///
