@@ -414,7 +414,6 @@ fn an_end_between_nets_far_out_is_used_up() {
 /// wall that leans back from it.
 /// The two direct edits pay 67 for the look for a net near the end (issue #1252).
 /// Each pays 45 for reading whether the end goes past the end of a face beside it, to stop there (`PF12145`).
-/// Each pays 1 for its Boolean's look for a gap that a union closed (issue #3608).
 #[test]
 fn an_end_used_up_costs_what_it_reports() {
     let end = End {
@@ -443,7 +442,7 @@ fn an_end_used_up_costs_what_it_reports() {
     // two of all three are their Boolean's look for a place that an edge running along another lacks (PF13477)
     assert_eq!(
         costs,
-        [("move", 1268, 0), ("replace", 1254, 0), ("offset", 1059, 0)]
+        [("move", 1267, 0), ("replace", 1253, 0), ("offset", 1058, 0)]
     );
 }
 
