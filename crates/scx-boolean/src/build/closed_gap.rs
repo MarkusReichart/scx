@@ -43,8 +43,9 @@ use crate::imprint::on_loop;
 use crate::imprint_curves::uv::spans_read;
 use crate::pinch;
 
-/// How many edges are passed over for one unit: a look at an edge's curve and its two faces, and for a
-/// straight edge between two walls their distance. An edge of two walls that touch is paid for by itself.
+/// How many straight edges between a cylinder and another wall are looked at for one unit, which is the
+/// distance of the two. Any other edge is passed over, and the stop asked once for as many. An edge of two
+/// walls that touch is paid for by itself.
 const BLOCK: usize = 64;
 
 /// A wall, the same for each piece of it: its kind, axis or normal, a point of it and its radius,
@@ -75,8 +76,8 @@ pub(super) struct Parted {
 
 /// Cuts the flat faces of `draft` at the gaps they run through (module docs). Gives each face that was
 /// parted. One that a merge made keeps its id on a part where its own share lies.
-// perf: a look at each straight edge's two walls, in blocks, for a part of many steps passes all its
-// edges at each; and at each use of a flat face where a gap is found.
+// perf: a look at the two walls of each straight edge beside a cylinder, in blocks, for a part of many
+// steps passes all its edges at each; and at each use of a flat face where a gap is found.
 pub(super) fn part(
     draft: &mut Draft,
     shares: &Shares,
@@ -241,9 +242,10 @@ fn lines(
     stop: &Stop,
 ) -> Result<BTreeMap<VertexId, Vec<Beside>>, BooleanError> {
     let mut out: BTreeMap<VertexId, Vec<Beside>> = BTreeMap::new();
+    let mut looks = 0_usize;
     for (i, e) in draft.edges().enumerate() {
         if i % BLOCK == 0 {
-            step(budget, stop)?;
+            stop.check()?;
         }
         let Some(EdgeShape::Curve {
             curve: Curve::Line(line),
@@ -264,6 +266,13 @@ fn lines(
             continue;
         };
         let pair = [f.surface(), g.surface()];
+        if !pair.iter().any(|s| matches!(s, Surface::Cylinder(_))) {
+            continue;
+        }
+        if looks.is_multiple_of(BLOCK) {
+            step(budget, stop)?;
+        }
+        looks += 1;
         let along = line.direction() * interval.length();
         let Some((walls, at, across)) = touch(pair, along, zone) else {
             continue;

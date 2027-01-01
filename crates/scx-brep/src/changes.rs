@@ -1054,7 +1054,8 @@ impl Log {
 
     /// `made` are parts taken off `from`: each origin `from` stands for ([`Log::resolve`]) goes to the
     /// parts that `holds` it, and stays with `from` only where that does too. What an old entity absorbed
-    /// before is found by its merge: it goes on to the first part that holds it.
+    /// before is found by its merge, straight or through another: that leads to `from` where it stays
+    /// there, else to the first part that holds it.
     pub(crate) fn parted(
         &mut self,
         from: Entity,
@@ -1071,13 +1072,18 @@ impl Log {
         } else {
             self.origins.get_mut(&from)
         };
-        let gone: Vec<Origin> =
-            list.map_or_default(|list| list.extract_if(.., |o| !holds(*o, from)).collect());
-        for o in gone {
-            if let Some(e) = o.part_of()
-                && self.heirs.contains_key(&e)
-                && let Some(&part) = made.iter().find(|&&part| holds(o, part))
-            {
+        if let Some(list) = list {
+            list.retain(|&o| holds(o, from));
+        }
+        let merged_into = |e: &Entity| {
+            core::iter::successors(self.heirs.get(e), |e| self.heirs.get(e)).any(|&e| e == from)
+        };
+        let under: Vec<(Origin, Entity)> = (all.iter())
+            .filter_map(|&o| Some((o, o.part_of().filter(merged_into)?)))
+            .collect();
+        for (o, e) in under {
+            let mut parts = core::iter::once(&from).chain(made);
+            if let Some(&part) = parts.find(|&&part| holds(o, part)) {
                 self.heirs.insert(e, part);
             }
         }

@@ -503,7 +503,8 @@ fn a_face_goes_where_its_merged_pieces_went() {
 
 /// A face that took others in and is then parted hands each on to the part it lies in: the face of the
 /// body, an operand's, and its own id where a part holds some of it. What no part holds but the face
-/// itself stays with it, and so it is for a new face that took them in.
+/// itself stays with it, and so it is for a new face that took them in, and for a face that came to it
+/// through another that goes elsewhere.
 #[test]
 fn a_parted_face_hands_on_what_each_part_holds() {
     let (s, _) = edit_of(3);
@@ -513,7 +514,7 @@ fn a_parted_face_hands_on_what_each_part_holds() {
         d.add_face(FaceRecord::new(plane(0.0), [s.shell, s.shell], Vec::new()))
             .unwrap()
     };
-    for new in [false, true] {
+    for (new, chained) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut d = s.draft.clone();
         let from = if new {
             let n = empty(&mut d);
@@ -527,8 +528,8 @@ fn a_parted_face_hands_on_what_each_part_holds() {
             d.derive(piece, tool(i)).unwrap();
             d.merge_face(piece, from).unwrap();
         }
+        d.merge_face(h, if chained { g } else { from }).unwrap();
         d.merge_face(g, from).unwrap();
-        d.merge_face(h, from).unwrap();
         let (a, b) = (empty(&mut d), empty(&mut d));
         let in_a = [Origin::Face(f), Origin::Face(g), tool(0)];
         let in_b = [Origin::Face(f), tool(0), tool(1)];
@@ -549,23 +550,31 @@ fn a_parted_face_hands_on_what_each_part_holds() {
         assert!(d.derive_parts(from, &[h], |_, _| true).is_err(), "h is old");
         let (_, c) = done(d);
         let faces = &c.faces;
-        assert_eq!(faces.origins(a).unwrap().as_slice(), in_a, "{new}");
-        assert_eq!(faces.origins(b).unwrap().as_slice(), in_b, "{new}");
+        assert_eq!(
+            faces.origins(a).unwrap().as_slice(),
+            in_a,
+            "{new}, {chained}"
+        );
+        assert_eq!(
+            faces.origins(b).unwrap().as_slice(),
+            in_b,
+            "{new}, {chained}"
+        );
         let went = |id: FaceId| {
             let mut to = faces.kept(id);
             to.sort_unstable();
             to
         };
-        assert_eq!(went(g), [a], "{new}");
-        assert_eq!(went(h), [from], "{new}");
-        assert!(went(f).contains(&a), "{new}");
+        assert_eq!(went(g), [a], "{new}, {chained}");
+        assert_eq!(went(h), [from], "{new}, {chained}");
+        assert!(went(f).contains(&a), "{new}, {chained}");
         let tools = |n: usize| -> Vec<FaceId> {
             (faces.from_operand(Operand::from_raw(1), s.faces[n])).collect()
         };
         assert_eq!(
             [tools(0), tools(1), tools(2)],
             [vec![a, b], vec![b], vec![from]],
-            "{new}"
+            "{new}, {chained}"
         );
     }
 }
