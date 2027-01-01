@@ -3448,7 +3448,8 @@ struct Ready {
     /// Which ends the trace is run on past before the net is built, so the net holds the end
     /// face's cut where it bulges past the rails' leaves (the pin's `extend_before` and
     /// `extend_after` at a corner that is no blend of several rounds): an End cut by one end
-    /// face or on its plane (row `BL7n-a`, every such end, row `PF1008`), and an End cut by
+    /// face or on its plane (row `BL7n-a`, every such end, row `PF1008`), an open end cut by
+    /// its free edges' plane (row `PF12158`), and an End cut by
     /// a chain of end faces that holds a face a rail ran past its end face onto (row
     /// `PF953`), whose cut crosses the edge between them past where the rails leave, or
     /// whose shared edges all meet the round past the rails' end stations ([`chain_past`]).
@@ -5001,7 +5002,17 @@ fn ready(
     let ahead = [0, 1].map(|end| {
         let kind = kinds.get(end).copied().flatten();
         let v = match ends.get(end) {
-            Some(EndAt::Cut(..) | EndAt::OnPlane(..) | EndAt::Square(..) | EndAt::Swept(..)) => {
+            // an open end's cut by its free edges' plane bows past the rails' ends as a cap's
+            // does (row PF12158)
+            // perf: PF12158: there a net is marched on past the rails' ends, a ball's by at most
+            // half the parameter span its trace had, and no farther than its other stops
+            Some(
+                EndAt::Cut(..)
+                | EndAt::OnPlane(..)
+                | EndAt::Square(..)
+                | EndAt::Swept(..)
+                | EndAt::OpenCut(..),
+            ) => {
                 return matches!(kind, Some(CornerKind::End(_))).then_some(0.0);
             }
             Some(EndAt::Cuts(v, chain)) => {
@@ -6286,7 +6297,8 @@ fn turn_past(body: &Brep, spine: &Spine, (t, end): (f64, usize), v: VertexId, to
 }
 
 /// The planes of the end faces that cut the net at `end` past its rails' ends: an end face
-/// cut (`Cut`, `OnPlane`) or a chain of them (`Cuts`), each a plane or a net proved one within `tol`
+/// cut (`Cut`, `OnPlane`) or a chain of them (`Cuts`), or the plane of an open end's free edges
+/// (`OpenCut`), each a plane or a net proved one within `tol`
 /// ([`crate::flat::proved_plane`], row `PF9238`: they say only how far the net runs on). Empty where
 /// the end is cut by none, or where any of them is no plane (a chamfer's net is then kept to its room
 /// alone, and a round's as [`crate::trace::past_end`] says).
@@ -6305,6 +6317,8 @@ fn end_planes(
     let faces: Vec<FaceId> = match end {
         EndAt::Cut(_, f) | EndAt::OnPlane(_, f) => vec![*f],
         EndAt::Cuts(_, chain) => chain.faces().to_vec(),
+        // no end face: the plane itself is known (row PF12158)
+        EndAt::OpenCut(_, plane) => return Ok(vec![*plane]),
         _ => Vec::new(),
     };
     let Some(acc) = Accuracy::new(Length::from_mm(tol)) else {
@@ -7590,11 +7604,16 @@ impl Ctx<'_> {
     /// plane at the foot by its fourth power; the row is some thousands of pieces whose first are
     /// rounding there, and tells neither that it leaves nor to which side.
     ///
-    /// With it the certified distance between the two over `over`, at the same parameter on the
-    /// round's face `net`, where the row is `on_net`. `None` where the row runs along no line of the
-    /// support's net, or along one with no fewer pieces than it has itself ([`rail_line::beside`]),
-    /// where it is not proved to pass the body check's own tests of an edge's curve
-    /// ([`scx_check::passes_as_an_edge`]), and where the two are not proved within the fit's tolerance.
+    /// The line lies off the round's face `net`, where the row is `on_net`, by no more than the fit's
+    /// tolerance at the same parameter. That is proved here and not handed on: it is the round's use
+    /// of the edge that stands so far off, and the insert reads that use's gap itself. Added to the
+    /// support's use it stated a gap that use does not have, and the body check measured the two
+    /// faces' images against each other for it (a loft's rim 11 times the work).
+    ///
+    /// `None` where the row runs along no line of the support's net, or along one with no fewer
+    /// pieces than it has itself ([`rail_line::beside`]), where it is not proved to pass the body
+    /// check's own tests of an edge's curve ([`scx_check::passes_as_an_edge`]), and where the two are
+    /// not proved within the fit's tolerance.
     ///
     /// perf: two points of the contact's curve and three of the row and the net a rail; the line's rows of the
     /// support's net, a shape check and a gap search only where the row passes those.
@@ -7605,7 +7624,7 @@ impl Ctx<'_> {
         (row, on_net): (&Curve, &Curve2),
         over: Extent1d,
         budget: &mut Budget,
-    ) -> Result<Option<(Curve, f64)>, GeomError> {
+    ) -> Result<Option<Curve>, GeomError> {
         let (support, contact) = (s.surface(), s.rail());
         let grid = match support {
             Surface::Nurbs(n) => n,
@@ -7638,7 +7657,7 @@ impl Ctx<'_> {
         }
         let own = Curve::Nurbs(own);
         match within(net, on_net, &own, over, &[self.tol], budget, self.stop) {
-            Ok((_, gap)) => Ok(Some((own, gap))),
+            Ok(_) => Ok(Some(own)),
             Err(Off::Gap(_)) => Ok(None),
             Err(Off::Exhausted(e)) => Err(GeomError::Exhausted(e)),
             Err(Off::Stopped) => Err(GeomError::Stopped),
@@ -13328,14 +13347,14 @@ impl Ctx<'_> {
                     copy
                 } else {
                     let row = Curve::Nurbs(Arc::new(row));
-                    // Along a line of the support's own net the rail is that line, the net's row
-                    // within `copied` of it
+                    // Along a line of the support's own net the rail is that line: nothing is
+                    // copied, and its gap to the support is read off the line itself below
                     let own = if self.swap(face).is_none() {
                         self.support_line(s, surface, (&row, &line), over, budget)?
                     } else {
                         None
                     };
-                    own.unwrap_or((row, 0.0))
+                    (own.unwrap_or(row), 0.0)
                 };
                 (curve, copied, line)
             };

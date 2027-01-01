@@ -781,7 +781,10 @@ pub enum SheetWhy {
     /// The edge is not a line or a circle, or the face uses it twice ([`crate::offset_sheet`]);
     /// for [`crate::thicken`], an edge with no faces, or a rim or smooth
     /// edge whose image on the offset is not built: not a line or circle in closed form, nor
-    /// on an iso line of a spline face.
+    /// on an iso line of a spline face; or an edge of a spline face recorded farther off it than the
+    /// resolution, unless it is an outer edge of a NURBS face that ends at its vertices, is less than
+    /// 1000 resolutions off, leaves a resolution or more of a wall that stands on it, and has its curve on
+    /// the face shown within a resolution of the face's net and of its offset's.
     Edge {
         /// The edge.
         edge: EdgeId,
@@ -880,6 +883,13 @@ impl fmt::Display for OffsetUnsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Self::Kind { face, why } = self {
             return write!(f, "face {} {}", face.raw(), why.text());
+        }
+        if let Self::TopologyChanges {
+            cause: Some(TopologyCause::Gap(gap @ scx_local::GapCause::MeetingEnded { .. })),
+            ..
+        } = self
+        {
+            return write!(f, "{gap}");
         }
         f.write_str(match self {
             Self::Join { .. } => "the join of an edge is not built",

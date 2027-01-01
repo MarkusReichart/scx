@@ -21,6 +21,9 @@ This is the only catalogue of the bugs we have found in solidcore ("the pin"), a
 **Wrong solids**
 
 - [`part-a-sheet-misses-given-on-both-sides`](#part-a-sheet-misses-given-on-both-sides): a body of several parts split by a sheet that misses one of them gives that part twice, once with each side.
+
+- [`chamfer-beside-a-post-that-widens-upwards`](#chamfer-beside-a-post-that-widens-upwards): a plate's edge chamfered beside a post whose wall is a cone that widens upwards ends in the wrong place, and the result is called valid.
+
 - [`foot-left-over-a-side-moved-in`](#foot-left-over-a-side-moved-in): a plate's side moved in under the chamfered foot of a post leaves the foot whole, out over the edge.
 - [`ring-pin-chamfer-beside-where-the-seams-cross`](#ring-pin-chamfer-beside-where-the-seams-cross): the chamfer between a pin and a ring comes out too narrow, 12.8 mm3 short, where the ring's two seams cross just beside it.
 - [`wavy-tube-end-capped-far-too-high`](#wavy-tube-end-capped-far-too-high): a tube's end cut a little out of level, capped smoothly to its wall, gets a cap up to four times as high as the level end's.
@@ -1405,6 +1408,7 @@ This is the only catalogue of the bugs we have found in solidcore ("the pin"), a
 - The upright inside a hollowed quarter cylinder (the pin's own test for #35872, solidcraft#35737, row `PF7424`): the quarter of radius 30 hollowed 2 with its end on y = 0 open, the wall's upright edge at (28, 0) chamfered 0.5 over its 23.5. Truth (D59, the foot 0.5 round the wall, closed form) takes 2.928601465220; the pin (0711cd35e3) takes 2.928640141197, its foot 0.5 straight across, which its test asserts. scx 2.928601465218. Evidence: `crates/scx-blend/tests/pin_c28_arc_ends.rs`.
 - The mouth of a slot in a post (row `PF8166`, 12-24, case lab `post_slot_mouth`, point `slot_mouth_chamfer`): a post of radius 10 and height 20 less a slot 6 wide from its axis outwards, floor at 14, its six mouth edges chamfered `d`, all mitred. Truth (D59, the uprights' feet `d / 10` rad round the wall), integrated over the height from the solid's own sections: 5906.796534 at 1, 5839.160628 at 2, 5819.897066 at 2.2, 5723.094505 at 3. The pin's 5906.793985, 5839.117633, 5819.833548 and 5722.867954 are the same integral with the feet the straight `d` from the edge, to 1e-6. scx takes the first (`crates/scx-blend/tests/slot_mouth_chamfer.rs`).
 - Past a short round face (solidcore#45330, repin c45, 12-31): a plate 7 thick, its outline a wall up x = 0 from y = -9 to 1.989975, there an arc of radius 3.6 about (3, 0), 1.4 long, then an arc of radius 24 that goes on from it smoothly down to y = -9 at x = 37.124414; the edge between wall and short arc chamfered 3.08 and 4.2, both past the short arc. Truth (D59, each foot the asked length along its faces, closed form) 3313.149895015 and 3287.349801064. The pin before (1cc827a823) cut far too deep, 3180.033476272 and 2852.152336130; the new one (f6b321b9ce) carries the chord's flat on to the large arc, 3305.720011789 and 3256.130133173, which is the closed form of that rule. scx has the first two. On 32 such chamfers on three plates the two rules part by 0.005 to 117 mm3.
+- Beside a flat that leans (solidcore#45253, repin c46, 2027-01-01): a shaft of radius 16 and 36 long with a flat leaning by 6.5 degrees that starts 11 degrees round from its side, one of the two edges chamfered by 1, 2 and 2.6. Truth (D59, the section square to the edge, an arc on the shaft's side, by an integral along the edge): 10.059, 42.75 and 74.769 taken. scx 10.059, 42.734 and 74.709. solidcore (b30d8bc706): 9.985, 42.166 and 73.434, the chord. Its #45253 is about a chamfer that cut too deep there; that fault did not show at these sizes at f6b321b9ce. scx's 2 and 2.6 fail its own full check (`SurfaceFlaw`), and from about 2.8 on it refuses (`geom_past_side_edge`): open, near #2697.
 - Rows: `PF5783`, `PF2094`, `PF6244`, `PF6515`, `PF7241`, `PF7424`, `PF8166`, `PF11521`.
 - A chamfer beside a corner's round that ends on a cut (row `PF8623`, 12-25, case lab `angled_corner_block` point `side_chamfer_2_cut_chamfer_6`): the two breakout edges, between a bore of radius 9 and a round of radius 15, chamfered 2, the bore's rim then rounded 1. With each foot 2 along its face's section 71243.5898, with the straight distance 2 71243.4654: the height over the plan integrated without a kernel, the chamfer run on past its ends. scx builds 71243.589699, solidcore (d917cbe37f) 71243.465151, each its own law.
 - The flats beside a bore's mouth (row `PF11521`, 12-29, case lab `angled_corner_block` point `rim_chamfer_past_next_edge`): a bore of radius 9 through a block's edge, the cut above it chamfered 7.5, the two upright edges where the bore leaves the block chamfered 5, then the bore's rim chamfered 2.9 together with the top edges of those two flats. The height over the plan integrated without a kernel: the block before the last step 70920.267615 with each upright's foot 5 along the bore, 70917.159243 with it 5 straight across, which is solidcore's body (97225bb2a3). At 2.9 the truth is 70873.448644; solidcore builds 70870.274868, 3.17 less, and its check passes.
@@ -4437,6 +4441,7 @@ A ring slid by just the width of its hole is another (row PF7805): a ring of rad
 - Input: walls 20 x 10 and 15 x 6, upright on one line at a right angle, sewn at 1e-5, thickened by 1 with `symmetric`.
 - Truth: 290 mm^3. The walls are 200 and 90, and what they share inside the bend is as much as the corner outside it adds.
 - solidcore (pin ad0b97bd24, `solidcore_ops::offset::thicken`, every fix on, with and without certifying): `Ok`, 87.000000 mm^3, less than the lower wall alone. With the lower wall's foot rising by 3 it is 64.525 of 267.508333. Two walls 10 high are right, 350. To one side it is right: 284 and 296, and 261.533333 and 273.533333 with the slanted foot.
+- A ring of four walls round a square of 20, 6 high, the top of one rising to 10 at one end, is 354 half to each side, for 519.991667. To one side it is right.
 - Why: not traced.
 - scx: 290 and 267.508333. Tests: `crates/scx-offset/tests/thicken_walls_on_a_line.rs`, `uneven_bends.rs` (row PF12895).
 
@@ -5900,6 +5905,8 @@ Found by us or held by our tests, and fixed at or before the current pin. Kept s
 | A sweep along a path with a short piece between two opposite turns lost material beside the short piece where the profile reaches further to the side than the piece is long | #43875, read; the pins were not run on it | scx has the same fault without a message, on 16 of 60 paths against the area between the path and the moved line (PF13011) |
 | A chamfer beside a short round face, wider than that face is long, cut far too deep (a plate 7 thick with an arc 1.4 long at the edge, chamfer 4.2: 2852.152336; 3256.130133 by its own rule, built now) | #45330, checked at f6b321b9ce beside 1cc827a823 on 32 chamfers | scx measures along the faces, 3287.349801: [`chamfer-section-chord-setback`](#chamfer-section-chord-setback) |
 | A turned wall beside a groove, moved out by less than the groove is deep, was built without its crest; it is refused now | #45175, read; the pins were not run on it | scx is right up to the groove's depth and loses the crest past it without a message (PF13422) |
+| The inside corner between a floor and a wall, filled by a chamfer that passes over a low post: the part of the post that stands out of the slope was lost (floor 45 x 34, post of radius 3 and 4 high, 4 from the wall, chamfer 10: 13600; truth 13601.258545, built now) | #44951, checked at b30d8bc706 beside f6b321b9ce on 10 blends: 4 of 5 chamfers wrong before, all 5 right now; the 5 rounds are refused at both (`BandFeatureLost`) | scx has all 10 right: scx-blend `tests/sc_repin_c46_blends.rs` `a_filled_corner_keeps_the_part_of_a_post_that_stands_out` |
+| The three edges of a block's corner rounded in one call, small blind holes in two of the rounds: too much was left standing (block 30 x 24 x 16, holes of radius 0.9 and 5 deep at (6, 1.8) and (1.8, 6), round 1: 11479.760691; truth 11479.698503, built now) | #44564, checked at b30d8bc706 beside f6b321b9ce on 9 corners: 5 wrong and 2 refused before, all 9 right now | scx refuses 7 of the 9 (`blend_unrolled`) |
 
 The fixes were checked only as being in the pin's history. Our own reproductions of the `issues-as-filed` ones have not been run again.
 
@@ -11197,6 +11204,16 @@ Evidence: scx-blend tests/quadric_ball.rs `the_knife_edge_plate_s_corner_is_a_ba
 - scx: 2.045192, and the same from below on a block's top.
 - Row: PF11307. Evidence: scx-blend `tests/mitre_seam_alone.rs`, `the_seam_of_two_rounds_is_chamfered_alone`.
 
+### `chamfer-beside-a-post-that-widens-upwards`
+
+**A plate's top edge chamfered beside a post with a flat front and a wall that widens upwards ends in the wrong place beside the post. The result is called valid.**
+
+- Input: a plate over x -2.5 to 5.2, y 0 to 12, z 0 to 30; on it, from z = 0 to 36, a post: the cone about the upright axis through (-2.5, 6), of radius 8 at z = 30 and growing by `g` for each mm, joined with a prism in front of y = 0 whose slanted side leaves the cone's corner at (2.791503, 0). The plate's top edge at y = 0 chamfered by `s`.
+- Truth: the joined part less an integral of what a chamfer takes off up to the cone, made without a kernel; solidcore's own plate, chamfered alone and then joined with the post, agrees to 1e-6. `g` 0.02, `s` 2: 9065.993982. `g` 0.1, `s` 1: 8267.233973.
+- solidcore (pin ad0b97bd24, own probe, every fix on): 9065.935696 and 8267.250985, valid. Of 138 such inputs, rounds and chamfers of 1 to 4 with `g` from 0.02 to 0.25, 13 chamfers built, all of them off, by 0.002 to 0.375 mm3; 98 were refused, and in 27 the comparison body itself did not build. No round built.
+- scx (PF13233): 11 of the 13 are right to 1e-6, and the two with `g` 0.25 are refused by name.
+- Row: PF13233. Evidence: scx-blend `tests/round_beside_tall_post.rs`.
+
 ### `foot-left-over-a-side-moved-in`
 
 **A plate's side moved in under a post's chamfered foot leaves the foot hanging over the edge, with an underside of its own.**
@@ -11212,7 +11229,7 @@ Evidence: scx-blend tests/quadric_ball.rs `the_knife_edge_plate_s_corner_is_a_ba
 **A round rim whose spline closes only within the file's uncertainty, with a second edge on it over the gap, is read as two whole rims.**
 - Input: a disk of radius 3 in a ring of radius 6, uncertainty 0.01 mm. The rim between them is one spline from (3, 0) round to (3, -0.005), and a second edge on the same spline runs from its end to its start.
 - Truth: 9 pi and 27 pi mm2. The second edge is the gap, 0.005 mm long.
-- solidcore (ad0b97bd24, by reading, not run): `topology.rs` `open_or_closed` moves a foot at the spline's end to its start and one at its start to its end, so the second edge is the whole spline too.
+- solidcore (ad0b97bd24, run with gaps of 0.0005, 0.005 and 0.0099): one face of 113.10 mm2, the disk gone and the ring without its hole, no failure told. By reading, `topology.rs` `open_or_closed` moves a foot at the spline's end to its start and one at its start to its end, so the second edge is the whole spline too. On a circle, or a spline that closes, it reads both faces.
 - scx (PR #3600): the line over the gap where the two vertices are at most twice the gap apart, 28.27 and 84.82 mm2.
 - Evidence: `crates/scx-step/tests/tp_step.rs` `the_edge_over_the_gap_of_an_open_rim_is_not_the_rim`.
 - Row: none.
@@ -11266,3 +11283,42 @@ Evidence: scx-blend tests/quadric_ball.rs `the_knife_edge_plate_s_corner_is_a_ba
 - scx (PR #4224): the part once, in a list of its own (`Sides::clear`). A sheet that reaches no part is refused, `DoesNotDivide`.
 - Evidence: scx-boolean `tests/split.rs` `the_parts_a_sheet_does_not_reach_are_given_apart` and `a_loose_block_in_a_hollow_one_is_clear_where_the_sheet_passes_it`.
 - Row: PF13615.
+
+### `flat-end-covers-a-notch-that-ends-within-it`
+
+**A blend that ends flat in the plane of a notch's ceiling covers the ceiling where the notch ends within the blend's section.**
+- Input: a block 20 x 10 x 10, its end cut by the upright plane through (18, 0) and (23, 10), and a notch 4 long, 0.5 deep, z 7 to 8.5 in the front up to the corner edge at (18, 0). A chamfer of 1 on that edge above the notch.
+- Truth: the chamfer's line runs through (17.809, 0.5, 8.5), where the ceiling ends and the flat end begins. The volume taken is 0.670820.
+- solidcore (ad0b97bd24, own probe, every fix on): takes 0.670820 and its check says valid, but there is no vertex at that point at 1, nor at 2 where it would be (16.809, 0.5, 8.5). At 0.5, where the line crosses the notch's side at the edge, there is one. `find_step_wall_crossing` asks only the notch's edge at the picked edge's end; at 1 and above the line crosses the next one, so the ceiling and the flat end lie over each other (the last by reading).
+- scx (PF13504): the same fault up to 0.10.0, found by its full check; now the ceiling is followed to the edge the line crosses.
+- Row: PF13504. Evidence: scx-blend `tests/step_face_in_cap.rs`.
+
+### `wall-moved-past-the-groove-beside-it-loses-its-crest`
+
+**A wall moved out by more than the groove between it and the flat end is deep is met past the crest behind the groove, which is gone without a word.**
+
+- Input: the cubic Bezier curve (9, 0), (11, 0.25), (12, -5), (16, 9) as radius and height, closed to the axis and turned once; the wall offset by 0.5. The same with (11, 1) as the second point, the wall by 0.12.
+- Truth: the crest, 0.76 deep, stands out beyond the flat before the move and nothing takes it off. The moved wall has no meeting with the flat left near its edge, so there is no body of the same faces.
+- solidcore (pin ad0b97bd24, run): 6419.122 from 6070.701 and 6056.675 from 5989.850, both without the crest and found valid. In between (0.01 to 0.1 with the first curve, 0.5 with the second) it refuses, `ReachUncertified`.
+- scx (issue 4144): refused by name, `MeetingEnded`. Up to the groove's depth both are right. The flat moved in by 0.5 instead cuts the part off flat, crest and all (5718.620), in both kernels, and that is right (scx issue 3743).
+- Row: PF13422. Evidence: scx-offset `tests/crest_beside_groove.rs`.
+
+### `step-shallow-cone-read-as-cylinder`
+
+**A STEP file that states a coarse accuracy gets its shallow cones back as cylinders.**
+
+- Input: a pin along z, radius 4.5 at the bottom, half angle 0.02 degrees, 18 long, in a file that states 0.01; the same at 0.12 degrees and at 0.5 degrees (radius 3, 2 long), stated 0.05, and at 0.001 degrees (radius 6, 12 long), stated 0.001.
+- Truth: 1146.7101424, 1154.7305812, 56.8783010 and 1357.2154010, by the frustum's formula.
+- solidcore (pin ad0b97bd24, run): 1145.1105222, 1145.1105222, 56.5486678 and 1357.1680264, no failure: the cylinder of the radius at the bottom. With the sides written as rational splines all four are right, and so are the cones at a stated 1e-5.
+- scx (PF13423, issue 4145): the cone in all four, right at every stated accuracy from 1e-5 to 0.1. A surface is read as another kind only within the resolution.
+- Evidence: scx-step `tests/stated_accuracy.rs`.
+
+### `strip-the-resolution-wide-beside-a-hole-lost`
+
+**A cut, a common part or a join beside a hole's wall exactly 0.00001 off takes the strip between them with it.**
+
+- Input: a plate 60 x 60 x 4 with a square hole whose near wall is at x = 10.00001; a block from x = 0 to 10, 10 wide, on the plate or let 2 into it, joined, cut out or met with it. The hole reaches past the block on both sides, is as wide, or narrower.
+- Truth: the strip, 0.00001 wide, stays (the rule of docs/09): joined or let in 15 faces, 36 edges, 24 vertices, the common part 200.
+- solidcore (pin ad0b97bd24, `boolean` run at the origin and 4 m out, every fix on): the cut 2 deep loses the strip over the whole hole (volume 2.0e-4 short, 8.0e-5 beside a hole 4 wide; 14, 12 or 16 faces for 15) and so does the cut through (4.0e-4 and 1.6e-4 short); plate met with block has as much too much as the cut lacks, block met with plate is right. The joins keep the volume, but for one order beside a hole as wide, with one or two edges or a face too many or an edge and two vertices too few. At 1.0001 of the resolution it is right in all of them.
+- scx: right in all of these, in either order, turned and on nets (PF13230, #3964).
+- Evidence: crates/scx-boolean/tests/strip_beside_a_hole.rs.

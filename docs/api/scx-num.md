@@ -5,7 +5,7 @@
 
 **Purpose:** Layer 0 of solidcorex: plain numbers.
 
-**Layer:** 0 · **Path:** `scx_num` · **Depends on:** [`scx-base`](scx-base.md), [`scx-fmath`](scx-fmath.md) · **Public items:** 1120 (1120 with a doc comment)
+**Layer:** 0 · **Path:** `scx_num` · **Depends on:** [`scx-base`](scx-base.md), [`scx-fmath`](scx-fmath.md) · **Public items:** 1126 (1126 with a doc comment)
 
 ### Entry-point functions
 
@@ -39,6 +39,7 @@
 | `scx_num::coincident` | `fn coincident(res: Resolution, a: Accuracy, b: Accuracy) -> Length` | [units.rs](../../crates/scx-num/src/units.rs) | The distance within which two places, on entities of accuracies `a` and `b`, are one place for an operation of resolution `res`: the largest of the three (`docs/09-tolerances.md` §3.1, solidcore's `coincidence_tol_3d`). |
 | `scx_num::de_casteljau::split_by` | `fn split_by<T: Clone>(control: &[T], mut blend: impl FnMut(&T, &T) -> T) -> [Vec<T>; 2]` | [de_casteljau.rs](../../crates/scx-num/src/de_casteljau.rs) | Splits a Bézier control polygon (or Bernstein coefficient list) into its lower and upper pieces by de Casteljau's algorithm, combining adjacent entries with `blend(left, right)`. |
 | `scx_num::dense::affine_solutions` | `fn affine_solutions(a: &Matrix, b: &[f64], tolerance: f64) -> Option<AffineSolutions>` | [dense.rs](../../crates/scx-num/src/dense.rs) | Every solution of `A x = b`, by elimination with complete pivoting on the rows scaled to a largest entry of 1: `None` where the equations left without a pivot miss by more than `tolerance` (in those rows' scale), where `A` has no columns, where `b` is not as long as `A` has rows, where a value of `A`, `b` or the solutions is not finite, or where the directions are too large to store (`crate::limits::MAX_ALLOC_BYTES`). |
+| `scx_num::dense::cholesky_factor` | `fn cholesky_factor(a: &mut [f64], n: usize) -> Result<(), CholeskyError>` | [dense.rs](../../crates/scx-num/src/dense.rs) | Puts the lower triangle `L` of `A = L Lᵀ` in the place of the lower triangle of `a`, the symmetric `A` of `n` rows, row after row; what is above the diagonal is not read and stays. |
 | `scx_num::dense::least_squares` | `fn least_squares(a: &Matrix, b: &[f64], tolerance: f64) -> Option<Vec<f64>>` | [dense.rs](../../crates/scx-num/src/dense.rs) | The `x` at which `\|A x - b\|` is least, by Householder QR: `None` for fewer rows than columns, for a `b` not as long as `A` has rows, where a value of `A`, `b` or `x` is not finite, and where `A`'s columns are dependent (a diagonal entry of the triangle at most `tolerance` of the largest). |
 | `scx_num::dense::triangular_factor` | `fn triangular_factor(a: &Matrix) -> Option<Matrix>` | [dense.rs](../../crates/scx-num/src/dense.rs) | The upper triangle `R` of `A`'s QR factors, square: `\|R x\| = \|A x\|` for every `x`, so a least squares over the rows of `A` is one over the rows of `R`. |
 | `scx_num::domain::cut_rounding` | `fn cut_rounding(period: f64, at: f64) -> f64` | [domain.rs](../../crates/scx-num/src/domain.rs) | How far past a closed direction's cut at `at` an end that is on it may stand by rounding: a share of the turn no length is told by, and a few roundings of the parameter itself. |
@@ -165,6 +166,7 @@
 | `scx_num::vector3d::asin` | `fn asin(x: f64) -> f64` | [vector3d.rs](../../crates/scx-num/src/vector3d.rs) | `sm_asin` (`smos_ArcSine`): arc sine clamped to `±PI/2` for arguments outside `(-1, 1)` (upstream also flags an error beyond `1 + SM_EFF_ZERO`). |
 | `scx_num::vector3d::cbrt` | `fn cbrt(x: f64) -> f64` | [vector3d.rs](../../crates/scx-num/src/vector3d.rs) | `sm_cbrt` (`smos_CubeRoot`): cube root. |
 | `scx_num::vector3d::sqrt` | `fn sqrt(x: f64) -> f64` | [vector3d.rs](../../crates/scx-num/src/vector3d.rs) | `sm_sqrt` (`smos_Sqrt`): square root that maps every non-positive input to `0.0` (upstream also flags an error below `-SM_EFF_ZERO_SQ`). |
+| `scx_num::wrap_angle` | `const fn wrap_angle(a: f64) -> f64` | [angle.rs](../../crates/scx-num/src/angle.rs) | The angle `a` (radians) less its whole turns, in `(-π, π]`: above `-PI` and no more than `PI`. |
 
 ### Types
 
@@ -846,6 +848,7 @@
 | `Band::solve` | `fn solve(self, b: Vec<f64>) -> Result<Vec<f64>>` | [ordered_solve.rs](../../crates/scx-num/src/ordered_solve.rs) | The `x` of `A x = b`, by the banded Cholesky factorisation `A = Uᵀ U`. |
 | `Band::factor_rows` | `fn factor_rows(mut self) -> Result<Band>` | [ordered_solve.rs](../../crates/scx-num/src/ordered_solve.rs) | The factor `U` of `A = Uᵀ U`, in place, by rows: each update runs over contiguous entries and subtracts the rows before it in their order. |
 | `Band::substitute` | `fn substitute(&self, mut b: Vec<f64>) -> Result<Vec<f64>>` | [ordered_solve.rs](../../crates/scx-num/src/ordered_solve.rs) | The `x` of `Uᵀ U x = b`, `self` a factor from `Band::factor_rows`. |
+| `Band::substitute_in_place` | `fn substitute_in_place(&self, b: &mut [f64]) -> Result<()>` | [ordered_solve.rs](../../crates/scx-num/src/ordered_solve.rs) | `Band::substitute` with the solution in the place of `b`, for a caller with one factor and many right-hand sides. An error leaves `b` with no meaning. |
 | `scx_num::ordered_solve::Normal` | `struct Normal` | [ordered_solve.rs](../../crates/scx-num/src/ordered_solve.rs) | The normal equations' matrix: banded where the band is narrow against the size, dense otherwise, or by patches (`Normal::blocks`). |
 | `Normal::new` | `fn new(n: usize, bw: usize) -> Result<Normal>` | [ordered_solve.rs](../../crates/scx-num/src/ordered_solve.rs) | A zero matrix of `n` unknowns and half-bandwidth `bw`: banded where `4 bw < n` (the pin's threshold), dense otherwise. |
 | `Normal::blocks` | `fn blocks(owner: Vec<Option<usize>>) -> Result<Normal>` | [ordered_solve.rs](../../crates/scx-num/src/ordered_solve.rs) | A zero matrix solved by patches: `owner[x]` is the patch that alone holds coordinate `x`, `None` for a coordinate patches share. |
@@ -1073,6 +1076,9 @@
 | `scx_num::budget::Stopped` | `struct Stopped` | [budget.rs](../../crates/scx-num/src/budget.rs) | The caller stopped the routine. |
 | `Stopped::kind` | `const fn kind(&self) -> ErrorKind` | [budget.rs](../../crates/scx-num/src/budget.rs) | `ErrorKind::Cancelled`. |
 | `Stopped::name` | `const fn name(&self) -> &'static str` | [budget.rs](../../crates/scx-num/src/budget.rs) | The cause's stable name (62 D6). |
+| `scx_num::dense::CholeskyError` | `enum CholeskyError` | [dense.rs](../../crates/scx-num/src/dense.rs) | Why a matrix has no Cholesky factor (`cholesky_factor`). |
+| `CholeskyError::kind` | `const fn kind(&self) -> ErrorKind` | [dense.rs](../../crates/scx-num/src/dense.rs) | The cause's kind (research 62 §10): a refused request. |
+| `CholeskyError::name` | `const fn name(&self) -> &'static str` | [dense.rs](../../crates/scx-num/src/dense.rs) | A stable name. |
 | `scx_num::frame::FrameError` | `enum FrameError` | [frame.rs](../../crates/scx-num/src/frame.rs) | Why axes given as they are make no frame (`Frame::from_axes`, `Frame2::from_axis`). Each is `ErrorKind::Refused`: the axes are the caller's. |
 | `FrameError::kind` | `const fn kind(&self) -> ErrorKind` | [frame.rs](../../crates/scx-num/src/frame.rs) | What the caller does next: `ErrorKind::Refused`. |
 | `FrameError::name` | `const fn name(&self) -> &'static str` | [frame.rs](../../crates/scx-num/src/frame.rs) | The cause's stable name. |
@@ -1157,6 +1163,7 @@
 | Module | Source | Description |
 |---|---|---|
 | `scx_num::affine_fit` | [affine_fit.rs](../../crates/scx-num/src/affine_fit.rs) | Corresponding point sets and the rigid or affine maps that carry one onto the other, every pair within the residual; and the small frame helpers the Forms cage placements use. |
+| `scx_num::angle` | [angle.rs](../../crates/scx-num/src/angle.rs) | An angle brought within half a turn of zero. |
 | `scx_num::banded` | [banded.rs](../../crates/scx-num/src/banded.rs) | The solve of a banded system whose pivots must stay positive: the normal equations of a least-squares fit, or any system the caller knows is positive definite (row `LP3-E`; the pin's `spline::solve_banded`). |
 | `scx_num::binomial` | [binomial.rs](../../crates/scx-num/src/binomial.rs) | Pascal's triangle of binomial coefficients `C(n, k)` in `f64`. |
 | `scx_num::budget` | [budget.rs](../../crates/scx-num/src/budget.rs) | The work budget and the stop flag of an iterating routine (01 §6.3). |
@@ -1258,6 +1265,7 @@ Names a `pub use` makes public at a path other than where they are defined.
 | `scx_num::math::Vec2` | `Vec2` | [vector2d.rs](../../crates/scx-num/src/vector2d.rs) | [math.rs](../../crates/scx-num/src/math.rs) |
 | `scx_num::math::Vec3` | `Vec3` | [vector3d.rs](../../crates/scx-num/src/vector3d.rs) | [math.rs](../../crates/scx-num/src/math.rs) |
 | `scx_num::value_cmp` | `value_cmp` | [key.rs](../../crates/scx-num/src/key.rs) | [lib.rs](../../crates/scx-num/src/lib.rs) |
+| `scx_num::wrap_angle` | `wrap_angle` | [angle.rs](../../crates/scx-num/src/angle.rs) | [lib.rs](../../crates/scx-num/src/lib.rs) |
 
 <!-- api:end -->
 

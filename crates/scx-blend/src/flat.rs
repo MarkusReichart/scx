@@ -211,6 +211,19 @@ pub(crate) fn reach_paid(
     f.uv_reach_by(paid)
 }
 
+/// [`cover`], `paid` told before each step what it reads: the uses and their stored numbers ([`pay_boundary`]), then
+/// as [`reach_paid`], which on a closed net may read every use again for each side of the box.
+pub(crate) fn cover_paid(
+    f: Face<'_>,
+    mut paid: impl FnMut(u64) -> Result<(), Halt>,
+) -> Result<Option<Extent2d>, Halt> {
+    for u in f.uses() {
+        paid(1 + u.geom().stored_points())?;
+    }
+    let reach = reach_paid(f, paid)?;
+    Ok(reach.and_then(|b| clipped(f.surface(), b)))
+}
+
 /// The normal of the plane `face`'s surface is, a net's proved within `acc` of it over the face's box
 /// ([`cover`], cut at the ends of the net), and whether it may be taken for the whole face's own side: always a
 /// plane's, and a net's where every normal over that box is proved on that side and no part of the face
@@ -1000,6 +1013,34 @@ fn named(
     }
 }
 
+/// The cone the NURBS face `face` is proved to be over the whole face, within the approximation tolerance; `None` where
+/// it is not, or that is not told. Its edges are not asked, so the face may not be one to put there ([`Flats::wall`]).
+///
+/// # Errors
+///
+/// A spent budget or a stop.
+pub(crate) fn cone_named(
+    body: &Brep,
+    face: FaceId,
+    budget: &mut Budget,
+    cx: &Cx<'_>,
+) -> Result<Option<scx_surface::Cone>, InsertError> {
+    let Some(f) = body.face(face) else {
+        return Ok(None);
+    };
+    pay(1, budget, cx.stop)?;
+    let over = cover_paid(f, |n| pay(n, budget, cx.stop))?;
+    let (Some(over), Some(acc)) = (over, Accuracy::new(cx.doc.resolution().approx())) else {
+        return Ok(None);
+    };
+    let kinds = RecognizeKinds::UpToCone;
+    let found = named(f.surface(), &over, acc, kinds, budget, cx.stop)?;
+    Ok(found.and_then(|r| match r.surface {
+        Surface::Cone(c) if r.owed.is_empty() => Some(c),
+        _ => None,
+    }))
+}
+
 /// The kinds a wall is put on beside a rim that stays on its faces ([`Flats::wall`]).
 const UP_TO_CYLINDER: RecognizeKinds = RecognizeKinds::UpToCylinder;
 
@@ -1506,6 +1547,40 @@ impl Flats {
         })
     }
 
+    /// [`Self::form`], and the cylinder of a round that ends on another along an ellipse, where two
+    /// rounds of a rim meet: that edge is proved to stay on it by the same gap ([`rim_edges_stay`]).
+    pub(crate) fn rim_form(
+        &mut self,
+        body: &Brep,
+        face: FaceId,
+        budget: &mut Budget,
+        cx: &Cx<'_>,
+    ) -> Result<Option<Surface>, InsertError> {
+        if let Some(form) = self.form(body, face, budget, cx)? {
+            return Ok(Some(form));
+        }
+        let Some(f) = body
+            .face(face)
+            .filter(|f| cx.promotes() && matches!(f.surface(), Surface::Nurbs(_)))
+        else {
+            return Ok(None);
+        };
+        let tol = cx.doc.resolution().approx();
+        let (Some(over), Some(acc)) = (cover(f), Accuracy::new(tol)) else {
+            return Ok(None);
+        };
+        let Some(s @ Surface::Cylinder(_)) =
+            sided(f.surface(), &over, acc, UP_TO_CYLINDER, budget, cx.stop)?
+        else {
+            return Ok(None);
+        };
+        let Some(s) = turned_to(body, face, &s) else {
+            return Ok(None);
+        };
+        let zone = body.resolution().zone();
+        Ok(rim_edges_stay(f, &s, 0.5 * tol.mm(), zone, budget, cx.stop)?.then_some(s))
+    }
+
     /// Whether `face` has been read, as a NURBS face.
     pub(crate) fn tried(&self, face: FaceId) -> bool {
         self.read.contains_key(&face)
@@ -1609,6 +1684,37 @@ fn edges_stay(
         if !(e.accuracy().is_none_or(|r| record_allows(r, zone))
             && edge_on(e, s, tol, budget, stop)?)
         {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`edges_stay`] on a cylinder, which an edge that is an ellipse is proved to stay on too.
+///
+/// # Errors
+///
+/// As [`edges_stay`].
+fn rim_edges_stay(
+    f: Face<'_>,
+    s: &Surface,
+    tol: f64,
+    zone: Length,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<bool, Halt> {
+    for u in f.uses() {
+        stop.check().map_err(|_| Halt::Stopped)?;
+        budget.charge(1).map_err(Halt::Exhausted)?;
+        let e = u.edge();
+        let stays = match e.shape() {
+            EdgeShape::Curve {
+                curve: curve @ Curve::Ellipse(_),
+                interval,
+            } => gap_within(curve, *interval, s, tol, budget, stop)?,
+            _ => edge_on(e, s, tol, budget, stop)?,
+        };
+        if !(stays && e.accuracy().is_none_or(|r| record_allows(r, zone))) {
             return Ok(false);
         }
     }
@@ -2947,6 +3053,22 @@ fn stays_within(
     if !reads {
         return Ok(false);
     }
+    gap_within(curve, over, s, tol, budget, stop)
+}
+
+/// Whether the certified gap of `curve` over `over` to `s` is within `tol`.
+///
+/// # Errors
+///
+/// As [`stays_within`].
+fn gap_within(
+    curve: &Curve,
+    over: Extent1d,
+    s: &Surface,
+    tol: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<bool, Halt> {
     match curve_surface_gap(curve, &over, s, Aim::near(tol), budget, stop) {
         Ok(b) => Ok(b.upper() <= tol),
         Err(GapError::Undecided {
