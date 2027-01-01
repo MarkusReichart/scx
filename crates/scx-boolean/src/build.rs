@@ -5776,7 +5776,7 @@ fn one_loop(
 
 /// Names and keeps the new faces of `p`, parted off its first. Where a merge had made that one face of
 /// the `shares`, each part has the lineage of those that lie in it alone, and so has the first, and a
-/// share absorbed that lies in one part only is absorbed by that.
+/// share absorbed is absorbed by the first part it lies in.
 fn name_parts(
     m: &mut Imprint,
     kept: &mut BTreeMap<FaceId, Kept>,
@@ -5797,21 +5797,21 @@ fn name_parts(
         let (side, of) = of.map_or((k.side, k.of), |(_, of)| of);
         kept.insert(g, Kept { side, of, ..k });
     }
+    let mut named: BTreeMap<Origin, BTreeSet<FaceId>> = BTreeMap::new();
     for (s, held) in shares.iter().zip(&p.held) {
-        let mut on = (p.faces.iter().zip(held)).filter(|(_, on)| **on);
-        if let (Some((&g, _)), None, Some(x)) = (on.next(), on.next(), absorbed.get_mut(&s.id)) {
+        let on = (p.faces.iter().zip(held)).filter_map(|(&g, &on)| on.then_some(g));
+        if let (Some(g), Some(x)) = (on.clone().next(), absorbed.get_mut(&s.id)) {
             x.0 = g;
         }
+        let (side, of) = s.of;
+        let origin = match side {
+            Side::A => Origin::Face(of),
+            Side::B => Origin::Operand(side.operand(), Entity::Face(of)),
+        };
+        named.entry(origin).or_default().extend(on);
     }
-    let holds = |o: Origin, g: FaceId| {
-        let mut named = (shares.iter().zip(&p.held))
-            .filter(|(s, _)| match s.of {
-                (Side::A, of) => o == Origin::Face(of),
-                (Side::B, of) => o == Origin::Operand(Side::B.operand(), Entity::Face(of)),
-            })
-            .peekable();
-        named.peek().is_none() || named.any(|(_, held)| lies_in(held, g))
-    };
+    // an origin of no share is one of the whole face's
+    let holds = |o: Origin, g: FaceId| named.get(&o).is_none_or(|on| on.contains(&g));
     m.draft.derive_parts(f, made, holds).map_err(|_| defect())
 }
 

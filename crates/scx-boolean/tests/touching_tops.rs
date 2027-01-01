@@ -455,6 +455,86 @@ fn a_small_hole_at_the_touch_is_not_cut_through() {
     }
 }
 
+/// A rod of radius 2 touches the wall of the bore of radius 5 it stands in, and the plate has a shoulder
+/// at z = -0.5. A cut down to the shoulder leaves the rod's end and the plate's top in its plane: the
+/// tool's floor is followed to both, the shoulder to the plate's top alone.
+#[test]
+fn a_rods_end_in_its_bore_names_the_cut_and_not_the_shoulder() {
+    let f = &places()[0];
+    let step = prism(f, rect([-11.0, -11.0], [-8.0, 11.0]), [-0.5, 1.0]);
+    let bore = prism(f, disc([0.0; 2], 5.0), [-1.0, 1.0]);
+    let bored = op(&op(&plate(f, 2.0), &step, SUB), &bore, SUB);
+    let whole = op(&bored, &prism(f, disc([3.0, 0.0], 2.0), [-1.5, 0.0]), OR);
+    let slab = prism(f, rect([-11.0; 2], [11.0; 2]), [-0.5, 1.0]);
+    // the faces at z = -0.5, the least first
+    let at = |b: &Brep| -> Vec<FaceId> {
+        let (accuracy, budget) = (RelAccuracy::new(1e-12).unwrap(), &mut Budget::unlimited());
+        let mut list: Vec<(f64, FaceId)> = (b.faces())
+            .filter(|x| {
+                matches!(x.surface(), Surface::Plane(_))
+                    && x.uses().all(|u| (u.start().point().z + 0.5).abs() < 1e-7)
+            })
+            .map(|x| {
+                let a = scx_mass::face_area(x, accuracy, &mut Scratch::new(), budget, &Stop::new());
+                (a.unwrap().value, x.id())
+            })
+            .collect();
+        list.sort_by(|p, q| p.0.total_cmp(&q.0));
+        list.into_iter().map(|(_, id)| id).collect()
+    };
+    let (shoulder, floor) = (at(&whole), at(&slab));
+    assert_eq!((shoulder.len(), floor.len()), (1, 1));
+    let doc = Document::default();
+    let done = boolean(&whole, &slab, SUB, &mut PlainCx::new().cx(&doc)).unwrap();
+    let tops = [4.0 * PI, 400.0 - 25.0 * PI];
+    same(&level(&done.body, f, -0.5), &tops, "tops");
+    sound(&done.body, 600.0 - 10.5 * PI, "cut");
+    let [rod, top] = at(&done.body)[..] else {
+        panic!("two faces");
+    };
+    let faces = &done.changes.faces;
+    assert_eq!(faces.kept(shoulder[0]), [top]);
+    let mut of: Vec<FaceId> = (faces.from_operand(Operand::from_raw(1), floor[0])).collect();
+    of.sort_unstable();
+    let mut both = [rod, top];
+    both.sort_unstable();
+    assert_eq!(of, both);
+}
+
+/// A pipe in a bore and a rod in the pipe, each touching the wall it stands in along the line through
+/// (5, 0) or (4, 0), and a blind hole of radius 0.5 in the rod. Cut lower, they are three tops, the hole
+/// in the rod's.
+#[test]
+fn a_hole_in_the_innermost_of_three_tops_stays_in_it() {
+    for (i, f) in places().iter().enumerate() {
+        let round = |x: f64, r: f64, z: [f64; 2]| prism(f, disc([x, 0.0], r), z);
+        let bored = op(&plate(f, 2.0), &round(0.0, 5.0, [-1.0, 1.0]), SUB);
+        let pipe = op(
+            &round(1.0, 4.0, [-1.5, 0.0]),
+            &round(1.0, 3.0, [-1.0, 1.0]),
+            SUB,
+        );
+        let rod = op(
+            &round(2.0, 2.0, [-1.5, 0.0]),
+            &round(2.0, 0.5, [-0.8, 1.0]),
+            SUB,
+        );
+        let slab = prism(f, rect([-11.0; 2], [11.0; 2]), [-0.5, 1.0]);
+        for (how, whole) in [
+            ("the pipe first", op(&op(&bored, &pipe, OR), &rod, OR)),
+            ("the rod first", op(&op(&bored, &rod, OR), &pipe, OR)),
+        ] {
+            let what = format!("place {i}, {how}");
+            let body = op(&whole, &slab, SUB);
+            let tops = [3.75 * PI, 7.0 * PI, 400.0 - 25.0 * PI];
+            same(&level(&body, f, -0.5), &tops, &what);
+            // below the cut: the plate less the bore from -1, the pipe and the rod in it, the blind hole
+            let volume = 600.0 + 0.5 * (-25.0 + 7.0 + 4.0) * PI - 0.3 * 0.25 * PI;
+            sound(&body, volume, &what);
+        }
+    }
+}
+
 /// Four bosses in a square, each touching the next two, are four tops, as they are and cut lower.
 #[test]
 fn four_bosses_in_a_ring_have_four_tops() {

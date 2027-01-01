@@ -574,30 +574,57 @@ fn cut(
     Ok(e)
 }
 
-/// A region of a flat face: its outer loop, read, and the holes in it.
+/// A region of a flat face: its outer loop and the holes in it, each read.
 struct Region {
     outer: PaidRegion,
-    holes: Vec<LoopRecord>,
+    holes: Vec<PaidRegion>,
 }
 
 impl Region {
-    /// Where `p` lies against its outer loop.
+    /// Where `p` lies against the region. Another one may lie in a hole of it, as a rod's end in its bore.
     fn side(
         &self,
         p: Point2,
         budget: &mut Budget,
         stop: &Stop,
     ) -> Result<Option<UvSide>, BooleanError> {
-        self.outer
-            .side(p, &mut |n| crate::geom::pay(n, budget, stop))
+        let mut charge = |n| crate::geom::pay(n, budget, stop);
+        // what a hole's loop alone bounds is all that is not in the hole
+        for lp in core::iter::once(&self.outer).chain(&self.holes) {
+            let side = lp.side(p, &mut charge)?;
+            if side != Some(UvSide::Inside) {
+                return Ok(side);
+            }
+        }
+        Ok(Some(UvSide::Inside))
     }
 
     /// Its loops, the outer one first.
     fn into_loops(self) -> Vec<LoopRecord> {
-        let mut loops = self.outer.into_record().loops;
-        loops.extend(self.holes);
-        loops
+        (core::iter::once(self.outer).chain(self.holes))
+            .flat_map(|lp| lp.into_record().loops)
+            .collect()
     }
+}
+
+/// Whether the loop `inner` lies inside the outer loop `outer`, which it does not cross: where the first
+/// of its points does that is not on it. `None` where no point tells.
+fn lies_inside(
+    inner: &PaidRegion,
+    outer: &PaidRegion,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<bool>, BooleanError> {
+    for lp in &inner.record().loops {
+        pay(lp.uses.len(), budget, stop)?;
+        for p in on_loop(lp) {
+            let side = outer.side(p, &mut |n| crate::geom::pay(n, budget, stop))?;
+            if let Some(side @ (UvSide::Inside | UvSide::Outside)) = side {
+                return Ok(Some(side == UvSide::Inside));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// `loops` on the flat face `f` shared out to the two or more regions they bound; `None` where they
@@ -622,7 +649,7 @@ fn regions(
                 outer: alone,
                 holes: Vec::new(),
             }),
-            Some(false) => holes.extend(alone.into_record().loops),
+            Some(false) => holes.push(alone),
             None => return Ok(None),
         }
     }
@@ -630,20 +657,21 @@ fn regions(
         return Ok(None);
     }
     for h in holes {
-        pay(h.uses.len(), budget, stop)?;
-        let points = on_loop(&h);
-        let mut home = None;
+        let mut home: Option<usize> = None;
         for (i, o) in outer.iter().enumerate() {
-            let mut side = None;
-            for &p in &points {
-                side = o.side(p, budget, stop)?.filter(|s| *s != UvSide::Near);
-                if side.is_some() {
-                    break;
-                }
+            match lies_inside(&h, &o.outer, budget, stop)? {
+                Some(true) => {}
+                Some(false) => continue,
+                None => return Ok(None),
             }
-            match side {
-                Some(UvSide::Inside) => home = Some(i),
-                Some(_) => {}
+            // of two that hold it, the one that lies in the other
+            let inner = match home.and_then(|at| outer.get(at)) {
+                Some(held) => lies_inside(&o.outer, &held.outer, budget, stop)?,
+                None => Some(true),
+            };
+            match inner {
+                Some(true) => home = Some(i),
+                Some(false) => {}
                 None => return Ok(None),
             }
         }
