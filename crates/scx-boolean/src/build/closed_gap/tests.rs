@@ -14,15 +14,21 @@ use crate::{BooleanOp, boolean};
 
 /// `n` bosses of radius 3 on one plate, each touching the next, their tops one face.
 fn row(n: u32) -> Brep {
+    row_beside(n, &[])
+}
+
+/// [`row`] with bosses on the plate at `[x, radius]` of `others`, clear of it and of each other.
+fn row_beside(n: u32, others: &[[f64; 2]]) -> Brep {
     let doc = Document::default();
     let at = |x: f64, y: f64, z: f64| Frame::new(Point3::new(x, y, z), Vec3::Z, Vec3::X).unwrap();
     let size = [6.0 * f64::from(n) + 8.0, 20.0, 2.0].map(Length::from_mm);
     let mut body = made::block(&at(-7.0, -10.0, -2.0), size, &doc)
         .unwrap()
         .body;
-    for i in 0..n {
-        let [r, h] = [3.0, 6.0].map(Length::from_mm);
-        let boss = made::cylinder(&at(6.0 * f64::from(i), 0.0, -1.0), r, h, &doc);
+    let of_row = (0..n).map(|i| [6.0 * f64::from(i), 3.0]);
+    for [x, r] in of_row.chain(others.iter().copied()) {
+        let [r, h] = [r, 6.0].map(Length::from_mm);
+        let boss = made::cylinder(&at(x, 0.0, -1.0), r, h, &doc);
         let mut plain = PlainCx::new();
         let one = boolean(
             &body,
@@ -203,8 +209,8 @@ fn the_top_of_a_bar_is_followed_to_the_top_it_lies_in() {
             );
         }
     }
-    // a post beside the second boss, its top joined to the boss's by a bar
-    let posted = unite(&bosses, &bar([11.0, -1.0, -1.0], [12.0, 1.0, 5.0])).body;
+    // a post of radius 0.5 beside the second boss, its top joined to the bosses' by a bar
+    let posted = row_beside(2, &[[11.5, 0.5]]);
     let (post, old) = (top_at(&posted, [11.5, 0.0]), top_at(&posted, [0.0, 0.0]));
     let link = bar([8.5, -0.3, -1.0], [11.5, 0.3, 5.0]);
     for link_first in [false, true] {
@@ -213,7 +219,7 @@ fn the_top_of_a_bar_is_followed_to_the_top_it_lies_in() {
         } else {
             unite(&posted, &link)
         };
-        let [near, far] = [[0.0, 0.0], [11.9, 0.9]].map(|p| top_at(&done.body, p));
+        let [near, far] = [[0.0, 0.0], [11.8, 0.0]].map(|p| top_at(&done.body, p));
         let mut both = [near, far];
         both.sort_unstable();
         assert_eq!(
@@ -236,8 +242,8 @@ fn the_top_of_a_bar_is_followed_to_the_top_it_lies_in() {
 }
 
 /// Each loop's boundary is read once, and each hole asked against each outer loop until it is told:
-/// what sharing the loops out takes is at least what reading each of them takes, and a hole more is
-/// paid for. A short grant ends it as spent and a stop as cancelled.
+/// what sharing the loops out takes is at least what reading each of them takes, and more for
+/// each hole. A short grant ends it as spent and a stop as cancelled.
 #[test]
 fn the_holes_are_placed_on_the_budget() {
     let doc = Document::default();
@@ -279,7 +285,7 @@ fn the_holes_are_placed_on_the_budget() {
         let (out, all) = under(u64::MAX, &Stop::new());
         assert_eq!(out.unwrap(), 2);
         assert!(
-            all > read,
+            all >= read + u64::from(n),
             "{n} holes: {all}, and reading them alone {read}"
         );
         for units in 0..all {
