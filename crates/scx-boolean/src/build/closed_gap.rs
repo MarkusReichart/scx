@@ -39,8 +39,8 @@ use crate::error::BooleanError;
 use crate::imprint::on_loop;
 use crate::pinch;
 
-/// How many edges are passed over for one unit: a look at the kind of an edge's curve and of its two
-/// faces. An edge of a cylinder is paid for by itself.
+/// How many edges are passed over for one unit: a look at an edge's curve and its two faces, and for a
+/// straight edge between two walls their distance. An edge of two walls that touch is paid for by itself.
 const BLOCK: usize = 64;
 
 /// A wall, the same for each piece of it: its kind, axis or normal, a point of it and its radius,
@@ -52,7 +52,8 @@ type Beside = ([Wall; 2], bool);
 
 /// Cuts the flat faces of `draft` at the gaps they run through (module docs). Gives each face made,
 /// after the one it was a part of.
-// perf: a look at each straight edge's two walls, and at each use of a flat face where a gap is found.
+// perf: a look at each straight edge's two walls, in blocks, for a part of many steps passes all its
+// edges at each; and at each use of a flat face where a gap is found.
 pub(super) fn part(
     draft: &mut Draft,
     zone: Length,
@@ -174,18 +175,19 @@ fn lines(
         let (Some(f), Some(g), None) = (fins.next(), fins.next(), fins.next()) else {
             continue;
         };
+        // a wall's own seam
+        if f == g {
+            continue;
+        }
         let (Some(f), Some(g)) = (draft.face(f), draft.face(g)) else {
             continue;
         };
         let pair = [f.surface(), g.surface()];
-        if !pair.iter().any(|s| matches!(s, Surface::Cylinder(_))) {
-            continue;
-        }
-        step(budget, stop)?;
         let along = line.direction() * interval.length();
         let Some((walls, at, across)) = touch(pair, along, zone) else {
             continue;
         };
+        step(budget, stop)?;
         let off = (line.point(interval.mid()) - at).dot(across);
         if off.abs() > zone {
             let here = (walls, off > 0.0);
