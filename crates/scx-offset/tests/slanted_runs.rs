@@ -8,16 +8,18 @@ use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, FaceId};
 use scx_check::{Scope, check};
+use scx_local::Motion;
 use scx_make::{Span, extrude};
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Proofs;
+use scx_num::error::ErrorKind;
 use scx_num::extent2d::Extent2d;
-use scx_num::frame::Frame;
+use scx_num::frame::{Frame, Sense};
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_offset::{Join, offset_faces};
+use scx_offset::{Join, OffsetError, OffsetUnsupported, direct, offset_faces};
 use scx_planar::{Region, Segment};
 use scx_surface::Surface;
 
@@ -268,4 +270,191 @@ fn two_runs_moved_alike_go_on_past_the_next_fold() {
         (narrows(), falls(), (2, 1.0), (2, 1.0), 1_638.129_630),
         (narrows(), dips, (1, 0.3), (1, 0.3), 1_706.051_191),
     ]);
+}
+
+/// A roof that falls by 1.5 on a short run.
+fn steps_down() -> Prof {
+    vec![[-20., 10.], [-0.3, 10.], [0., 8.5], [12., 8.5]]
+}
+
+/// A roof that rises to a ridge at x = 2 and falls to x = 6.
+fn ridge() -> Prof {
+    vec![[-20., 10.], [-3., 10.], [2., 11.], [6., 9.], [12., 9.]]
+}
+
+/// The two moved faces share an edge, or come to, and one of its ends goes on past the next fold as well (#4587).
+/// What the planes round the old edge enclosed was counted wrong, without a word: 1847.6761 for the first bar.
+#[test]
+fn two_runs_moved_alike_go_past_a_fold_between_them() {
+    let rises = || vec![[-20., 8.], [-1., 8.], [1., 11.], [12., 11.]];
+    let steps_out = || vec![[-15., 6.5], [-2., 6.5], [0., 8.], [10., 8.]];
+    for (wall, roof, i, j, want) in [
+        (widens(), falls(), (0, 1.0), (1, 1.0), 1_852.633_150),
+        (widens(), rises(), (1, 2.0), (1, 2.0), 2_324.925_272),
+        (steps_out(), ridge(), (1, -2.0), (1, -2.0), 1_700.0),
+    ] {
+        let (hand, _) = by_hand(lines(&wall, i), lines(&roof, j));
+        assert!((hand - want).abs() < 1e-4, "{i:?} {j:?}: {hand}, {want}");
+        moves(&wall, &roof, i, j, false);
+    }
+}
+
+/// The middle one of three leaning walls is used up between the two beside it, and a run of the roof goes out with it:
+/// 1803.67 and 2051.0914 came out (#4587).
+#[test]
+fn a_wall_is_used_up_as_a_run_of_the_roof_goes_out() {
+    let wall = || vec![[-15., 7.], [-3., 9.], [4., 8.5], [10., 7.]];
+    let peak = vec![[-20., 10.], [-4., 10.], [-2., 12.], [1., 9.], [12., 9.]];
+    for (roof, i, j, want) in [
+        (falls(), (1, 2.0), (2, 2.0), 1_803.668_611),
+        (peak, (1, 1.0), (1, 1.0), 2_051.021_919),
+    ] {
+        let (hand, _) = by_hand(lines(&wall(), i), lines(&roof, j));
+        assert!((hand - want).abs() < 1e-4, "{i:?} {j:?}: {hand}, {want}");
+        moves(&wall(), &roof, i, j, false);
+    }
+}
+
+/// The same by two distances (#4587): 1874.8501 and 1252.6085 came out.
+#[test]
+fn two_runs_moved_unlike_go_past_a_fold_between_them() {
+    for (wall, roof, i, j, want) in [
+        (widens(), falls(), (0, 1.49), (1, 0.01), 1_898.512_719),
+        (
+            narrows(),
+            falls(),
+            (1, -3.735_522_5),
+            (1, -0.5),
+            1_319.998_215,
+        ),
+    ] {
+        let (hand, _) = by_hand(lines(&wall, i), lines(&roof, j));
+        assert!((hand - want).abs() < 1e-4, "{i:?} {j:?}: {hand}, {want}");
+        moves(&wall, &roof, i, j, false);
+    }
+}
+
+/// `body` less the outline, up through all of it.
+fn less(body: &Brep, outline: Vec<Segment>) -> Brep {
+    run(Proofs::Prove, |cx| {
+        let region = Region::new(outline, vec![], cx.doc.resolution()).unwrap();
+        let [a, b] = [-60.0, 60.0].map(Length::from_mm);
+        let tool = extrude(&region, &Frame::WORLD, Span::new(a, b), cx).unwrap();
+        boolean(body, &tool.body, BooleanOp::Subtract, cx)
+            .unwrap()
+            .body
+    })
+}
+
+/// The same with a round hole in a far corner, and with a far upright edge rounded (#4587): neither is a body of
+/// planes any more, and nothing of either is near the move.
+#[test]
+fn a_round_face_elsewhere_changes_nothing() {
+    let rises = || vec![[-20., 8.], [-1., 8.], [1., 11.], [12., 11.]];
+    // How high the bar stands at its far corner.
+    for (roof, i, j, high) in [
+        (falls(), (0, 1.0), (1, 1.0), 10.0),
+        (falls(), (0, 1.49), (1, 0.01), 10.0),
+        (rises(), (1, 2.0), (1, 2.0), 8.0),
+    ] {
+        let wall = widens();
+        let (want, _) = by_hand(lines(&wall, i), lines(&roof, j));
+        let bar = bar(&wall, &roof);
+        let stands = Frame::new(Point3::new(-15., -10., -10.), Vec3::Z, Vec3::X).unwrap();
+        let size = [35., 50., 40.].map(Length::from_mm);
+        let pocket = run(Proofs::Prove, |cx| {
+            let block = scx_make::block(&stands, size, cx).unwrap().body;
+            boolean(&block, &bar, BooleanOp::Subtract, cx).unwrap().body
+        });
+        // The far corner, and the way from it into the body.
+        for (body, into, want, at, way, high) in [
+            (&bar, 1.0, want, [-15.0, 0.0], 1.0, high),
+            (&pocket, -1.0, 70_000.0 - want, [20.0, 40.0], -1.0, 40.0),
+        ] {
+            let p = |x: f64, y: f64| Point2::new(at[0] + way * x, at[1] + way * y);
+            let hole = vec![Segment::circle(p(3.0, 3.0), 1.0, Sense::Forward)];
+            let corner = vec![
+                Segment::line(p(-1.0, -1.0), p(1.0, -1.0)),
+                Segment::line(p(1.0, -1.0), p(1.0, 0.0)),
+                Segment::arc(p(1.0, 1.0), p(1.0, 0.0), p(0.0, 1.0), Sense::Reversed),
+                Segment::line(p(0.0, 1.0), p(-1.0, 1.0)),
+                Segment::line(p(-1.0, 1.0), p(-1.0, -1.0)),
+            ];
+            let quarter = core::f64::consts::FRAC_PI_4;
+            for (what, tool, gone) in [
+                ("hole", hole, 4.0 * quarter * high),
+                ("round", corner, (1.0 - quarter) * high),
+            ] {
+                let body = less(body, tool);
+                let (f, g) = (
+                    face(&body, &wall, i.0, Vec3::Y, into),
+                    face(&body, &roof, j.0, Vec3::Z, into),
+                );
+                let asks = [(f, i.1), (g, j.1)].map(|(f, d)| (f, Length::from_mm(into * d)));
+                for p in [Proofs::Prove, Proofs::Sample] {
+                    let said = format!("{what} {into} {p:?} {i:?} {j:?}");
+                    let got = run(p, |cx| {
+                        let made = offset_faces(&body, &asks, Join::Extend, cx);
+                        let made = made.unwrap_or_else(|e| panic!("{said}: {e:?}")).body;
+                        assert!(check(&made, cx, Scope::Full).unwrap().is_clean(), "{said}");
+                        vol(&made)
+                    });
+                    let want = want - gone;
+                    assert!((got - want).abs() < 1e-3, "{said}: {got} for {want}");
+                }
+            }
+        }
+    }
+}
+
+/// A fold of the roof ends where the wall folds: four faces meet there, with two convex edges and two hollow ones.
+/// Moved, the corner parts along an edge of two opposite faces, and nothing at it tells which two (#3737 asks the
+/// same of a wall and a roof): the move is refused by name, as that of either face alone is. A bevel that nobody asked
+/// for stood there, without a word: 2015.7854, 2209.5028 and 1574.7778 came out (#4587).
+#[test]
+fn two_folds_that_end_at_one_corner_are_refused_by_name() {
+    let (wall, roof) = (widens(), steps_down());
+    let bar = bar(&wall, &roof);
+    let stands = Frame::new(Point3::new(-15., -10., -10.), Vec3::Z, Vec3::X).unwrap();
+    let size = [35., 50., 40.].map(Length::from_mm);
+    let pocket = run(Proofs::Prove, |cx| {
+        let block = scx_make::block(&stands, size, cx).unwrap().body;
+        boolean(&block, &bar, BooleanOp::Subtract, cx).unwrap().body
+    });
+    for (body, into) in [(&bar, 1.0), (&pocket, -1.0)] {
+        let two = [
+            face(body, &wall, 0, Vec3::Y, into),
+            face(body, &roof, 2, Vec3::Z, into),
+        ];
+        for by in [0.3, 1.0, -2.0] {
+            let by = Length::from_mm(into * by);
+            for p in [Proofs::Prove, Proofs::Sample] {
+                let asks = two.map(|f| (f, by));
+                let made = run(p, |cx| offset_faces(body, &asks, Join::Extend, cx));
+                let changes = matches!(
+                    made,
+                    Err(OffsetError::Unsupported(
+                        OffsetUnsupported::TopologyChanges { .. }
+                    ))
+                );
+                assert!(
+                    changes,
+                    "{into} {by:?} {p:?}: {:?}",
+                    made.map(|m| vol(&m.body))
+                );
+                let made = run(p, |cx| {
+                    direct::move_faces(body, &two, Motion::Offset(by), cx)
+                });
+                let named = |e: &OffsetError| {
+                    matches!(e.kind(), ErrorKind::Refused | ErrorKind::Unsupported)
+                };
+                let declined = made.as_ref().is_err_and(named);
+                assert!(
+                    declined,
+                    "{into} {by:?} {p:?}: {:?}",
+                    made.map(|m| vol(&m.body))
+                );
+            }
+        }
+    }
 }
