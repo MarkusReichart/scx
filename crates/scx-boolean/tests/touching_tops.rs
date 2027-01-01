@@ -527,7 +527,15 @@ fn a_hole_in_the_innermost_of_three_tops_stays_in_it() {
             let what = format!("place {i}, {how}");
             let body = op(&whole, &slab, SUB);
             let tops = [3.75 * PI, 7.0 * PI, 400.0 - 25.0 * PI];
-            same(&level(&body, f, -0.5), &tops, &what);
+            // The straight edge over a gap takes the arc's segment off the inner top: the pipe's gap
+            // is closed where `y^2 (1/4 - 1/5) / 2 <= 1e-5`, to 0.02 either way, and its segment there
+            // is `2/3 x 0.02^3 / 4 = 1.34e-6`. The rod's is smaller.
+            let got = level(&body, f, -0.5);
+            let near = |(g, w): (&f64, &f64)| (g - w).abs() <= 1.4e-6;
+            assert!(
+                got.len() == 3 && got.iter().zip(&tops).all(near),
+                "{what}: {got:?}, not {tops:?}"
+            );
             // below the cut: the plate less the bore from -1, the pipe and the rod in it, the blind hole
             let volume = 600.0 + 0.5 * (-25.0 + 7.0 + 4.0) * PI - 0.3 * 0.25 * PI;
             sound(&body, volume, &what);
