@@ -202,6 +202,8 @@ fn lines(
 
 /// Where the walls `s` and `t`, two cylinders or a cylinder and a plane, touch within `zone` along a
 /// line that runs as `along`: the two in one order, a point of the line and the way across it.
+// Not `touch_of` in scx-local's `crevice.rs`, and meant so: that one takes two cylinders, `a` first, and
+// gives the foot on each; this one takes a plane too, and its way across is the same whichever comes first.
 fn touch([s, t]: [&Surface; 2], along: Vec3, zone: f64) -> Option<([Wall; 2], Point3, Vec3)> {
     let key = |s: &Surface| -> Option<Wall> {
         let (kind, frame, r) = match s {
@@ -310,6 +312,8 @@ fn through(
 
 /// Cuts `loops`, those of the flat face `f`, from vertex `a` to `b` by a new straight edge: one loop
 /// that passes both is two, and two loops are one.
+// Not `split_lobes` in scx-local's `crevice.rs`, and meant so: that one parts a loop at a vertex it passes
+// twice and makes no edge.
 fn cut(
     draft: &mut Draft,
     f: FaceId,
