@@ -413,6 +413,48 @@ fn a_cut_across_touching_bosses_leaves_two_tops() {
     }
 }
 
+/// A hole through the bosses at their touch, drilled before the tops are cut lower: the way the cut
+/// face is parted runs from (0, -0.0055) to (0, 0.0055), and a face is never parted through a hole. A
+/// hole beside that way leaves the two tops as they are, less the hole. Either way the full check
+/// finds nothing. By hand: `1152 + 8 x 9 pi` less six times the hole; what a hole takes of the closed
+/// gap is under 1e-8 mm^3.
+#[test]
+fn a_small_hole_at_the_touch_is_not_cut_through() {
+    for (i, f) in places().iter().enumerate() {
+        let boss = |x: f64| prism(f, disc([x, 0.0], R), [-1.0, 5.0]);
+        let plate = prism(f, rect([-12.0; 2], [12.0; 2]), [-2.0, 0.0]);
+        let whole = op(&op(&plate, &boss(-R), OR), &boss(R), OR);
+        let slab = prism(f, rect([-13.0; 2], [13.0; 2]), [4.0, 6.0]);
+        let drilled = |at: [f64; 2], r: f64| {
+            let holed = op(&whole, &prism(f, disc(at, r), [-3.0, 6.0]), SUB);
+            op(&holed, &slab, SUB)
+        };
+        // on the way, in its middle and off it, and over one of the points asked beside it
+        for (at, r) in [
+            ([0.0, 0.0], 2e-5),
+            ([0.0, 0.0], 5e-4),
+            ([0.0, 0.0], 2e-3),
+            ([0.0, 0.0], 2.5e-3),
+            ([0.0, 3e-3], 1e-3),
+            ([5e-4, 0.0], 1e-3),
+            ([3e-3, 0.0], 5e-4),
+        ] {
+            let what = format!("place {i}, a hole of {r} at {at:?}");
+            let body = drilled(at, r);
+            let left = 2.0 * TOP - PI * r * r;
+            same(&[level(&body, f, 4.0).iter().sum()], &[left], &what);
+            sound(&body, 1152.0 + 8.0 * TOP - 6.0 * PI * r * r, &what);
+        }
+        // clear of the way and of both points
+        for (at, r) in [([5e-3, 0.0], 1e-3), ([-0.5, 0.0], 0.1)] {
+            let what = format!("place {i}, a hole of {r} at {at:?}");
+            let body = drilled(at, r);
+            same(&level(&body, f, 4.0), &[TOP - PI * r * r, TOP], &what);
+            sound(&body, 1152.0 + 8.0 * TOP - 6.0 * PI * r * r, &what);
+        }
+    }
+}
+
 /// Four bosses in a square, each touching the next two, are four tops, as they are and cut lower.
 #[test]
 fn four_bosses_in_a_ring_have_four_tops() {

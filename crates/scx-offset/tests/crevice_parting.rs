@@ -144,6 +144,13 @@ fn offset(b: &Brep, f: &[(FaceId, f64)]) -> Brep {
         .body
 }
 
+fn area(f: scx_brep::Face<'_>) -> f64 {
+    let (accuracy, budget) = (RelAccuracy::new(1e-12).unwrap(), &mut Budget::unlimited());
+    scx_mass::face_area(f, accuracy, &mut Scratch::new(), budget, &Stop::new())
+        .unwrap()
+        .value
+}
+
 /// The block [-2,2]^2 x [0,1] with pins `(y, r)` about x 1.5 from z `-h` to 0.
 fn pins(list: &[(f64, f64)], h: f64) -> Brep {
     let mut b = block_on(&up([-2.0, -2.0, 0.0]), [4.0, 4.0, 1.0]);
@@ -231,10 +238,24 @@ fn both_tops_of_touching_bosses_move_and_one_alone_names_the_other() {
     for (d, on_0_8) in [(0.5, 1_111.017_673), (-0.5, 1_054.469_005)] {
         let want = 800.0 + 2.0 * (5.0 + d) * disc(3.0);
         assert!((want - on_0_8).abs() < 1e-6, "{want}");
-        up_to_closed("moved", &moved(&b, &tops, Motion::Offset(mm(d))), want);
-        up_to_closed("offset", &offset(&b, &[(one, d), (other, d)]), want);
         let along = Motion::Translate(Vec3::new(0.0, 0.0, d));
-        up_to_closed("translated", &moved(&b, &tops, along), want);
+        for (what, made) in [
+            ("moved", moved(&b, &tops, Motion::Offset(mm(d)))),
+            ("offset", offset(&b, &[(one, d), (other, d)])),
+            ("translated", moved(&b, &tops, along)),
+        ] {
+            up_to_closed(what, &made, want);
+            // two tops still, each a disc at the new height; the closed gap adds under 1.1e-7
+            let areas: Vec<f64> = (made.faces().filter(top))
+                .inspect(|f| {
+                    let level = |u: scx_brep::Use<'_>| u.start().point().z - 5.0 - d;
+                    assert!(f.uses().all(|u| level(u).abs() < 1e-7), "{what}, {d}");
+                })
+                .map(area)
+                .collect();
+            let near = |a: &f64| (a - disc(3.0)).abs() < 2e-7;
+            assert!(areas.len() == 2 && areas.iter().all(near), "{what}, {d}: {areas:?}");
+        }
         for faces in [[one, other], [other, one]] {
             let alone = with_cx(|cx| move_faces(&b, &faces[..1], Motion::Offset(mm(d)), cx));
             let e = alone.map(|m| m.body).unwrap_err();
