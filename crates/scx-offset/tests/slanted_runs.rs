@@ -383,7 +383,8 @@ fn a_round_face_elsewhere_changes_nothing() {
                 for p in [Proofs::Prove, Proofs::Sample] {
                     let said = format!("{what} {into} {p:?} {i:?} {j:?}");
                     let got = run(p, |cx| {
-                        let made = offset_faces_with(&body, &asks, Join::Extend, PastEnd::AsBefore, cx);
+                        let made =
+                            offset_faces_with(&body, &asks, Join::Extend, PastEnd::AsBefore, cx);
                         let made = made.unwrap_or_else(|e| panic!("{said}: {e:?}")).body;
                         assert!(check(&made, cx, Scope::Full).unwrap().is_clean(), "{said}");
                         vol(&made)
