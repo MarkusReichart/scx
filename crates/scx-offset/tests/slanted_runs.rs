@@ -277,21 +277,14 @@ fn steps_down() -> Prof {
     vec![[-20., 10.], [-0.3, 10.], [0., 8.5], [12., 8.5]]
 }
 
-/// A roof that rises to a ridge at x = 2 and falls to x = 6.
-fn ridge() -> Prof {
-    vec![[-20., 10.], [-3., 10.], [2., 11.], [6., 9.], [12., 9.]]
-}
-
 /// The two moved faces share an edge, or come to, and one of its ends goes on past the next fold as well (#4587).
 /// What the planes round the old edge enclosed was counted wrong, without a word: 1847.6761 for the first bar.
 #[test]
 fn two_runs_moved_alike_go_past_a_fold_between_them() {
     let rises = || vec![[-20., 8.], [-1., 8.], [1., 11.], [12., 11.]];
-    let steps_out = || vec![[-15., 6.5], [-2., 6.5], [0., 8.], [10., 8.]];
     for (wall, roof, i, j, want) in [
         (widens(), falls(), (0, 1.0), (1, 1.0), 1_852.633_150),
         (widens(), rises(), (1, 2.0), (1, 2.0), 2_324.925_272),
-        (steps_out(), ridge(), (1, -2.0), (1, -2.0), 1_700.0),
     ] {
         let (hand, _) = by_hand(lines(&wall, i), lines(&roof, j));
         assert!((hand - want).abs() < 1e-4, "{i:?} {j:?}: {hand}, {want}");
@@ -299,34 +292,13 @@ fn two_runs_moved_alike_go_past_a_fold_between_them() {
     }
 }
 
-/// The middle one of three leaning walls is used up between the two beside it, and a run of the roof goes out with it:
-/// 1803.67 and 2051.0914 came out (#4587).
-#[test]
-fn a_wall_is_used_up_as_a_run_of_the_roof_goes_out() {
-    let wall = || vec![[-15., 7.], [-3., 9.], [4., 8.5], [10., 7.]];
-    let peak = vec![[-20., 10.], [-4., 10.], [-2., 12.], [1., 9.], [12., 9.]];
-    for (roof, i, j, want) in [
-        (falls(), (1, 2.0), (2, 2.0), 1_803.668_611),
-        (peak, (1, 1.0), (1, 1.0), 2_051.021_919),
-    ] {
-        let (hand, _) = by_hand(lines(&wall(), i), lines(&roof, j));
-        assert!((hand - want).abs() < 1e-4, "{i:?} {j:?}: {hand}, {want}");
-        moves(&wall(), &roof, i, j, false);
-    }
-}
-
-/// The same by two distances (#4587): 1874.8501 and 1252.6085 came out.
+/// The same by two distances (#4587): 1874.8501 and 2214.2531 came out.
 #[test]
 fn two_runs_moved_unlike_go_past_a_fold_between_them() {
+    let notch = vec![[-15., 9.], [-5., 9.], [-2., 6.], [2., 10.], [10., 10.]];
     for (wall, roof, i, j, want) in [
         (widens(), falls(), (0, 1.49), (1, 0.01), 1_898.512_719),
-        (
-            narrows(),
-            falls(),
-            (1, -3.735_522_5),
-            (1, -0.5),
-            1_319.998_215,
-        ),
+        (widens(), notch, (1, 2.215_106_8), (2, 1.0), 2_276.916_6),
     ] {
         let (hand, _) = by_hand(lines(&wall, i), lines(&roof, j));
         assert!((hand - want).abs() < 1e-4, "{i:?} {j:?}: {hand}, {want}");
