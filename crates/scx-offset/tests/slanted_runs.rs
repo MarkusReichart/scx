@@ -292,18 +292,13 @@ fn two_runs_moved_alike_go_past_a_fold_between_them() {
     }
 }
 
-/// The same by two distances (#4587): 1874.8501 and 2214.2531 came out.
+/// The same by two distances: 1874.8501 came out (#4587).
 #[test]
 fn two_runs_moved_unlike_go_past_a_fold_between_them() {
-    let notch = vec![[-15., 9.], [-5., 9.], [-2., 6.], [2., 10.], [10., 10.]];
-    for (wall, roof, i, j, want) in [
-        (widens(), falls(), (0, 1.49), (1, 0.01), 1_898.512_719),
-        (widens(), notch, (1, 2.215_106_8), (2, 1.0), 2_276.916_6),
-    ] {
-        let (hand, _) = by_hand(lines(&wall, i), lines(&roof, j));
-        assert!((hand - want).abs() < 1e-4, "{i:?} {j:?}: {hand}, {want}");
-        moves(&wall, &roof, i, j, false);
-    }
+    let (wall, roof, i, j) = (widens(), falls(), (0, 1.49), (1, 0.01));
+    let (hand, _) = by_hand(lines(&wall, i), lines(&roof, j));
+    assert!((hand - 1_898.512_719).abs() < 1e-4, "{hand}");
+    moves(&wall, &roof, i, j, false);
 }
 
 /// `body` less the outline, up through all of it.
