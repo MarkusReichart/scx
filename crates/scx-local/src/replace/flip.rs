@@ -792,7 +792,7 @@ impl Work<'_, '_> {
     /// # Errors
     ///
     /// The stop, or the budget spent; a face the body lacks.
-    fn flat_side(&mut self, f: FaceId) -> Result<Option<(PlaneAt, f64)>, LocalError> {
+    pub(super) fn flat_side(&mut self, f: FaceId) -> Result<Option<(PlaneAt, f64)>, LocalError> {
         let s = self.surface_of(f)?.clone();
         let Surface::Nurbs(net) = &s else {
             return Ok(plane(&s).map(|p| (p, 0.0)));
