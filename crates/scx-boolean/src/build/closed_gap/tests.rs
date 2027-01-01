@@ -136,7 +136,7 @@ fn top_at(b: &Brep, [x, y]: [f64; 2]) -> FaceId {
         let at = p.frame().to_local(Point3::new(x, y, 5.0));
         at.z.abs() < 1e-9 && f.contains_uv(Point2::new(at.x, at.y)) == Some(UvSide::Inside)
     };
-    let found: Vec<FaceId> = b.faces().filter(holds).map(|f| f.id()).collect();
+    let found: Vec<FaceId> = b.faces().filter(holds).map(Face::id).collect();
     assert_eq!(found.len(), 1, "({x}, {y})");
     found[0]
 }
