@@ -188,6 +188,10 @@
 //! its mouth is on the part's other side. It is taken off before the blend and cut again after it, or, where it
 //! cannot be taken off whole, the air of it inside the boss is ([`pocket`]).
 //!
+//! **A cut open at a side of the face** (scx issue 4364) has no mouth that is a loop: it is a notch in the face's outline.
+//! Where a concave blend's fill goes over it, it is a cut with the mouth that the outline closed over the notch
+//! gives ([`open_side`]), and from there on one like the rest.
+//!
 //! **Differs from the pin.** The pin refuses a boss whose walls lean past the fillet's angular
 //! tolerance (30 and 45 degrees in its tests, and a cone widening 26.6); here a boss is kept
 //! at any lean, on its own sides (above). That refusal is the tolerance cap of the pin's normal test, not a limit of
@@ -233,6 +237,7 @@ use crate::{BlendAsk, Blended, Chamfer, InsertError, MadeFace, Size, TraceError}
 mod alone;
 mod at_end;
 mod near;
+mod open_side;
 mod pocket;
 mod rolled;
 
@@ -1615,6 +1620,12 @@ pub(crate) fn ahead(
     for (edge, feature) in
         rolled::holes(body, asks, &asked, &taken, &mut Walk::new(budget, cx.stop))?
     {
+        taken.extend(feature.faces.iter().copied());
+        of_edge.push(edge);
+        features.push(feature);
+    }
+    // a cut open at a side of the face a boss stands on (scx issue 4364)
+    for (edge, feature) in open_side::cuts(body, asks, (&asked, &taken), budget, cx)? {
         taken.extend(feature.faces.iter().copied());
         of_edge.push(edge);
         features.push(feature);
@@ -6695,7 +6706,8 @@ fn steps_inside(
 /// Whether the `faces` of a cut keep inside its footprint's prism to within the zone, all the way
 /// down: its `walls` run along `up` to an angle of the zone over the cut's own depth, each
 /// face as [`inside_column`] reads it, and so does each edge that leaves a corner of its mouth
-/// `rims` (two walls that meet at a small angle cross along a line that leans more than either).
+/// `rims` (two walls that meet at a small angle cross along a line that leans more than either),
+/// but for the support's own edges beside a mouth open at its side, which lie at no wall.
 /// What is not told so counts as outside: then what the cut's deletion fills is taken away by
 /// itself, which is right for any cut and only costs more.
 fn cut_inside(
@@ -6722,7 +6734,7 @@ fn cut_inside(
     let own = |e: &scx_brep::Edge<'_>| {
         let mut on: Vec<FaceId> = e.fins().map(|fin| fin.face).collect();
         on.dedup();
-        on.len() > 1
+        on.len() > 1 && on.iter().any(|f| walls.contains(f))
     };
     faces
         .iter()
