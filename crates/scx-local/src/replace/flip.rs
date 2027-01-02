@@ -18,7 +18,8 @@
 //!   part, and the two faces at its ends (`sides`, one more at each end, which joins exactly
 //!   three edges) meet instead, along their planes' line from where it meets the wall's plane
 //!   (`p`) to where it meets the other's (`q`). The end vertices become `p` (with the wall's
-//!   edges) and `q` (with the other face's). No end is shared by two flips, as in the pin;
+//!   edges) and `q` (with the other face's). No end is shared by two flips, as in the pin, but where
+//!   one is made on what another leaves ([`super::onward`]);
 //!   anything else leaves the gap refused as before. So does an end that stood still, where
 //!   the moved plane cuts one of the edge's faces across behind it (`leaves_a_lip`, row PF11278).
 //!
@@ -1192,7 +1193,8 @@ impl Work<'_, '_> {
         let own = |e: &EdgeId, ends: [VertexId; 2]| {
             changed.contains(e) || !ends.iter().any(|v| placed.contains(v))
         };
-        flips.retain(|f| own(&f.edge, f.ends));
+        let (mut flips, aside): (Vec<Flip>, Vec<Flip>) =
+            flips.into_iter().partition(|f| own(&f.edge, f.ends));
         out.squeezed.retain(|s| own(&s.0, [s.1, s.2]));
         // A short loop cannot borrow edges from another loop of
         // the same face. Charge all disappearing edges to the
@@ -1345,9 +1347,14 @@ impl Work<'_, '_> {
         // Of two that share an end the later one may be none ([`super::in_turn`]).
         self.in_turn(vertices, &mut flips)?;
         // And where one leaves an edge beside it running backwards, that one goes too ([`super::onward`]).
-        let squeezed = out.squeezed.iter().flat_map(|s| [s.1, s.2]);
-        let settled: BTreeSet<VertexId> = fixed.iter().copied().chain(squeezed).collect();
-        let followed = self.onward(vertices, changed, &settled, &mut flips)?;
+        let followed = if flips.is_empty() {
+            super::onward::Followed::default()
+        } else {
+            super::joints::turn(fixed.len() + 2 * out.squeezed.len(), self.budget, self.stop)?;
+            let squeezed = out.squeezed.iter().flat_map(|s| [s.1, s.2]);
+            let settled: BTreeSet<VertexId> = fixed.iter().copied().chain(squeezed).collect();
+            self.onward(vertices, changed, &settled, (&mut flips, &aside))?
+        };
         // An end shared by two flips, or by a flip and a squeeze, has more changes than one
         // edge: those stay as they are (and refuse as before).
         let mut uses: BTreeMap<VertexId, usize> = BTreeMap::new();
@@ -1928,9 +1935,10 @@ fn nearest_ratio(a: &Expansion, b: &Expansion) -> Option<f64> {
 
 /// Writes the reshape into `draft`: each squeezed edge's vertices merged, and each flip's
 /// edges rewired and its new edge put into its sides' loops. The gone edges are already
-/// removed with their uses.
+/// removed with their uses, but for those of [`Reshape::in_order`], which go here in their turn.
 ///
-/// The merges are paid for, a unit for each vertex and for each run of a crossing read there.
+/// The merges are paid for, a unit for each vertex and for each run of a crossing read there, and for the flips in
+/// order the loops of the four faces.
 pub(super) fn build(
     draft: &mut Draft,
     reshape: &Reshape,
@@ -1951,7 +1959,8 @@ pub(super) fn build(
     for f in &reshape.flips {
         let [v0, v1] = f.ends;
         if reshape.in_order.contains(&f.edge) {
-            take_out(draft, f.edge)?;
+            look_through(draft, f.sides, budget, stop)?;
+            take_out(draft, f.edge, budget, stop)?;
         }
         let now = |e: EdgeId| made.get(&e).copied().unwrap_or(e);
         let (wall_edges, across_edges) = (f.wall_edges.map(now), f.across_edges.map(now));
@@ -1982,17 +1991,43 @@ pub(super) fn build(
     }
     let mut merges = Vec::with_capacity(reshape.after.len());
     for &(e, keep, gone) in &reshape.after {
-        take_out(draft, e)?;
+        take_out(draft, e, budget, stop)?;
+        super::joints::turn(draft.edges().count(), budget, stop)?;
         rewire(draft, gone, keep, None)?;
         merges.push((gone, keep));
     }
     crate::merge::pairs(draft, &merges, budget, stop)
 }
 
+/// Pays for a look through the loops of `faces`.
+fn look_through(
+    draft: &Draft,
+    faces: impl IntoIterator<Item = FaceId>,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<(), LocalError> {
+    for f in faces {
+        let loops = &draft
+            .face(f)
+            .ok_or_else(|| absent(f.into()))?
+            .record()
+            .loops;
+        super::joints::turn(loops.len(), budget, stop)?;
+        super::joints::turn(loops.iter().map(|lp| lp.uses.len()).sum(), budget, stop)?;
+    }
+    Ok(())
+}
+
 /// Edge `e` taken out of the loops of its faces, and out of the draft.
-fn take_out(draft: &mut Draft, e: EdgeId) -> Result<(), LocalError> {
+fn take_out(
+    draft: &mut Draft,
+    e: EdgeId,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<(), LocalError> {
     let adjacency = draft.adjacency_mut(e).ok_or_else(|| absent(e.into()))?;
     let faces: Vec<FaceId> = adjacency.fins.iter().map(|f| f.face).collect();
+    look_through(draft, faces.iter().copied(), budget, stop)?;
     for f in faces {
         let rec = draft.face_mut(f).ok_or_else(|| absent(f.into()))?;
         for lp in &mut rec.loops {

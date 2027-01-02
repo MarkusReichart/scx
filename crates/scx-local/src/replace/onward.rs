@@ -17,11 +17,21 @@
 //! **When an edge closes** is told as in [`super::in_turn`]: every face round it is a plane that keeps its direction, so
 //! from one flip to the next each corner goes evenly along a line.
 //!
-//! **Where it is not told** the flips stay as they were without this, and what they leave is refused or built another way
-//! as before: a face round the edge that is no plane or turns, a corner of more than three faces or one that a split, a
+//! **The first edge may be one that [`Work::reshape`] sets aside.** Where the edge upright between the walls seems to
+//! close as well, read by a corner that is gone by then, it gives up an edge beside it whose own faces stay. Here both
+//! are asked, and the one that closes first goes.
+//!
+//! **Where it is not told** the flips stay as they were without this, all of them in the move, and what comes out is
+//! what came out before: mostly a refusal, or a body built another way, and that one can be wrong. So it is at a face
+//! round the edge that is no plane or turns, a corner of more than three faces or one that a split, a
 //! step or a squeeze places, two edges at one corner that close together within the tolerance or both end with no
 //! length, an edge made here that closes again, a face with only three edges left, and a whole body offset inward,
 //! where an edge may turn over and stay ([`super::ear`]).
+//!
+//! **Where a face beside the moved one can run on** past the first fold, and the face behind that fold stays, the flips
+//! stay as they were too ([`Work::can_run_on`]): a wall goes out over a step down in the roof, or in under one that
+//! rises again behind a valley. What comes out there is a body with a lip, and a word on it (Brett's D188), which a move
+//! saved before there was a choice ([`PastEnd::AsBefore`](crate::PastEnd::AsBefore)) keeps, or a refusal.
 //!
 //! **Not for a space a moved face sweeps** ([`Stage::Step`]). It reaches no further than the faces beside the moved one,
 //! and would stand in for the move without what lies past the second fold. Refused, the move is made without it. Only
@@ -67,6 +77,9 @@ impl Corner {
         self.from + (self.to - self.from) * ((part - self.since) / (1.0 - self.since))
     }
 }
+
+/// A point and the normal of each of four planes: of an edge's own two faces, then of the two at its ends.
+type Planes = [(Point3, Vec3); 4];
 
 /// Whether an edge closes before the end of the move.
 enum Closes {
@@ -206,7 +219,7 @@ impl Way {
 impl Work<'_, '_> {
     /// Follows `flips` on along the edges round them (module docs), and takes those it followed out of them. Nothing
     /// where the ones in `flips` are all there is or it is not told. `vertices` are the corners' new places before any
-    /// flip, `settled` the corners that something else places.
+    /// flip, `settled` the corners that something else places, `aside` the flips that gave way to one of `flips`.
     ///
     /// # Errors
     ///
@@ -216,7 +229,7 @@ impl Work<'_, '_> {
         vertices: &BTreeMap<VertexId, Point3>,
         changed: &BTreeSet<EdgeId>,
         settled: &BTreeSet<VertexId>,
-        flips: &mut Vec<Flip>,
+        (flips, aside): (&mut Vec<Flip>, &[Flip]),
     ) -> Result<Followed, LocalError> {
         if self.moves.inset || self.stage == Stage::Step {
             return Ok(Followed::default());
@@ -232,7 +245,14 @@ impl Work<'_, '_> {
                 settled.extend(flip.ends);
             }
         }
-        let Some(mut way) = self.follow(&given, vertices, changed, &settled)? else {
+        let mut all = given.clone();
+        for flip in aside {
+            turn(1, self.budget, self.stop)?;
+            if flip.curve.is_none() && self.closing(flip, vertices)?.is_some() {
+                all.insert(flip.edge);
+            }
+        }
+        let Some(mut way) = self.follow(&all, vertices, changed, &settled)? else {
             return Ok(Followed::default());
         };
         // Nothing more than was given, each flip by itself: they are made as they are.
@@ -327,6 +347,9 @@ impl Work<'_, '_> {
             let Some(flip) = self.flips_there(&way, e, link)? else {
                 return Ok(None);
             };
+            if self.stage == Stage::Final && self.can_stay(&way, link, &flip)? {
+                return Ok(None);
+            }
             // Past the fold by a hair, and no edge between the other two faces either: all four meet in one place, as
             // in [`Work::reshape`].
             if flip.p.distance(flip.q) <= zone {
@@ -365,6 +388,23 @@ impl Work<'_, '_> {
         Ok(Some(way))
     }
 
+    /// Whether `flip`, the first at its corners, is one that a move saved before may not have made: one of its sides
+    /// stays, the other one passes it, and a face of its edge can run on there ([`Work::can_run_on`]).
+    fn can_stay(&mut self, way: &Way, link: Link, flip: &Flip) -> Result<bool, LocalError> {
+        let given = |v: &VertexId| way.corners.get(v).is_some_and(|c| c.0.since == 0.0);
+        let own = link.faces.map(|f| f.0);
+        let moves = |f: &FaceId| self.new.contains_key(f);
+        if !link.ends.iter().all(given) {
+            return Ok(false);
+        }
+        let (by, v) = match flip.sides.each_ref().map(moves) {
+            [true, false] => (flip.sides[0], flip.ends[1]),
+            [false, true] => (flip.sides[1], flip.ends[0]),
+            _ => return Ok(false),
+        };
+        self.can_run_on((flip.edge, own), v, by)
+    }
+
     /// What is round edge `e` as the way so far leaves it, and the new planes of its own two faces and of the two at its
     /// ends; `None` where one is no plane that keeps its direction, or a corner has more than three faces.
     fn flat_round(
@@ -372,7 +412,7 @@ impl Work<'_, '_> {
         way: &Way,
         e: EdgeId,
         link: Link,
-    ) -> Result<Option<(Around, [(Point3, Vec3); 4])>, LocalError> {
+    ) -> Result<Option<(Around, Planes)>, LocalError> {
         let (Some(around), [Some(a), Some(b)]) = (
             way.around(e, link),
             link.ends.map(|v| way.corners.get(&v).map(|c| c.0)),
@@ -427,8 +467,10 @@ impl Work<'_, '_> {
         let mut faces = Vec::with_capacity(2);
         for fin in edge.fins() {
             let face = body.face(fin.face).ok_or_else(|| absent(fin.face.into()))?;
+            turn(face.loops().len(), self.budget, self.stop)?;
+            let uses = face.loops().map(scx_brep::Loop::len).sum();
+            turn(uses, self.budget, self.stop)?;
             for (i, lp) in face.loops().enumerate() {
-                turn(lp.len(), self.budget, self.stop)?;
                 if lp.uses().any(|u| u.edge().id() == e) {
                     way.left.entry((fin.face, i)).or_insert(lp.len());
                     faces.push((fin.face, i));
@@ -468,8 +510,8 @@ impl Work<'_, '_> {
         }
         let body = self.body;
         let vertex = body.vertex(v).ok_or_else(|| absent(v.into()))?;
+        turn(vertex.edges().count(), self.budget, self.stop)?;
         let at: Vec<EdgeId> = vertex.edges().map(scx_brep::Edge::id).collect();
-        turn(at.len(), self.budget, self.stop)?;
         for &e in &at {
             self.read(way, e)?;
         }
@@ -692,6 +734,34 @@ mod tests {
         assert!(at.iter().any(|p| p.distance(fold) < 1e-12), "{at:?}");
     }
 
+    /// The wall alone: the first edge is one of two faces that stay, and the upright edge of the walls seems to close too,
+    /// far under the floor. It gives way to that one in the first look, and goes first all the same.
+    #[test]
+    fn the_first_edge_may_be_one_that_gave_way() {
+        let (flips, in_order, at) = all(2.215_106_8, 0.0);
+        assert_eq!((flips, in_order), (2, 2));
+        let corner = Point3::new(-2.215_106_8 * 1.0225_f64.sqrt() / 0.15, 8.0, 9.0);
+        assert!(at.iter().any(|p| p.distance(corner) < 1e-9), "{at:?}");
+    }
+
+    /// The wall leans the other way and goes in: behind the first fold, a valley, the roof's rising run can run on, and
+    /// the flips stay as they were found.
+    #[test]
+    fn a_face_that_can_run_on_is_left_to_the_caller() {
+        let w = lines(&[[-15.0, 8.0], [0.0, 8.0], [10.0, 6.5]]);
+        let r = lines(&[
+            [-20.0, 9.0],
+            [-5.0, 9.0],
+            [-2.0, 6.0],
+            [2.0, 10.0],
+            [12.0, 10.0],
+        ]);
+        let to = out(w.clone(), 1, -1.0);
+        let given = (bar([&w, &r], [&to, &r], 2), [-1.0, 0.0]);
+        let (_, in_order, _) = flips(&given, &mut Budget::unlimited(), &Stop::new()).unwrap();
+        assert_eq!(in_order, 0);
+    }
+
     /// Past one fold it is one flip, made as it was without this; past none there is none.
     #[test]
     fn one_flip_is_left_to_itself() {
@@ -699,11 +769,12 @@ mod tests {
         assert_eq!((all(0.2, 1.0).0, all(0.2, 1.0).1), (0, 0));
     }
 
-    /// A roof of ever steeper falls, `n` of them, and the wall's corner past them all: what it costs grows with them.
+    /// A roof of ever steeper falls, `n` of them, and a wall that goes in, its corner past them all: what it costs grows
+    /// with them.
     #[test]
     fn more_folds_cost_more() {
         let cost = |n: u32| {
-            let w = lines(&[[-15.0, 8.0], [0.0, 8.0], [10.0, 9.5]]);
+            let w = lines(&[[-15.0, 8.0], [0.0, 8.0], [10.0, 6.5]]);
             let (mut x, mut z, step) = (-10.0, 40.0, 9.0 / f64::from(n));
             let mut roof = vec![[-20.0, z], [x, z]];
             for i in 1..=n {
@@ -713,12 +784,12 @@ mod tests {
             }
             roof.push([12.0, z - 2.0 * (12.0 - x)]);
             let r = lines(&roof);
-            let to = out(w.clone(), 1, 2.0);
+            let to = out(w.clone(), 1, -2.0);
             let last = r.len() - 1;
             let bar = bar([&w, &r], [&to, &r], last);
             let mut budget = Budget::unlimited();
             let (flips, in_order, _) =
-                flips(&(bar, [2.0, 0.0]), &mut budget, &Stop::new()).unwrap();
+                flips(&(bar, [-2.0, 0.0]), &mut budget, &Stop::new()).unwrap();
             assert_eq!((flips, in_order), (n as usize + 1, n as usize + 1));
             budget.used()
         };

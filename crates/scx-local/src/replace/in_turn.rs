@@ -9,7 +9,7 @@
 //!
 //! So of two such edges the one that closes first does, and the other one is asked again with its ends
 //! where the first one leaves them. Where it runs the right way there, it never closed. Where it
-//! still does not, more happens than one flip at a time can tell, and both stay refused as before.
+//! still does not, it closes too, later and on what the first one leaves ([`super::onward`]).
 //!
 //! **When an edge closes** is told only where all four faces at it are planes that keep their directions: then its
 //! corners go evenly along lines, and its length along itself is linear in the part of the move. Two that close
