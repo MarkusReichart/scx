@@ -1107,3 +1107,6 @@ pub(super) fn cuts(
     }
     Ok(found)
 }
+
+#[cfg(test)]
+mod tests;
