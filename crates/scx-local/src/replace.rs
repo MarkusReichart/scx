@@ -538,14 +538,17 @@ pub fn replace_faces(
 
 /// [`replace_faces`] for a body on the way to another, as a space a moved face sweeps
 /// ([`crate::swept`]): one that needs an edge beside a round exchanged with the arc past it is
-/// refused ([`Stage::Step`]), and the caller makes its move without such a body. With it, the faces
+/// refused ([`Stage::Step`]), and the caller makes its move without such a body. `stops`: the move
+/// stops at the ends of the faces beside the moved ones ([`Stage::Stopping`]). With it, the faces
 /// whose loops hold only by the least gap that stays, as [`loops_hold_read`] found them.
 pub(crate) fn replace_step(
     body: &Brep,
     with: &[(FaceId, Surface)],
+    stops: bool,
     cx: &mut Cx<'_>,
 ) -> Result<(Done<Replaced>, BTreeSet<FaceId>), LocalError> {
-    replaced(body, with, Stage::Step, cx)
+    let stage = if stops { Stage::Stopping } else { Stage::Step };
+    replaced(body, with, stage, cx)
 }
 
 /// [`replace_faces`] or [`replace_step`], as `stage` says.
@@ -1216,8 +1219,14 @@ pub(crate) enum Stage {
     /// A body on the way to another ([`replace_step`]). An edge that meets a round where its
     /// tangent line ends is not exchanged with the arc past it: the space a face sweeps would
     /// else be made where the faces beside it have yet to move, and leave a sliver on the round
-    /// that they take away.
+    /// that they take away. Nor does an edge go that closes only after the one beside it
+    /// ([`onward`]): the space reaches no further than the faces beside the moved one, and would stand
+    /// in for the move without what lies past the second of them.
     Step,
+    /// A [`Stage::Step`] of a move that stops at the ends of the faces beside the moved ones
+    /// ([`PastEnd::Stop`](crate::PastEnd::Stop)). There the space is to reach no further, and the edges go
+    /// one after the other.
+    Stopping,
 }
 
 /// Faces of a body that one rigid map moves together (research 78 LO3s): every edge between

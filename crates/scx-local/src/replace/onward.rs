@@ -24,7 +24,8 @@
 //! where an edge may turn over and stay ([`super::ear`]).
 //!
 //! **Not for a space a moved face sweeps** ([`Stage::Step`]). It reaches no further than the faces beside the moved one,
-//! and would stand in for the move without what lies past the second fold. Refused, the move is made without it.
+//! and would stand in for the move without what lies past the second fold. Refused, the move is made without it. Only
+//! where the move is to stop at the ends of those faces is that space what is asked ([`Stage::Stopping`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 

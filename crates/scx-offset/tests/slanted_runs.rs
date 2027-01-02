@@ -435,6 +435,39 @@ fn a_walls_corner_goes_a_hair_past_the_second_fold() {
     }
 }
 
+/// The slanted wall goes in past both folds, with the default, which stops at the ends of the faces beside it: what
+/// stands over the plane of the roof's rising run, between where the wall was and where it is, stays. By hand that is
+/// 5.197049 more than the wall that goes on. The level run of the roof goes out, which was refused, or in.
+#[test]
+fn a_wall_that_stops_leaves_what_lies_past_two_folds() {
+    let wall = vec![[-15., 8.], [0., 8.], [10., 6.5]];
+    for (roof, want) in [(1.0, 1_647.886_869), (-1.0, 1_550.415_868)] {
+        for (body, into, want) in bar_and_pocket(&wall, &dips_between(), want) {
+            let asks = [
+                (face(&body, &wall, 1, Vec3::Y, into), -into),
+                (face(&body, &dips_between(), 3, Vec3::Z, into), into * roof),
+            ]
+            .map(|(f, d)| (f, Length::from_mm(d)));
+            for p in [Proofs::Prove, Proofs::Sample] {
+                let said = format!("{into} {p:?} {roof}");
+                let made = run(p, |cx| {
+                    let made =
+                        offset_faces_with(&body, &asks, Join::Extend, PastEnd::Stop, cx).unwrap();
+                    assert!(
+                        check(&made.body, cx, Scope::Full).unwrap().is_clean(),
+                        "{said}"
+                    );
+                    made
+                });
+                let got = vol(&made.body);
+                assert!((got - want).abs() < 1e-5, "{said}: {got} for {want}");
+                let stopped = |w: &Warning| matches!(w.kind, WarningKind::StoppedAtEnd { .. });
+                assert!(made.report.warnings.iter().any(stopped), "{said}");
+            }
+        }
+    }
+}
+
 /// Both faces by the same distance as one direct move. The space the wall sweeps reaches no further than the faces
 /// beside it, and never stands in for the move past the second fold.
 #[test]
