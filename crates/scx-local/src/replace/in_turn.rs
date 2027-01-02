@@ -25,7 +25,7 @@ use super::{LocalError, Work, absent};
 
 /// An edge that closes on the way.
 #[derive(Clone, Copy, Debug)]
-struct Closing {
+pub(super) struct Closing {
     /// The way it ran, and how long it was.
     run: Vec3,
     long: f64,
@@ -133,7 +133,7 @@ impl Work<'_, '_> {
     }
 
     /// When the edge of `flip` closes; `None` where a face at it is no plane that keeps its direction.
-    fn closing(
+    pub(super) fn closing(
         &self,
         flip: &Flip,
         vertices: &BTreeMap<VertexId, Point3>,
@@ -157,7 +157,7 @@ impl Work<'_, '_> {
     }
 
     /// Whether face `f` is a plane and goes to one parallel to it, to the tolerance over `reach`.
-    fn keeps_its_direction(&self, f: FaceId, reach: f64) -> Result<bool, LocalError> {
+    pub(super) fn keeps_its_direction(&self, f: FaceId, reach: f64) -> Result<bool, LocalError> {
         let face = self.body.face(f).ok_or_else(|| absent(f.into()))?;
         let planes =
             super::flip::plane(face.surface()).zip(super::flip::plane(self.surface_of(f)?));

@@ -90,12 +90,12 @@ pub(super) struct Flip {
 
 /// The faces and edges at the ends of an edge that may flip, the edge between `wall` and
 /// `across`.
-struct Around {
+pub(super) struct Around {
     /// At each end, the edge on `wall` and the edge on `across`.
-    wall_edges: [EdgeId; 2],
-    across_edges: [EdgeId; 2],
+    pub(super) wall_edges: [EdgeId; 2],
+    pub(super) across_edges: [EdgeId; 2],
     /// The one more face at each end.
-    sides: [FaceId; 2],
+    pub(super) sides: [FaceId; 2],
 }
 
 /// What the new ends of the changed edges reshape.
@@ -105,7 +105,14 @@ pub(super) struct Reshape {
     /// each as the squeezes before it left them (the same vertex twice where they already
     /// merged its ends).
     pub(super) squeezed: Vec<(EdgeId, VertexId, VertexId)>,
+    /// Each at corners of its own but for those of [`Self::in_order`], which come last.
     pub(super) flips: Vec<Flip>,
+    /// The edges of the flips that are made one on what another leaves, in the order of `flips`
+    /// ([`super::onward`]), and those of `after`. An edge stands until its own turn: an earlier
+    /// flip is placed beside it.
+    pub(super) in_order: BTreeSet<EdgeId>,
+    /// Edges squeezed out once the flips are made, each as in `squeezed`.
+    after: Vec<(EdgeId, VertexId, VertexId)>,
     /// Edges at a ring's end whose new ends stand the other way round by the chord, not proved
     /// to flip ([`Work::at_ring`]). They are built as they were, and are what a loop that no
     /// longer winds is refused by ([`Self::passed`]).
@@ -136,6 +143,7 @@ impl Reshape {
             .iter()
             .map(|s| s.0)
             .chain(self.flips.iter().map(|f| f.edge))
+            .chain(self.after.iter().map(|s| s.0))
     }
 
     /// Both old ends of each flip whose new edge is no line of planes, a flip's together: the
@@ -156,18 +164,21 @@ impl Reshape {
 
     /// The ends edge `e` has after the reshape, its old ones `ends`.
     pub(super) fn ends(&self, e: EdgeId, ends: [VertexId; 2]) -> [VertexId; 2] {
-        let mut out = ends;
-        for &(_, keep, gone) in &self.squeezed {
-            for v in &mut out {
-                if *v == gone {
-                    *v = keep;
+        let squeezed = |by: &[(EdgeId, VertexId, VertexId)], mut out: [VertexId; 2]| {
+            for &(_, keep, gone) in by {
+                for v in &mut out {
+                    if *v == gone {
+                        *v = keep;
+                    }
                 }
             }
-        }
+            out
+        };
+        let mut out = squeezed(&self.squeezed, ends);
         for f in &self.flips {
             out = f.leaves(e, out);
         }
-        out
+        squeezed(&self.after, out)
     }
 }
 
@@ -228,7 +239,7 @@ pub(super) fn corner(
     body: &Brep,
     e: EdgeId,
     v: VertexId,
-    [w, a]: [FaceId; 2],
+    own: [FaceId; 2],
 ) -> Result<Option<(FaceId, EdgeId, EdgeId)>, LocalError> {
     let vx = body.vertex(v).ok_or_else(|| absent(v.into()))?;
     let others: Vec<EdgeId> = vx
@@ -242,24 +253,35 @@ pub(super) fn corner(
     if unique.len() != 2 || others.len() != 2 {
         return Ok(None);
     }
-    let mut side = None;
-    let (mut on_w, mut on_a) = (None, None);
+    let mut pairs = Vec::with_capacity(2);
     for &x in &unique {
-        let fins: Vec<FaceId> = body
-            .edge(x)
-            .ok_or_else(|| absent(x.into()))?
-            .fins()
-            .map(|f| f.face)
-            .collect();
-        let [f, g] = fins[..] else {
+        let fins = body.edge(x).ok_or_else(|| absent(x.into()))?.fins();
+        let fins: Vec<FaceId> = fins.map(|f| f.face).collect();
+        let Ok(faces) = <[FaceId; 2]>::try_from(fins) else {
             return Ok(None);
         };
+        pairs.push((x, faces));
+    }
+    Ok(<[_; 2]>::try_from(pairs)
+        .ok()
+        .and_then(|pairs| third(pairs, own)))
+}
+
+/// The third face at a corner of an edge between `[w, a]` and the two other edges there, each with its faces: the
+/// face, then the edge on `w` and the edge on `a`.
+pub(super) fn third(
+    others: [(EdgeId, [FaceId; 2]); 2],
+    [w, a]: [FaceId; 2],
+) -> Option<(FaceId, EdgeId, EdgeId)> {
+    let mut side = None;
+    let (mut on_w, mut on_a) = (None, None);
+    for (x, [f, g]) in others {
         let (here, other) = if f == w || f == a { (f, g) } else { (g, f) };
         if other == w || other == a || (here != w && here != a) {
-            return Ok(None);
+            return None;
         }
         if side.is_some_and(|s| s != other) {
-            return Ok(None);
+            return None;
         }
         side = Some(other);
         if here == w {
@@ -268,10 +290,7 @@ pub(super) fn corner(
             on_a = Some(x);
         }
     }
-    let (Some(s), Some(x), Some(y)) = (side, on_w, on_a) else {
-        return Ok(None);
-    };
-    Ok(Some((s, x, y)))
+    Some((side?, on_w?, on_a?))
 }
 
 /// The entire run advances in one direction, including between knots, by more than `zone`.
@@ -1325,6 +1344,10 @@ impl Work<'_, '_> {
         }
         // Of two that share an end the later one may be none ([`super::in_turn`]).
         self.in_turn(vertices, &mut flips)?;
+        // And where one leaves an edge beside it running backwards, that one goes too ([`super::onward`]).
+        let squeezed = out.squeezed.iter().flat_map(|s| [s.1, s.2]);
+        let settled: BTreeSet<VertexId> = fixed.iter().copied().chain(squeezed).collect();
+        let followed = self.onward(vertices, changed, &settled, &mut flips)?;
         // An end shared by two flips, or by a flip and a squeeze, has more changes than one
         // edge: those stay as they are (and refuse as before).
         let mut uses: BTreeMap<VertexId, usize> = BTreeMap::new();
@@ -1336,10 +1359,23 @@ impl Work<'_, '_> {
             *uses.entry(v).or_default() += 1;
         }
         flips.retain(|f| f.ends.iter().all(|v| uses.get(v) == Some(&1)));
+        let after = followed.squeezed.iter().map(|s| s.0);
+        out.in_order = followed.flips.iter().map(|f| f.edge).chain(after).collect();
+        flips.extend(followed.flips);
+        out.after = followed.squeezed;
         self.came_back(vertices, &flips)?;
+        // Of those made in order the last one at a corner says where it is.
         for f in &flips {
             vertices.insert(f.ends[0], f.p);
             vertices.insert(f.ends[1], f.q);
+        }
+        for &(_, keep, gone) in &out.after {
+            let still = body
+                .vertex(keep)
+                .ok_or_else(|| absent(keep.into()))?
+                .point();
+            let at = *vertices.entry(keep).or_insert(still);
+            vertices.insert(gone, at);
         }
         for &(_, keep, gone) in &out.squeezed {
             if let Some(&p) = vertices.get(&keep) {
@@ -1473,7 +1509,7 @@ impl Work<'_, '_> {
     /// The flip of edge `e` between four planes (`planes`: its own two faces', then the two at
     /// its ends), or `None` where the line of the ends' planes does not meet both of its own
     /// ([`corner_near`]).
-    fn flip(
+    pub(super) fn flip(
         &self,
         e: EdgeId,
         ends: [VertexId; 2],
@@ -1579,7 +1615,12 @@ impl Work<'_, '_> {
 ///
 /// Read from the edges' chords and the rounded corners, with no margin: it proves nothing of a
 /// corner a rounding off `far`, or of a face all but straight there.
-fn leaves_a_lip(body: &Brep, flip: &Flip, fins: [Fin; 2], far: scx_brep::Vertex<'_>) -> bool {
+pub(super) fn leaves_a_lip(
+    body: &Brep,
+    flip: &Flip,
+    fins: [Fin; 2],
+    far: scx_brep::Vertex<'_>,
+) -> bool {
     let rail = |[a, b]: [EdgeId; 2]| if flip.ends[0] == far.id() { a } else { b };
     let [wall, across] = fins;
     [
@@ -1905,10 +1946,17 @@ pub(super) fn build(
         merges.push((gone, keep));
     }
     crate::merge::pairs(draft, &merges, budget, stop)?;
+    // The edges made so far, by the ones they took the place of: a later flip in order names them so.
+    let mut made: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
     for f in &reshape.flips {
         let [v0, v1] = f.ends;
-        rewire(draft, v1, v0, Some(f.wall_edges[1]))?;
-        rewire(draft, v0, v1, Some(f.across_edges[0]))?;
+        if reshape.in_order.contains(&f.edge) {
+            take_out(draft, f.edge)?;
+        }
+        let now = |e: EdgeId| made.get(&e).copied().unwrap_or(e);
+        let (wall_edges, across_edges) = (f.wall_edges.map(now), f.across_edges.map(now));
+        rewire(draft, v1, v0, Some(wall_edges[1]))?;
+        rewire(draft, v0, v1, Some(across_edges[0]))?;
         let (curve, interval, taken) = if let Some(c) = &f.curve {
             c.clone()
         } else {
@@ -1919,9 +1967,10 @@ pub(super) fn build(
         let mut geom = EdgeGeom::new(EdgeShape::Curve { curve, interval }, [v0, v1]);
         geom.accuracy = taken.map(Taken::record);
         let e = draft.add_edge(geom)?;
+        made.insert(f.edge, e);
         for (side, pair) in [
-            (f.sides[0], [f.wall_edges[0], f.across_edges[0]]),
-            (f.sides[1], [f.wall_edges[1], f.across_edges[1]]),
+            (f.sides[0], [wall_edges[0], across_edges[0]]),
+            (f.sides[1], [wall_edges[1], across_edges[1]]),
         ] {
             let sense = place(draft, side, pair, e, v0)?;
             draft
@@ -1931,6 +1980,26 @@ pub(super) fn build(
                 .push(Fin::new(side, sense));
         }
     }
+    let mut merges = Vec::with_capacity(reshape.after.len());
+    for &(e, keep, gone) in &reshape.after {
+        take_out(draft, e)?;
+        rewire(draft, gone, keep, None)?;
+        merges.push((gone, keep));
+    }
+    crate::merge::pairs(draft, &merges, budget, stop)
+}
+
+/// Edge `e` taken out of the loops of its faces, and out of the draft.
+fn take_out(draft: &mut Draft, e: EdgeId) -> Result<(), LocalError> {
+    let adjacency = draft.adjacency_mut(e).ok_or_else(|| absent(e.into()))?;
+    let faces: Vec<FaceId> = adjacency.fins.iter().map(|f| f.face).collect();
+    for f in faces {
+        let rec = draft.face_mut(f).ok_or_else(|| absent(f.into()))?;
+        for lp in &mut rec.loops {
+            lp.uses.retain(|u| u.edge != e);
+        }
+    }
+    draft.remove_edge(e).ok_or_else(|| absent(e.into()))?;
     Ok(())
 }
 

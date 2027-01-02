@@ -178,6 +178,7 @@ mod nodes;
 mod odd_corner;
 mod one_ball;
 mod one_visit;
+mod onward;
 mod oval;
 #[cfg(test)]
 mod parted_whole_tests;
@@ -2025,13 +2026,16 @@ fn replace_once(
     for &f in &dropped_from {
         let rec = draft.face_mut(f).ok_or_else(|| absent(f.into()))?;
         for lp in &mut rec.loops {
-            lp.uses.retain(|u| !plan.dropped.contains(&u.edge));
+            let waits = |e: &EdgeId| plan.reshape.in_order.contains(e);
+            lp.uses
+                .retain(|u| !plan.dropped.contains(&u.edge) || waits(&u.edge));
         }
     }
     for e in plan
         .dropped
         .iter()
         .filter(|e| !balls.values().any(|b| b.own.contains(e)))
+        .filter(|e| !plan.reshape.in_order.contains(*e))
     {
         let e = *e;
         draft.remove_edge(e).ok_or_else(|| absent(e.into()))?;
